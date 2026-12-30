@@ -99,6 +99,10 @@ impl Cluster {
     }
 
     async fn poll_operation_progress(&mut self, deadline: Instant) -> Result<bool> {
+        if self.ra_restart.is_some() {
+            self.advance_ra_transfer().await;
+            return Ok(Instant::now() < deadline);
+        }
         if self.fm_restart.is_some() {
             self.advance_fm_restart().await;
             return Ok(Instant::now() < deadline);
@@ -125,6 +129,7 @@ impl Cluster {
 
     /// Select the recovery policy before any FM or Node is started.
     pub fn set_recovery_mode(&mut self, mode: RecoveryMode) -> Result<()> {
+        self.check_fm_restart()?;
         if !self.manager.children.is_empty()
             || self.remote.is_some()
             || self.manager.finished.is_some()
@@ -290,6 +295,12 @@ impl Ledger {
             placement.replica,
             placement.incarnation,
         ) {
+            if placement.launch.profile.configured_inventory()
+                && placement.restart_inventory.is_some()
+                && !placement.created
+            {
+                return Err("an unused restart reservation is not a failed replica".into());
+            }
             if placement.loss_reported {
                 return Ok(index);
             }
@@ -304,10 +315,13 @@ impl Ledger {
                             body.replica.instance,
                         )
                     })
-                    && failure
-                        .replacement
-                        .as_ref()
-                        .is_none_or(|launch| launch.node == placement.launch.node)
+                    && failure.replacement.as_ref().is_none_or(|launch| {
+                        launch.node == placement.launch.node
+                            || placement
+                                .restart_inventory
+                                .as_ref()
+                                .is_some_and(|inventory| inventory.origin == failure.receipt.node)
+                    })
             })
         {
             return Ok(index);

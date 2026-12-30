@@ -70,19 +70,19 @@ pub struct FailoverUnitReply {
 }
 
 pub fn change_configuration_message(body: &Configuration, owner: Owner) -> Result<Message> {
-    reliability_message(
-        body,
-        "ChangeConfiguration",
-        match owner {
-            Owner::Fm => FM_ACTOR,
-            Owner::Fmm => FMM_ACTOR,
-        },
-        true,
-        None,
-    )
+    reliability_message(body, "ChangeConfiguration", owner_actor(owner), true, None)
 }
 pub fn decode_change_configuration(message: &Message) -> Result<(Configuration, Owner)> {
-    let actor = check_factory(message, "ChangeConfiguration", &[FM_ACTOR, FMM_ACTOR])?;
+    decode_configuration_report(message, "ChangeConfiguration")
+}
+pub fn data_loss_report_message(body: &Configuration, owner: Owner) -> Result<Message> {
+    reliability_message(body, "DatalossReport", owner_actor(owner), true, None)
+}
+pub fn decode_data_loss_report(message: &Message) -> Result<(Configuration, Owner)> {
+    decode_configuration_report(message, "DatalossReport")
+}
+fn decode_configuration_report(message: &Message, action: &str) -> Result<(Configuration, Owner)> {
+    let actor = check_factory(message, action, &[FM_ACTOR, FMM_ACTOR])?;
     Ok((
         decode_body(message)?,
         if actor == FM_ACTOR {
@@ -197,21 +197,36 @@ impl<'de> Deserialize<'de> for Deactivate {
 pub type DeactivateReply = AddInstanceReply;
 
 pub type GetLsn = AddInstance;
+pub const GET_LSN_NOT_FOUND: i64 = 0x8007_1cf0_u32 as i32 as i64;
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GetLsnReply {
     pub replica: AddInstanceReply,
     pub deactivation: ReplicaDeactivationInfo,
 }
+#[derive(Serialize, Deserialize)]
+struct ProgressReply<B, T> {
+    base: Inline<B>,
+    options: fubst::serde::OptionalDerived<Options<T>>,
+}
+
+impl GetLsnReply {
+    pub fn is_closed(&self) -> bool {
+        self.replica.error == 0 && self.replica.replica.state == NativeReplicaState::Dropped
+    }
+}
+
 impl Serialize for GetLsnReply {
     fn serialize<S: serde::Serializer>(
         &self,
         serializer: S,
     ) -> std::result::Result<S::Ok, S::Error> {
-        Inherited {
+        // Native closed success sends ReplicaReplyMessageBody itself.
+        let base_only = self.is_closed() && self.deactivation == ReplicaDeactivationInfo::default();
+        ProgressReply {
             base: Inline(&self.replica),
-            options: Derived(Options {
+            options: fubst::serde::OptionalDerived((!base_only).then_some(Options {
                 value: &self.deactivation,
-            }),
+            })),
         }
         .serialize(serializer)
     }
@@ -221,11 +236,18 @@ impl<'de> Deserialize<'de> for GetLsnReply {
         deserializer: D,
     ) -> std::result::Result<Self, D::Error> {
         let body =
-            Inherited::<AddInstanceReply, ReplicaDeactivationInfo>::deserialize(deserializer)?;
-        Ok(Self {
+            ProgressReply::<AddInstanceReply, ReplicaDeactivationInfo>::deserialize(deserializer)?;
+        let missing = body.options.0.is_none();
+        let reply = Self {
             replica: body.base.0,
-            deactivation: body.options.0.value,
-        })
+            deactivation: body.options.0.map(|v| v.value).unwrap_or_default(),
+        };
+        if missing && !reply.is_closed() {
+            return Err(serde::de::Error::custom(
+                "missing GetLSNReply deactivation scope",
+            ));
+        }
+        Ok(reply)
     }
 }
 pub fn get_lsn_message(body: &GetLsn, generation: &GenerationHeader) -> Result<Message> {

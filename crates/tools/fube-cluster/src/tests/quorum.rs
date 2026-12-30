@@ -1,14 +1,14 @@
 use super::*;
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
 
-struct PausedApplication {
+pub(super) struct PausedProcess {
     pid: u32,
     fd: OwnedFd,
     paused: bool,
 }
 
-impl PausedApplication {
-    async fn pause(pid: u32) -> Result<Self> {
+impl PausedProcess {
+    pub(super) async fn pause(pid: u32) -> Result<Self> {
         let pid_arg = libc::pid_t::try_from(pid).map_err(err)?;
         // A pidfd keeps later resume bound to this process, even if its PID is reused.
         let fd = unsafe { libc::syscall(libc::SYS_pidfd_open, pid_arg, 0) };
@@ -35,7 +35,7 @@ impl PausedApplication {
                 return Ok(application);
             }
             if Instant::now() >= deadline {
-                return Err(format!("application {pid} did not stop"));
+                return Err(format!("process {pid} did not stop"));
             }
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
@@ -58,21 +58,275 @@ impl PausedApplication {
         Ok(())
     }
 
-    fn resume(&mut self) -> Result<()> {
+    pub(super) fn resume(&mut self) -> Result<()> {
         if self.paused {
             self.signal(libc::SIGCONT)?;
             self.paused = false;
         }
         Ok(())
     }
+
+    pub(super) fn reaped(mut self) {
+        self.paused = false;
+    }
+
+    pub(super) fn kill(mut self) -> Result<()> {
+        self.signal(libc::SIGKILL)?;
+        self.paused = false;
+        Ok(())
+    }
 }
 
-impl Drop for PausedApplication {
+impl Drop for PausedProcess {
     fn drop(&mut self) {
         if let Err(error) = self.resume() {
-            eprintln!("failed to resume owned application {}: {error}", self.pid);
+            eprintln!("failed to resume owned process {}: {error}", self.pid);
         }
     }
+}
+
+#[tokio::test]
+async fn sqlite_ra_rebuilt_secondary_can_be_promoted_after_primary_loss() {
+    primary_loss_after_rebuild(1).await;
+}
+
+#[tokio::test]
+async fn sqlite_ra_rebuilt_secondary_supplies_the_surviving_quorum_vote() {
+    primary_loss_after_rebuild(2).await;
+}
+
+async fn primary_loss_after_rebuild(rebuilt: usize) {
+    let fixture = Fixture::new("sqlite-ra-rebuilt-quorum");
+    let mut config = fixture.config();
+    config.profile = ServiceProfile::Stateful {
+        target: 3,
+        minimum: 2,
+    };
+    config.app = support::binary("hosting-local-app", "FUBE_CLUSTER_STATEFUL_APP");
+    let mut cluster = Cluster::new(config).unwrap();
+    cluster.start_with_ra_store().await.unwrap();
+    let result = peer_idle_catch(Box::pin(async {
+        let partition = cluster.children[0].launch.partition.clone();
+        let budget = Duration::from_secs(30);
+        cluster.create_partition("create", &partition, 1).await?;
+        cluster.wait_operation("create", budget).await?;
+        let writer = cluster.ledger.placements[0].endpoint.clone().unwrap();
+        until(&mut cluster, |_| {
+            data_contact(&writer, b"read\n").starts_with("OK ")
+        })
+        .await;
+        assert!(data_contact(&writer, b"write\n").contains("committed=1"));
+        let node = (rebuilt + 1) as u8;
+        let original = replica_ref(&cluster.ledger, rebuilt);
+        cluster.kill_node("lose-secondary", node).await?;
+        cluster.node_down(node).await?;
+        cluster
+            .reconfigure_partition("remove", &partition, original.clone())
+            .await?;
+        cluster.wait_operation("remove", budget).await?;
+        cluster.prepare_ra_restart(node).await?;
+        cluster.restart_node_infrastructure(node).await?;
+        cluster
+            .rebuild_replica("rebuild", &partition, original.clone(), node)
+            .await?;
+        cluster.wait_operation("rebuild", budget).await?;
+        let mut retired = original;
+        for (candidate, sequence) in [(1, 2), (0, 5)] {
+            retired = Box::pin(lose_current_primary(
+                &mut cluster,
+                &partition,
+                &retired,
+                candidate,
+                sequence,
+            ))
+            .await?;
+        }
+        Ok::<(), String>(())
+    }))
+    .await;
+    let cleanup = cluster.shutdown().await;
+    result.unwrap().unwrap();
+    assert_eq!(cleanup["clean"], true, "{cleanup}");
+}
+
+async fn lose_current_primary(
+    cluster: &mut Cluster,
+    partition: &str,
+    original: &crate::ReplicaRef,
+    primary: usize,
+    committed: i64,
+) -> Result<crate::ReplicaRef> {
+    let budget = Duration::from_secs(30);
+    let lost = cluster.ledger.primary_index();
+    assert_ne!(lost, primary);
+    let rebuilt = usize::from(original.node - 1);
+    let node = (lost + 1) as u8;
+    let survivors = || (0..3).filter(|&i| i != lost);
+    let writer = cluster.ledger.placements[lost].endpoint.clone().unwrap();
+    let write = format!("write {committed}\n");
+    assert!(data_contact(&writer, write.as_bytes()).contains(&format!("committed={committed}")));
+    until(cluster, |c| {
+        let status = c.status();
+        survivors().all(|i| {
+            status["nodes"][i]["retained_work"]["app_observation"]["idle_data"]["provider"]["last"]
+                == committed
+        })
+    })
+    .await;
+    let before = cluster.status();
+    let admitted = cluster.ledger.current_membership()?;
+    let replacement = cluster.ledger.placements[rebuilt].observed_body()?.replica;
+    assert!(replacement.id > original.replica && replacement.instance > original.incarnation);
+    let failed = replica_ref(&cluster.ledger, lost);
+    let old = cluster.ledger.placements[lost].observed_body()?;
+    assert_eq!(old.replica.current_role, NativeReplicaRole::Primary);
+    let previous_reply = cluster.ledger.swap.as_ref().unwrap().reply.clone().unwrap();
+    cluster
+        .kill_node(&format!("lose-primary-{node}"), node)
+        .await?;
+    cluster.node_down(node).await?;
+    assert!(cluster.prepare_ra_restart(node).await.is_err());
+    for case in 0..4 {
+        let mut stale = cluster.ledger.clone();
+        let member = &mut stale.placements[rebuilt];
+        match case {
+            0 => member.link_alive = false,
+            1 => member.replica = original.replica,
+            2 => member.incarnation = original.incarnation,
+            _ => member.observed_unit.as_mut().unwrap().current.configuration -= 1,
+        }
+        assert!(
+            stale.reconfigure_node_down(lost).is_err(),
+            "stale survivor {case}"
+        );
+        assert_eq!(stale.current_membership()?, admitted);
+    }
+    let promote = format!("promote-{node}");
+    cluster
+        .reconfigure_partition(&promote, partition, failed.clone())
+        .await?;
+    let request = &cluster.ledger.swap.as_ref().unwrap().body.configuration;
+    assert_eq!(request.unit.previous, admitted.unit.current);
+    assert_eq!(
+        request.unit.current.data_loss,
+        admitted.unit.current.data_loss
+    );
+    assert_eq!(
+        request.unit.current.configuration,
+        admitted.unit.current.configuration + 0x1_0000_0001
+    );
+    assert!(request.replicas.0.iter().any(|r| r.node == replacement.node
+        && r.id == replacement.id
+        && r.instance == replacement.instance
+        && r.previous_role == NativeReplicaRole::Secondary
+        && r.up));
+    let mut stale = cluster.ledger.clone();
+    stale.configuration_reply(primary, previous_reply)?;
+    assert!(stale.swap.as_ref().unwrap().reply.is_none());
+    cluster.wait_operation(&promote, budget).await?;
+    assert_eq!(cluster.ledger.primary_index(), primary);
+    let promoted = cluster.ledger.current_membership()?;
+    assert_eq!(promoted.replicas.0.len(), 2);
+    let endpoint = cluster.ledger.placements[primary].endpoint.clone().unwrap();
+    assert!(data_contact(&endpoint, b"read\n").contains(&format!("committed={committed}")));
+    let secondary = survivors().find(|&i| i != primary).unwrap();
+    let voter = cluster.children[secondary]
+        .metadata
+        .as_ref()
+        .unwrap()
+        .profile
+        .as_ref()
+        .unwrap()
+        .app_pid;
+    let mut paused = PausedProcess::pause(voter).await?;
+    let mut pending =
+        TcpStream::connect_timeout(&endpoint.parse().map_err(err)?, Duration::from_secs(2))
+            .map_err(err)?;
+    pending
+        .set_read_timeout(Some(Duration::from_millis(250)))
+        .map_err(err)?;
+    let next = committed + 1;
+    pending
+        .write_all(format!("write {next}\n").as_bytes())
+        .map_err(err)?;
+    until(cluster, |c| {
+        c.status()["nodes"][primary]["retained_work"]["app_observation"]["primary_pending_progress"]
+            ["sequence"]
+            == next
+    })
+    .await;
+    let mut bytes = [0; 1024];
+    assert!(
+        matches!(pending.read(&mut bytes), Err(ref e) if matches!(e.kind(),
+            std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut))
+    );
+    assert_eq!(
+        cluster.status()["nodes"][primary]["retained_work"]["app_observation"]
+            ["primary_pending_progress"]["committed"],
+        committed
+    );
+    paused.resume()?;
+    pending
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .map_err(err)?;
+    let mut response = String::new();
+    pending
+        .take(1024)
+        .read_to_string(&mut response)
+        .map_err(err)?;
+    assert!(
+        response.contains(&format!("committed={next}")),
+        "{response}"
+    );
+    let model = cluster.prepare_ra_restart(node).await?;
+    let successor = model.local_node().clone();
+    let mut expected = old.clone();
+    expected.replica = dropped_replica(&old.replica);
+    expected.replica.node = successor.clone();
+    assert_eq!(
+        model.inspect_volatile_tombstone().map_err(err)?,
+        Some((&expected, false))
+    );
+    cluster.restart_node_infrastructure(node).await?;
+    assert_eq!(cluster.ledger.current_membership()?, promoted);
+    assert_eq!(cluster.ledger.placements[lost].observed, Observed::Absent);
+    let restore = format!("restore-{node}");
+    cluster
+        .rebuild_replica(&restore, partition, failed.clone(), node)
+        .await?;
+    cluster.wait_operation(&restore, budget).await?;
+    assert_eq!(cluster.ledger.primary_index(), primary);
+    assert!(cluster
+        .ledger
+        .current_membership()?
+        .replicas
+        .0
+        .iter()
+        .any(|r| {
+            r.node == successor
+                && r.id > old.replica.id
+                && r.instance > old.replica.instance
+                && r.current_role == NativeReplicaRole::Secondary
+                && r.up
+        }));
+    let after = cluster.status();
+    for i in survivors() {
+        for field in ["node_instance", "node_pid", "app_pid"] {
+            assert_eq!(after["nodes"][i][field], before["nodes"][i][field]);
+        }
+    }
+    let last = next + 1;
+    assert!(
+        data_contact(&endpoint, format!("write {last}\n").as_bytes())
+            .contains(&format!("committed={last}"))
+    );
+    until(cluster, |c| {
+        c.status()["nodes"][lost]["retained_work"]["app_observation"]["idle_data"]["provider"]
+            ["last"]
+            == last
+    })
+    .await;
+    Ok(failed)
 }
 
 #[tokio::test]
@@ -141,7 +395,7 @@ async fn paused_secondaries_block_write_quorum_then_resume_original_requests_and
             assert!(pids[0] != pids[1] && pids[0] != pids[2] && pids[1] != pids[2]);
             let mut paused = vec![];
             for &pid in &pids[1..] {
-                paused.push(PausedApplication::pause(pid).await?);
+                paused.push(PausedProcess::pause(pid).await?);
             }
 
             let mut pending =

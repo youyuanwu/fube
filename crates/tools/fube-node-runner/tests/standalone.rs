@@ -1804,7 +1804,9 @@ async fn capture_removal_rollover(
 ) -> Vec<LfumUpload> {
     hold_rollover(fm, fixture).await;
     let frozen: Vec<_> = fm.uploaded.iter().map(|u| u.clone().unwrap()).collect();
-    retained.append(&mut fm.older_uploads);
+    // Retire the previous generation while its original response slots
+    // are still live, before waiting on another process barrier.
+    reply_older_removal_rollovers(fm, retained).await;
     for (index, mut incoming) in std::mem::take(&mut fm.held_uploads) {
         if hold.contains(&index) {
             retained.push((index, incoming));
@@ -2003,7 +2005,9 @@ async fn standalone_lfum_during_removal_supersession_preserves_pc_uploads_quorum
             }
             None
         };
-        let removing = capture_removal_rollover(&mut fm, &mut fixture, &held, &mut retained).await;
+        let removing =
+            capture_removal_rollover(&mut fm, &mut fixture, &[target as usize - 1], &mut retained)
+                .await;
         if checkpoint == 1 {
             assert_eq!(
                 removing[target as usize - 1].units.0[0].intermediate,
@@ -2091,8 +2095,8 @@ async fn standalone_lfum_during_removal_supersession_preserves_pc_uploads_quorum
         hold_rollover(&mut fm, &mut fixture).await;
         for (index, incoming) in retained.iter().chain(&fm.older_uploads) {
             let body = decode_lfum_upload(&incoming.message).unwrap();
-            if body.generation == frozen[*index].generation {
-                assert_eq!(body, frozen[*index]);
+            if body.generation == removing[*index].generation {
+                assert_eq!(body, removing[*index]);
             }
         }
         for index in 0..target as usize {
@@ -4852,6 +4856,9 @@ async fn repair_with_lfum(
         assert!(application(endpoint, "write-more")
             .await
             .contains("committed=2 value=continued"));
+        assert!(!primary_work
+            .join("local-current-configuration.held")
+            .exists());
         fs::write(
             secondary_work.join("local-secondary-role.release"),
             b"finish original role so native Close can drain",
@@ -4872,8 +4879,9 @@ async fn repair_with_lfum(
             );
         }
         assert_eq!(fm.configured.len(), completed_before);
+        // A closed FT can ACK a retried Activate, but cannot release END.
         assert!(!primary_work
-            .join("local-current-configuration.held")
+            .join("local-current-configuration.release")
             .exists());
         assert_eq!(
             fixture.status(destination)["host_replacement_count"],

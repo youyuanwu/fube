@@ -1,0 +1,457 @@
+//! A configured peer survives local host loss, including during S/S rebuild.
+use super::*;
+use NativeReplicaRole::{Idle, Primary, Secondary};
+use NativeReplicaState::{InBuild, Ready, StandBy};
+
+const PRIMARY_STEP: i64 = 0x1_0000_0001;
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct Membership {
+    pub(super) remote: Replica,
+    pub(super) intermediate: Epoch,
+    pub(super) history: ReplicaDeactivationInfo,
+    // Kept separately in format 6 until the peer acknowledges Deactivate.
+    #[serde(skip)]
+    pub(super) unconfirmed_peer: Option<ReplicaDeactivationInfo>,
+}
+
+impl Membership {
+    pub(super) fn validate(&self, body: &AddInstance) -> Result<()> {
+        let local = &body.replica;
+        let remote = &self.remote;
+        let unit = &body.unit;
+        let stable = unit.previous == Epoch::default();
+        let recovery = !stable
+            && matches!(
+                (local.previous_role, remote.previous_role),
+                (Primary, Secondary) | (Secondary, Primary)
+            );
+        if let Some(old) = &self.unconfirmed_peer {
+            if !recovery
+                || local.current_role != Primary
+                || remote.current_role != Secondary
+                || remote.state != InBuild
+                || recovery_round(unit.previous, self.history.epoch) == 0
+                || !rebuild::valid_history(old, self.history.epoch)
+                || (unit.previous.older_than(old.epoch)
+                    && recovery_round(unit.previous, old.epoch) == 0)
+                || !old.epoch.primary().older_than(self.history.epoch.primary())
+                || old.catchup_lsn > self.history.catchup_lsn
+            {
+                return Err(Failure::Admission("invalid unconfirmed peer history"));
+            }
+        }
+        let roles = if recovery {
+            let intermediate = self.intermediate == unit.current;
+            let promoted = self.history.epoch == unit.current;
+            // A local restart replaces any of these states with StandBy,
+            // without changing the peer's state, history or IC.
+            let phase = matches!(
+                (
+                    local.current_role,
+                    local.state,
+                    remote.state,
+                    promoted,
+                    intermediate
+                ),
+                (Primary | Idle, StandBy | InBuild, InBuild, false, false)
+                    | (Primary, StandBy | Ready, InBuild | Ready, true, true)
+                    | (Secondary, StandBy, InBuild, false, false)
+                    | (Idle, StandBy | Ready, Ready, true, true)
+                    | (Secondary, StandBy | Ready, Ready, true, false)
+            );
+            let prior_catchup = recovery_round(unit.previous, self.history.epoch) > 0
+                && recovery_round(self.history.epoch, unit.current) > 0;
+            // A new DoReconfiguration clears the Primary's IC. A GetLSN
+            // does not clear the destination's previous Deactivate evidence.
+            let retained_ic = prior_catchup
+                && local.current_role == Idle
+                && self.intermediate == self.history.epoch;
+            self.valid_recovery_roles(body, promoted)
+                && (self.intermediate == Epoch::default() || intermediate || retained_ic)
+                && (promoted || prior_catchup || !unit.previous.older_than(self.history.epoch))
+                && phase
+        } else {
+            let (primary, secondary) = match (local.current_role, remote.current_role) {
+                (Primary, Secondary) => (local, remote),
+                (Secondary, Primary) => (remote, local),
+                _ => {
+                    return Err(Failure::Admission(
+                        "expected persisted Primary and Secondary",
+                    ))
+                }
+            };
+            if stable {
+                primary.previous_role == NativeReplicaRole::None
+                    && secondary.previous_role == NativeReplicaRole::None
+                    && self.intermediate == Epoch::default()
+            } else {
+                primary.previous_role == Primary
+                    && secondary.previous_role == Idle
+                    && unit.previous.data_loss == unit.current.data_loss
+                    && unit.previous.configuration.checked_add(1)
+                        == Some(unit.current.configuration)
+                    && unit.previous.primary() == unit.current.primary()
+                    && (self.intermediate == Epoch::default()
+                        || (local.current_role == Primary && self.intermediate == unit.current))
+            }
+        };
+        if !roles
+            || (!recovery && (!matches!(local.state, StandBy | Ready) || remote.state != Ready))
+            || unit.target != 2
+            || unit.minimum != 1
+            || body.service.target != 2
+            || body.service.minimum != 1
+            || local.node.id == remote.node.id
+            || remote.node.instance == 0
+            || remote.id < 0
+            || remote.id == local.id
+            || remote.instance < 0
+            || !remote.up
+            || [local, remote]
+                .iter()
+                .any(|r| r.current_role != Primary && !r.service_endpoint.is_empty())
+            || !rebuild::valid_history(&self.history, unit.current)
+        {
+            return Err(Failure::Admission("invalid persisted membership"));
+        }
+        Ok(())
+    }
+
+    fn valid_recovery_roles(&self, body: &AddInstance, promoted: bool) -> bool {
+        let unit = &body.unit;
+        let local = &body.replica;
+        let roles = (
+            local.previous_role,
+            local.current_role,
+            self.remote.current_role,
+        );
+        let round = recovery_round(unit.previous, unit.current);
+        if round == 0 {
+            return false;
+        }
+        match roles {
+            // A fresh FM round after interrupted GetLSN can keep the same
+            // candidate and the original PC, rather than exchanging roles.
+            (Primary, Primary, Secondary) | (Secondary, Secondary | Idle, Primary) => true,
+            (Secondary, Primary, Secondary) => round >= 2,
+            // CreateReplica changes only the local role until Deactivate.
+            (Primary, Idle, Secondary) => round >= 2 && !promoted,
+            (Primary, Idle | Secondary, Primary) => {
+                recovery_round(unit.previous, self.history.epoch) >= 2
+            }
+            _ => false,
+        }
+    }
+
+    pub(super) fn check_size(&self, body: &AddInstance, limit: usize) -> Result<()> {
+        if storage_load::encode_membership(body, Phase::Ready, self)?.len() > limit {
+            return Err(Failure::Capacity);
+        }
+        Ok(())
+    }
+
+    pub(super) fn clear_remote_runtime(&mut self) {
+        self.remote.first_lsn = -1;
+        self.remote.last_lsn = -1;
+        self.remote.service_endpoint.clear();
+        self.remote.replication_endpoint.clear();
+    }
+
+    fn role(&self, replica: &Replica) -> NativeReplicaRole {
+        if self.intermediate == Epoch::default() {
+            NativeReplicaRole::None
+        } else if replica.current_role == Idle {
+            // Deactivate confirmed S/S but the local runtime is still Idle.
+            Secondary
+        } else {
+            replica.current_role
+        }
+    }
+
+    fn remote_info(&self) -> ReplicaInfo {
+        let mut description = self.remote.clone();
+        description.first_lsn = -1;
+        description.last_lsn = -1;
+        ReplicaInfo {
+            description,
+            intermediate_role: self.role(&self.remote),
+        }
+    }
+
+    pub(super) fn append_report(&self, info: &mut FailoverUnitInfo) {
+        info.intermediate = self.intermediate;
+        let local = &mut info.replicas.0[0];
+        local.intermediate_role = self.role(&local.description);
+        info.replicas.0.push(self.remote_info());
+    }
+
+    pub(super) fn matches_report(&self, info: &FailoverUnitInfo, owner: &Replica) -> bool {
+        matches!(info.replicas.0.as_slice(), [local, remote]
+            if info.intermediate == self.intermediate
+                && local.description.previous_role == owner.previous_role
+                && local.description.current_role == owner.current_role
+                && local.intermediate_role == self.role(owner)
+                && *remote == self.remote_info())
+    }
+}
+
+// Zero is not a recovery round. A retained PC can span multiple exact
+// Primary increments, but every new request must still advance by just one.
+fn recovery_round(pc: Epoch, cc: Epoch) -> i64 {
+    if pc == Epoch::default()
+        || pc.configuration < 0
+        || pc.data_loss != cc.data_loss
+        || cc.configuration <= pc.configuration
+    {
+        return 0;
+    }
+    let delta = cc.configuration - pc.configuration;
+    if delta % PRIMARY_STEP == 0 {
+        delta / PRIMARY_STEP
+    } else {
+        0
+    }
+}
+
+fn reopened_from(local: &Replica, saved: &Replica) -> bool {
+    local.node.id == saved.node.id
+        && local.node.instance >= saved.node.instance
+        && saved.node.instance != 0
+        && local.id == saved.id
+        && saved.instance.checked_add(1) == Some(local.instance)
+        && local.version == saved.version
+        && local.up
+        && local.state == StandBy
+        && saved.up
+        && saved.service_endpoint.is_empty()
+        && saved.replication_endpoint.is_empty()
+        && (saved.first_lsn, saved.last_lsn) == (-1, -1)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum PairHistory {
+    Shared,
+    PrimaryAdvanced,
+}
+
+pub(super) fn interrupted_pair(p: &FailoverUnitInfo, s: &FailoverUnitInfo) -> Option<PairHistory> {
+    use PairHistory::{PrimaryAdvanced, Shared};
+    let ([primary, old_s], [secondary, old_p]) = (p.replicas.0.as_slice(), s.replicas.0.as_slice())
+    else {
+        return None;
+    };
+    let mut unit = p.unit.clone();
+    unit.previous = s.unit.previous;
+    if p.unit.previous == Epoch::default()
+        || p.unit.previous.data_loss != p.unit.current.data_loss
+        || s.unit != unit
+        || s.service != p.service
+        || p.local_deleted
+        || s.local_deleted
+        || p.report_from_primary
+        || s.report_from_primary
+        || primary.description.current_role != Primary
+        || old_s.description.current_role != Secondary
+        || !reopened_from(&primary.description, &old_p.description)
+        || !reopened_from(&secondary.description, &old_s.description)
+    {
+        return None;
+    }
+    let pc = (
+        primary.description.previous_role,
+        old_s.description.previous_role,
+    );
+    let round = recovery_round(p.unit.previous, p.unit.current);
+    // The original Secondary can only start a build after a redirect.
+    let first_build = if pc.0 == Primary { 1 } else { 2 };
+    let recovery =
+        matches!(pc, (Primary, Secondary) | (Secondary, Primary)) && round >= first_build;
+    let same_pc = recovery
+        && s.unit.previous == p.unit.previous
+        && old_p.description.previous_role == pc.0
+        && secondary.description.previous_role == pc.1;
+    let no_secondary_ic = s.intermediate == Epoch::default()
+        && secondary.intermediate_role == NativeReplicaRole::None
+        && old_p.intermediate_role == NativeReplicaRole::None;
+    // GetLSN preserves the destination's configuration. In particular, a
+    // redirected build starts with P/P opposite S/P, then P/I opposite S/P.
+    let destination = (
+        secondary.description.current_role,
+        old_p.description.current_role,
+    );
+    let retained_ic = recovery_round(s.unit.previous, s.intermediate) >= first_build
+        && recovery_round(s.intermediate, s.unit.current) > 0
+        && destination == (Idle, Primary)
+        && secondary.intermediate_role == Secondary
+        && old_p.intermediate_role == Primary;
+    let prior_view = destination == (pc.1, pc.0)
+        || (destination == (Idle, pc.0)
+            && (p.intermediate == p.unit.current || round > first_build))
+        || (pc.0 == Secondary && round >= 3 && matches!(destination, (Idle | Secondary, Primary)));
+    let querying = same_pc
+        && old_s.description.state == InBuild
+        && old_p.description.state == InBuild
+        && (retained_ic || (no_secondary_ic && prior_view));
+    if p.intermediate == Epoch::default() {
+        // Neither side passed catch-up. The unfinished CC is an epoch fence,
+        // not an activated configuration that can replace the original PC.
+        return (querying
+            && [primary, old_s]
+                .iter()
+                .all(|r| r.intermediate_role == NativeReplicaRole::None))
+        .then_some(Shared);
+    }
+
+    if p.intermediate != p.unit.current
+        || primary.intermediate_role != Primary
+        || old_s.intermediate_role != Secondary
+    {
+        return None;
+    }
+    if querying {
+        return Some(PrimaryAdvanced);
+    }
+    if old_p.description.state != Ready || old_p.description.current_role != Primary {
+        return None;
+    }
+    if same_pc && secondary.description.current_role == Idle {
+        // S/S/I or P/S/I proves Deactivate committed even if its reply was lost.
+        return (matches!(old_s.description.state, InBuild | Ready)
+            && s.intermediate == s.unit.current
+            && secondary.intermediate_role == Secondary
+            && old_p.intermediate_role == Primary)
+            .then_some(Shared);
+    }
+    if old_s.description.state != Ready
+        || secondary.description.current_role != Secondary
+        || !no_secondary_ic
+    {
+        return None;
+    }
+    if same_pc {
+        return Some(Shared);
+    }
+    // The Secondary cleared PC on activation while the Primary still
+    // reports IC. Only their shared CC can now be the next FM baseline.
+    let admission = pc == (Primary, Idle)
+        && p.unit.previous.configuration.checked_add(1) == Some(p.unit.current.configuration);
+    ((admission || recovery)
+        && s.unit.previous == Epoch::default()
+        && secondary.description.previous_role == NativeReplicaRole::None
+        && old_p.description.previous_role == NativeReplicaRole::None)
+        .then_some(Shared)
+}
+
+pub(super) fn recovery_unit(body: &AddInstance, retain_pc: bool) -> Result<FailoverUnit> {
+    let mut unit = body.unit.clone();
+    if body.replica.state != StandBy
+        || (retain_pc && recovery_round(unit.previous, unit.current) == 0)
+    {
+        return Err(Failure::Admission("unexpected StandBy recovery round"));
+    }
+    if !retain_pc {
+        unit.previous = unit.current;
+    }
+    unit.current.configuration = unit
+        .current
+        .configuration
+        .checked_add(PRIMARY_STEP)
+        .ok_or(Failure::Capacity)?;
+    Ok(unit)
+}
+
+pub(super) fn identity(target: &Replica) -> Replica {
+    Replica {
+        node: target.node.clone(),
+        id: target.id,
+        instance: target.instance,
+        ..Default::default()
+    }
+}
+
+pub(super) fn query(body: &AddInstance, target: &Replica) -> GetLsn {
+    AddInstance {
+        unit: body.unit.clone(),
+        service: body.service.clone(),
+        replica: identity(target),
+    }
+}
+
+fn matches_owner(member: &Replica, owner: &Replica) -> bool {
+    let mut expected = owner.clone();
+    expected.previous_role = owner.current_role;
+    if owner.current_role == Idle {
+        expected.current_role = Secondary;
+    }
+    // FM need not know the RAP progress or published endpoints. It cannot
+    // replace them, and the outgoing vector always uses our committed copy.
+    if member.service_endpoint.is_empty() {
+        expected.service_endpoint.clear();
+    }
+    if member.replication_endpoint.is_empty() {
+        expected.replication_endpoint.clear();
+    }
+    if (member.first_lsn, member.last_lsn) == (-1, -1) {
+        expected.first_lsn = -1;
+        expected.last_lsn = -1;
+    }
+    *member == expected
+}
+
+pub(super) fn admission(
+    ft: &Standby,
+    request: &DoReconfiguration,
+    limit: usize,
+) -> Result<(AddInstance, Membership)> {
+    let config = &request.configuration;
+    let build = ft
+        .build
+        .as_ref()
+        .ok_or(Failure::Unsupported("not a persisted build Primary"))?;
+    let idle = build.ready_idle().ok_or(Failure::Admission(
+        "admission requires committed Ready Idle",
+    ))?;
+    let mut expected = ft.body.unit.clone();
+    expected.previous = expected.current;
+    expected.current.configuration = expected
+        .current
+        .configuration
+        .checked_add(1)
+        .ok_or(Failure::Capacity)?;
+    if !ft.primary.complete()
+        || ft.membership.is_some()
+        || request.phase0_duration != i64::MAX
+        || config.unit != expected
+        || config.service != ft.body.service
+        || config.replicas.0.len() != 2
+        || !config
+            .replicas
+            .0
+            .iter()
+            .any(|r| matches_owner(r, &ft.body.replica))
+        || !config.replicas.0.iter().any(|r| matches_owner(r, idle))
+    {
+        return Err(Failure::Admission(
+            "admission changed the epoch, service or replica owners",
+        ));
+    }
+    let mut local = ft.body.clone();
+    local.unit = expected;
+    local.replica.previous_role = Primary;
+    let mut remote = idle.clone();
+    remote.previous_role = Idle;
+    remote.current_role = Secondary;
+    // Reserve space for the largest row before accepting the FM intent:
+    // the intermediate epoch is populated only after catch-up commits.
+    let mut membership = Membership {
+        remote,
+        intermediate: local.unit.current,
+        history: build.history.clone(),
+        unconfirmed_peer: None,
+    };
+    membership.check_size(&local, limit)?;
+    membership.intermediate = Epoch::default();
+    membership.check_size(&local, limit)?;
+    Ok((local, membership))
+}

@@ -3,8 +3,7 @@ use super::remote_replicas::RemoteCommand;
 use super::*;
 use fube_core::protocol::{NativeProxyFlags, NativeReplicaRole, NativeReplicaState};
 
-const DEMOTE_COMPLETED: i64 = 0x80071d24u32 as i32 as i64;
-use fube_core::protocol::STATE_CHANGED_ON_DATA_LOSS as STATE_CHANGED;
+use fube_core::protocol::{DEMOTE_COMPLETED, STATE_CHANGED_ON_DATA_LOSS as STATE_CHANGED};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Update {
@@ -722,7 +721,9 @@ impl Registry {
             if stale(&state.request, &request) || !state.valid.load(Ordering::Acquire) {
                 return Ok(());
             }
-            let epoch = api_epoch(&state.request.unit.current);
+            // The cancel can arrive before RAP admits the demotion. Fence its
+            // requested epoch too, so a delayed UpdateConfiguration cannot run.
+            let epoch = api_epoch(&request.unit.current);
             let Some(revision) = state.operations.cancel_catch_up(epoch)? else {
                 return Ok(());
             };

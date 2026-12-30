@@ -4,6 +4,11 @@
 // char_traits may call these C symbols even when its size/capacity arithmetic
 // was instantiated with -fshort-wchar. Supply only that raw-memory ABI boundary.
 // These routines contain no Fabric metadata, scopes, lengths or wire codec.
+extern "C" size_t wcslen(const wchar_t* value) noexcept {
+    size_t count = 0;
+    while (value[count] != 0) ++count;
+    return count;
+}
 extern "C" wchar_t* wmemcpy(wchar_t* to, const wchar_t* from, size_t count) noexcept {
     std::memcpy(to, from, count * sizeof(wchar_t)); return to;
 }

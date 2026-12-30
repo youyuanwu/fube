@@ -528,6 +528,16 @@ async fn aborted_swap_updates_primary_epoch_without_repeating_role_callbacks() {
     let mut h = Harness::new().await;
     let (calls, mut restore, failed) = failed_demotion(&mut h, 34).await;
     assert_eq!(failed.error.error, -996);
+    let partition = calls.partitions.lock().unwrap()[0].clone();
+    assert_eq!(partition.access_status().unwrap(), (G, T));
+    let mut cancel = control(&restore, "CancelCatchupReplicaSet", vec![]);
+    cancel.runtime = request(&h, 2, 1, 34).runtime;
+    h.send("CancelCatchupReplicaSet", &cancel).await;
+    let reply: ProxyReply =
+        from_slice(&h.receive("CancelCatchupReplicaSetReply").await.body).unwrap();
+    assert_eq!(reply.error.error, 0);
+    assert_eq!(partition.access_status().unwrap(), (G, T));
+    h.engine.shared.stateful.wait_idle([2; 16]).await;
     let before = calls.events.lock().unwrap().len();
     restore.unit.current.configuration += 1 << 32;
     restore.local.current_role = NativeReplicaRole::Primary;
@@ -541,6 +551,38 @@ async fn aborted_swap_updates_primary_epoch_without_repeating_role_callbacks() {
         ["epoch", "catchupConfiguration", "waitQuorum"]
     );
     assert!(!h.engine.shared.stateful.endpoint_is_pending([2; 16]));
+    assert_eq!(partition.access_status().unwrap(), (G, T));
+}
+
+#[tokio::test]
+async fn cancellation_before_demotion_admission_fences_the_requested_epoch() {
+    let mut h = Harness::new().await;
+    let calls = register(&h);
+    let open = request(&h, 2, 1, 20);
+    h.send("ReplicaOpen", &open).await;
+    h.receive("ReplicaOpenReply").await;
+    h.engine.shared.stateful.wait_idle([2; 16]).await;
+    let mut local = open.local.clone();
+    local.previous_role = NativeReplicaRole::Primary;
+    local.current_role = NativeReplicaRole::Secondary;
+    let mut target = peer(&open.local, 2);
+    target.current_role = NativeReplicaRole::Primary;
+    let mut demote = control(&open, "UpdateConfiguration", vec![local.clone(), target]);
+    demote.local = local;
+    demote.unit.previous = open.unit.current.clone();
+    demote.unit.current.configuration += 1 << 32;
+    demote.flags = NativeProxyFlags::CATCH_UP;
+    let mut cancel = control(&demote, "CancelCatchupReplicaSet", vec![]);
+    cancel.runtime = open.runtime;
+    h.send("CancelCatchupReplicaSet", &cancel).await;
+    let reply: ProxyReply =
+        from_slice(&h.receive("CancelCatchupReplicaSetReply").await.body).unwrap();
+    assert_eq!(reply.error.error, 0);
+    h.engine.shared.stateful.wait_idle([2; 16]).await;
+    let before = calls.events.lock().unwrap().clone();
+    h.send("UpdateConfiguration", &demote).await;
+    h.no_reply().await;
+    assert_eq!(*calls.events.lock().unwrap(), before);
 }
 
 #[tokio::test]

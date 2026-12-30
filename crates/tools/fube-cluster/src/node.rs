@@ -109,9 +109,23 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
         .await
         .map_err(err)??
         .ok_or("owner vanished before admission")?;
-    if !matches!(admission, NodeControl::Admit {}) {
-        return Err("Node startup requires one-use launch admission".into());
-    }
+    let mut durable = match admission {
+        NodeControl::Admit {} => None,
+        NodeControl::ResumeSqliteRa {} if launch.restart_session().is_ok() => None,
+        NodeControl::AdmitSqliteRa {}
+            if launch.profile.restart_profile().is_ok()
+                || launch.profile.configured_inventory() =>
+        {
+            Some(
+                launch
+                    .ra_binding()
+                    .create_new(launch.ra_path(), Settings::default())
+                    .await
+                    .map_err(err)?,
+            )
+        }
+        _ => return Err("Node startup requires one-use launch admission".into()),
+    };
     let (stream, _) = tokio::time::timeout(Duration::from_secs(20), listener.accept())
         .await
         .map_err(err)?
@@ -120,11 +134,47 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
     let fabric = FabricVersionInstance::native_default();
     let up = NodeUp::fresh_stateless(launch.name(), "fube-cluster-local".into(), address, fabric)
         .map_err(err)?;
-    let (ack, generation) = targets
-        .bootstrap_fresh(&launch.fm, &up, Instant::now() + Duration::from_secs(20))
+    let settings = ra::Settings {
+        max_outstanding: 32,
+        remote_replica_progress_query_wait_ms: launch.remote_replica_progress_query_wait_ms,
+        max_service_types: 1,
+        notification_batch_count: 1,
+        notification_batch_bytes: LIMIT,
+        max_queued_bytes: 2 * 1024 * 1024,
+        ..ra::Settings::default()
+    };
+    enum Startup {
+        Recovered(fube_node::local::VolatileStartup),
+        Fresh(NodeUpAck, GenerationHeader),
+    }
+    let startup = if matches!(admission, NodeControl::ResumeSqliteRa {}) {
+        let (startup, store) = fube_node::local::VolatileStartup::bootstrap_volatile(
+            &mut targets,
+            launch.ra_binding(),
+            &launch.ra_path(),
+            launch.restart_session()?,
+            up.node.clone(),
+            settings.clone(),
+            // Allow the 30s FM report retry after a lost registration reply.
+            Instant::now() + crate::restart::RA_BOOTSTRAP_TIMEOUT,
+        )
         .await?;
-    // No RA/Hosting/process authority exists until BOTH native semantic
-    // bootstrap exchanges completed for this original session.
+        // Preparation may construct Hosting, but cannot start the app.
+        let release = tokio::time::timeout(Duration::from_secs(10), control.next(launch))
+            .await
+            .map_err(err)??;
+        if !matches!(release, Some(NodeControl::PrepareRecoveredHosting {})) {
+            return Err("missing recovered Hosting preparation".into());
+        }
+        durable = Some(store);
+        Startup::Recovered(startup)
+    } else {
+        let (ack, generation) = targets
+            .bootstrap_fresh(&launch.fm, &up, Instant::now() + Duration::from_secs(20))
+            .await?;
+        Startup::Fresh(ack, generation)
+    };
+    // Hosting starts only after NodeUp and the final inventory reply.
     private_dir(&launch.directory.join("hosting"))?;
     let mut options = Options::new(launch.directory.join("hosting"));
     if launch.profile.peer_replicas() || launch.profile.configured_sizes().is_some() {
@@ -146,46 +196,37 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
         name: launch.name(),
         ip: std::net::Ipv4Addr::LOCALHOST.into(),
     });
-    let store = Arc::new(
-        Store::new(Box::new(MemoryBackend::new()), Settings::default())
+    let store = Arc::new(match durable {
+        Some(store) => store,
+        None => Store::new(Box::new(MemoryBackend::new()), Settings::default())
             .await
             .map_err(err)?,
-    );
-    let admission = ra::Admission {
-        local_node: launch.node.clone(),
-        fm_source: launch.fm.clone(),
-        generation: launch.generation.number.clone(),
-        owner_ready: true,
-        node_open: true,
-        node_activated: true,
-        fabric_upgrading: false,
-    };
+    });
     write_json(
         &launch.directory.join("activation-acquired.json"),
         &serde_json::json!({"deployment":launch.deployment,"session":launch.session,
             "node_pid":std::process::id()}),
     )?;
-    let mut node = Node::new(
-        Activation::new(options).map_err(err)?,
-        store.clone(),
-        admission,
-        ra::Settings {
-            max_outstanding: 32,
-            remote_replica_progress_query_wait_ms: launch.remote_replica_progress_query_wait_ms,
-            max_service_types: 1,
-            notification_batch_count: 1,
-            notification_batch_bytes: LIMIT,
-            max_queued_bytes: 2 * 1024 * 1024,
-            ..ra::Settings::default()
-        },
-    )
-    .map_err(err)?;
-    if !launch.peers.is_empty() {
-        node.bind_peers(launch.peers.iter().map(|p| p.node.clone()).collect())
+    let activation = Activation::new(options).map_err(err)?;
+    let mut node = match startup {
+        Startup::Recovered(recovered) => recovered.into_node(activation).map_err(err)?,
+        Startup::Fresh(ack, generation) => {
+            let node = Node::new(
+                activation,
+                store.clone(),
+                launch.ra_binding().initial_admission(),
+                settings,
+            )
             .map_err(err)?;
-    }
-    node.apply_fresh_node_up_ack(&ack, &generation)
-        .map_err(err)?;
+            if !launch.peers.is_empty() {
+                node.bind_peers(launch.peers.iter().map(|p| p.node.clone()).collect())
+                    .map_err(err)?;
+            }
+            node.apply_fresh_node_up_ack(&ack, &generation)
+                .map_err(err)?;
+            node
+        }
+    };
     let mut adapter = Adapter::default();
     let mut arguments = if (launch.profile.peer_replicas()
         || launch.profile.configured_sizes().is_some())
@@ -204,18 +245,38 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
         arguments.push(("TargetReplicaSetSize".into(), target.to_string()));
         arguments.push(("MinReplicaSetSize".into(), minimum.to_string()));
     }
-    let started = node
-        .start(&launch.package, APPLICATION, &arguments)
-        .map_err(err);
-    let startup = if started.is_ok() {
-        actual_profile(&node).and_then(|profile| {
-            profile.validate(launch)?;
-            metadata.profile = Some(profile);
-            write_json(&launch.directory.join("profile.json"), &metadata)
-        })
-    } else {
-        started
-    };
+    let startup = async {
+        if matches!(admission, NodeControl::ResumeSqliteRa {}) {
+            write_json(&launch.directory.join("app-request.json"), &metadata)?;
+            let permit = tokio::time::timeout(Duration::from_secs(10), control.next(launch))
+                .await
+                .map_err(err)??;
+            if !matches!(permit, Some(NodeControl::LaunchRecoveredApp {})) {
+                return Err("missing recovered app launch permission".to_string());
+            }
+        }
+        node.start(&launch.package, APPLICATION, &arguments)
+            .map_err(err)?;
+        let profile = actual_profile(&node)?;
+        profile.validate(launch)?;
+        metadata.profile = Some(profile);
+        if matches!(admission, NodeControl::ResumeSqliteRa {}) {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                let host = recovered_host(&node, &metadata).await?;
+                write_json(&launch.directory.join("recovered-host.json"), &host)?;
+                if control.next(launch).await? != Some(host.confirmation(launch)?)
+                    || recovered_host(&node, &metadata).await?.runtime_id != host.runtime_id
+                {
+                    return Err("missing recovered app ownership confirmation".to_string());
+                }
+                Ok(())
+            })
+            .await
+            .map_err(err)??;
+        }
+        write_json(&launch.directory.join("profile.json"), &metadata)
+    }
+    .await;
     let mut link = Some(link);
     let mut connections: Vec<_> = launch
         .peers
@@ -276,6 +337,8 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
                                         failure = Some("peer control slot is outside the configured topology".into());
                                         break;
                                     }
+                                    // An interrupted rebind may have installed a listener but never dialed it.
+                                    peer_listeners[slot].take();
                                     if let Err(error) = peers::fence(launch, slot, instance, &mut node, &mut adapter, &mut connections).await {
                                         failure = Some(error); break;
                                     }
@@ -315,7 +378,24 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
                                     connection.dialed = true;
                                     peer_listeners[slot].take();
                                     match dial_peer_target(&mut targets, &launch.peers[slot], address).await {
-                                        Ok(link) => connection.link = Some(link),
+                                        Ok(link) => {
+                                            connection.link = Some(link);
+                                            if matches!(admission, NodeControl::ResumeSqliteRa {}) {
+                                                if let Err(error) = write_json(
+                                                    &launch.directory.join(format!("peer-connected-{slot}.json")),
+                                                    &PeerDialReceipt {
+                                                        deployment: launch.deployment.clone(),
+                                                        session: launch.session.clone(),
+                                                        node_pid: std::process::id(),
+                                                        peer: launch.peers[slot].node.clone(),
+                                                        address,
+                                                    },
+                                                ) {
+                                                    failure = Some(error);
+                                                    break;
+                                                }
+                                            }
+                                        }
                                         Err(error) => adapter.record_peer_error(error),
                                     }
                                 }
@@ -737,6 +817,13 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
                         "package_sequence":node.activation().identity().map(|identity| identity.code.package_sequence),
                     })
                 });
+                let removal_observation = |removal: &ra::RemoteRemoval| {
+                    serde_json::json!({
+                        "fm_owned":removal.fm_request.is_some(),
+                        "replica":removal.replica,
+                        "result":removal.result, "detail":removal.detail,
+                    })
+                };
                 let remote_idle =
                     state
                         .and_then(|state| state.remote_idles.first())
@@ -750,11 +837,7 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
                                 "build":remote.build.as_ref().map(|build| serde_json::json!({
                                     "result":build.result, "detail":build.detail,
                                 })),
-                                "removal":remote.removal.as_ref().map(|removal| serde_json::json!({
-                                    "fm_owned":removal.fm_request.is_some(),
-                                    "replica":removal.replica,
-                                    "result":removal.result, "detail":removal.detail,
-                                })),
+                                "removal":remote.removal.as_ref().map(removal_observation),
                             })
                         });
                 let app_logs = node.activation().logs();
@@ -792,6 +875,7 @@ async fn run_owned(launch: &mut Launch) -> Result<()> {
                         "replica":r.body.replica.0.replica, "reply":r.reply,
                         "ready":r.ready && r.removal.is_none(),
                         "build":r.build.as_ref().map(|b| serde_json::json!({"result":b.result,"detail":b.detail})),
+                        "removal":r.removal.as_ref().map(removal_observation),
                     })).collect::<Vec<_>>()),
                     "peer_command_error":adapter.peer_command_error(),
                     "peer_idle":remote_idle, "local_replica":local_replica,
@@ -1023,6 +1107,41 @@ fn publish_host_loss(launch: &Launch, node: &Node, published: &mut bool) -> Resu
     *published = true;
     Ok(())
 }
+async fn recovered_host(node: &Node, metadata: &Metadata) -> Result<RecoveredHost> {
+    let activation = node.activation();
+    let identity = activation.identity().ok_or("missing recovered host")?;
+    let premise = activation.premise().ok_or("missing recovered package")?;
+    let profile = metadata.profile.as_ref().ok_or("missing recovered app")?;
+    loop {
+        let status = activation
+            .session_status()
+            .map_err(err)?
+            .ok_or("missing recovered Hosting session")?;
+        if status.loss.is_some() || status.cleanup.is_some() || status.runtimes.len() > 1 {
+            return Err("lost or ambiguous recovered Hosting session".into());
+        }
+        if let [runtime] = status.runtimes.as_slice() {
+            if !status.connected
+                || !status.registered_host
+                || runtime.process_id != profile.app_pid
+                || runtime.host_id != identity.host_id
+                || runtime.package != premise.package
+                || runtime.version != premise.version
+                || runtime.package_instance_sequence != identity.code.package_sequence
+                || runtime.code_package != profile.code_package
+            {
+                return Err("runtime does not belong to the recovered app".into());
+            }
+            return Ok(RecoveredHost {
+                metadata: metadata.clone(),
+                host_id: runtime.host_id.clone(),
+                runtime_id: runtime.runtime_id.clone(),
+            });
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
 fn actual_profile(node: &Node) -> Result<ActualProfile> {
     let activation = node.activation();
     let identity = activation

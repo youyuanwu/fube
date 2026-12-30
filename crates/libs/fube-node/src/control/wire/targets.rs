@@ -1,4 +1,6 @@
 //! Static logical targets above generation-bound native connections.
+mod startup;
+
 use super::{err, GenerationHeader, Link, NodeInstance, Result, Role};
 use fube_ra::protocol::{NodeUp, NodeUpAck, ReplicaUp};
 use std::net::{IpAddr, SocketAddr};
@@ -25,8 +27,8 @@ impl Target {
         generation: GenerationHeader,
     ) -> Result<Self> {
         identity(&node)?;
-        if generation.for_fm_replica {
-            return Err("FMM target routing is unsupported".into());
+        if generation.for_fm_replica != role.is_master() {
+            return Err("target role and generation domain disagree".into());
         }
         if let Some(address) = address {
             endpoint(address)?;
@@ -185,13 +187,13 @@ impl Targets {
         body: &NodeUp,
         until: Instant,
     ) -> Result<(NodeUpAck, GenerationHeader)> {
-        if self.target(node)?.role != Role::Node {
+        if !matches!(self.target(node)?.role, Role::Node | Role::NodeToFmm) {
             return Err("NodeUp requires a Node-to-FM target".into());
         }
         timeout_at(until, async {
             loop {
                 let link = self.connect(node, until).await?;
-                if let Some(reply) = link.node_up_optional(body).await? {
+                if let Some(reply) = link.node_up_optional(body, until).await? {
                     return Ok(reply);
                 }
             }

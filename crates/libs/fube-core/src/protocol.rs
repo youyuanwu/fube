@@ -71,7 +71,8 @@ pub use shared_log::NativeSharedLogCreationFlags;
 mod rap;
 pub use rap::{
     NativeApi, NativeApiDescription, NativeApiName, NativeInterfaceName, NativeProxyFlags,
-    NativeReplicatorOperation, NativeServiceOperation, STATE_CHANGED_ON_DATA_LOSS,
+    NativeReplicatorOperation, NativeServiceOperation, DEMOTE_COMPLETED,
+    STATE_CHANGED_ON_DATA_LOSS,
 };
 mod uri;
 pub use uri::{NativeUriHostType, NativeUriType};

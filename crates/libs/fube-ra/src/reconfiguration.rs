@@ -24,6 +24,15 @@ pub struct Reconfiguration {
     pub deactivated: Vec<NodeInstance>,
     pub activated: Vec<NodeInstance>,
 }
+impl Reconfiguration {
+    pub(super) fn redirected_activation(&self) -> bool {
+        self.request.unit.previous.primary() != self.request.unit.current.primary()
+            && matches!(
+                self.stage,
+                ConfigurationStage::Secondary | ConfigurationStage::Complete
+            )
+    }
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfigurationCompletion {
     pub unit: FailoverUnit,
@@ -150,6 +159,8 @@ fn secondary_transition(body: &Configuration, old: &EntityState) -> bool {
         || old.reconfiguration.as_ref().is_some_and(|c| {
             c.secondary_loss
                 && (c.request == *body
+                    || (c.stage == ConfigurationStage::Deactivated
+                        && admission_drop(&c.request, body))
                     || (c.stage == ConfigurationStage::Complete
                         && c.request.unit.current == old.body.unit.current
                         && body.service == old.body.service
@@ -491,16 +502,91 @@ fn apply_body(state: &mut EntityState, body: &Configuration, node: &NodeInstance
     state.intermediate_configuration = None;
     Ok(())
 }
+pub(super) fn pending_idle_activation(state: &EntityState) -> Option<&Configuration> {
+    let config = state.reconfiguration.as_ref()?;
+    let local = &state.body.replica;
+    (config.stage == ConfigurationStage::Secondary
+        && !config.secondary_loss
+        && state.swap.is_none()
+        && state.peer_creation.is_some()
+        && local.previous_role == NativeReplicaRole::Idle
+        && local.current_role == NativeReplicaRole::Secondary
+        && config.request.unit.previous.primary() == config.request.unit.current.primary()
+        && config
+            .request
+            .replicas
+            .0
+            .iter()
+            .all(|r| r.up && r.state == NativeReplicaState::Ready))
+    .then_some(&config.request)
+}
+
+pub(super) fn redirect_activation(
+    current: &EntityState,
+    pending: &Configuration,
+    query: &ProgressQuery,
+    source: &NodeInstance,
+    body: Activate,
+) -> Result<Transition> {
+    let next = &body.configuration;
+    let history = &body.deactivation;
+    if source != &query.source
+        || next.unit != query.request.unit
+        || next.service != pending.service
+        || next.replicas.0.len() != pending.replicas.0.len()
+        || history.epoch.primary() != next.unit.current.primary()
+        || next.unit.current.older_than(history.epoch)
+        || history.catchup_lsn < 0
+    {
+        return Err(Failure::Admission(
+            "Activate changed the queried owner or history",
+        ));
+    }
+    for old in &pending.replicas.0 {
+        let member = local(next, &old.node)?;
+        let mut expected = old.clone();
+        if member.node == *source {
+            expected.current_role = NativeReplicaRole::Primary;
+            expected.service_endpoint = member.service_endpoint.clone();
+        } else if old.current_role == NativeReplicaRole::Primary {
+            expected.current_role = NativeReplicaRole::Secondary;
+            if !member.up {
+                expected.up = false;
+                expected.state = NativeReplicaState::Dropped;
+            }
+        }
+        expected.first_lsn = member.first_lsn;
+        expected.last_lsn = member.last_lsn;
+        if member != &expected {
+            return Err(Failure::Admission(
+                "Activate changed pending I/S membership",
+            ));
+        }
+    }
+    let mut state = current.clone();
+    state.progress_query = None;
+    state.primary_deactivation = Some((history.epoch, history.catchup_lsn));
+    let config = state.reconfiguration.as_mut().expect("pending activation");
+    config.request = body.configuration;
+    config.error = 0;
+    let effects = pending_effects(&state);
+    Ok(lifecycle::changed(state, effects, true))
+}
+
+fn rap_configuration(state: &EntityState) -> &Configuration {
+    let config = state.reconfiguration.as_ref().expect("owned configuration");
+    if config.stage == ConfigurationStage::Secondary {
+        // A redirected I/S retries the original role update at GetLSN's CC.
+        // Install the new coordinator's roles only after RAP succeeds.
+        state.configuration.as_ref().expect("pending activation")
+    } else {
+        &config.request
+    }
+}
+
 fn configuration_effect(state: &EntityState, flags: NativeProxyFlags) -> Effect {
     Effect::UpdateConfiguration {
-        body: Box::new(
-            state
-                .reconfiguration
-                .as_ref()
-                .expect("owned configuration")
-                .request
-                .clone(),
-        ),
+        body: Box::new(rap_configuration(state).clone()),
         local: Box::new(state.body.replica.clone()),
         flags,
         registration: state.runtime.clone().expect("open runtime"),
@@ -548,24 +634,154 @@ fn local_primary(state: &EntityState) -> NodeInstance {
         .expect("admitted configuration Primary")
 }
 
+fn identity(replica: &Replica) -> Replica {
+    Replica {
+        node: replica.node.clone(),
+        id: replica.id,
+        instance: replica.instance,
+        ..Replica::default()
+    }
+}
+
+/// Both native processors look up the stored ID, not the instance. Neither
+/// starts a role change or closes the replica again.
+pub(super) fn closed_configuration(
+    current: &EntityState,
+    source: &NodeInstance,
+    body: Configuration,
+    admission: &Admission,
+    activate: bool,
+) -> Result<Transition> {
+    if !admission.owner_ready || !admission.node_open {
+        return Ok(Transition::ignored(Disposition::IgnoredNotReady));
+    }
+    let members = &body.replicas.0;
+    if body.unit.id.guid.0 == FM_SERVICE_ID
+        || body.unit.id != body.unit.consistency.id
+        || body.unit.consistency != current.body.unit.consistency
+        || !body.service.stateful
+        || body.service.persisted
+        || body.service.group
+        || body.service.partitions != 1
+        || !valid_stateful_sizes(&body.service)
+        || body.unit.target != body.service.target
+        || body.unit.minimum != body.service.minimum
+        || (body.service != current.body.service
+            && !secondary_service(&current.body.service, &body.service))
+        || members.len() > MAX_CONFIGURATION_REPLICAS
+        || local(&body, source)?.current_role != NativeReplicaRole::Primary
+        || members.iter().enumerate().any(|(i, r)| {
+            r.id < 0
+                || r.instance < 0
+                || (r.current_role == NativeReplicaRole::Primary && r.node != *source)
+                || (r.id == current.body.replica.id && r.node.id != admission.local_node.id)
+                || members[..i]
+                    .iter()
+                    .any(|other| other.id == r.id || other.node == r.node)
+        })
+    {
+        return Err(Failure::Unsupported("invalid closed peer configuration"));
+    }
+    let mut state = current.clone();
+    let mut effects = vec![];
+    description::update(&mut state, &body.service, &mut effects);
+    Arc::make_mut(&mut state.body).unit.current = body.unit.current;
+    if let Some(requested) = members.iter().find(|r| r.id == state.body.replica.id) {
+        let mut replica = identity(&state.body.replica);
+        replica.instance = requested.instance;
+        let target = source.clone();
+        let body = Box::new(AddInstanceReply {
+            unit: state.body.unit.clone(),
+            replica,
+            error: 0,
+        });
+        effects.push(if activate {
+            Effect::PeerActivateReply { target, body }
+        } else {
+            Effect::PeerDeactivateReply { target, body }
+        });
+    }
+    Ok(lifecycle::changed(state, effects, true))
+}
+
+pub(super) fn matches_identity_reply(
+    reply: &AddInstanceReply,
+    unit: &FailoverUnit,
+    target: &Replica,
+) -> bool {
+    if reply.error != 0 || reply.replica != identity(target) {
+        return false;
+    }
+    // A closed recipient retains its own PC. A tombstone created by
+    // DeleteReplica before CreateReplica has no replica-set sizes.
+    let mut reported = reply.unit.clone();
+    reported.previous = unit.previous;
+    if reported.target == 0 && reported.minimum == 0 {
+        reported.target = unit.target;
+        reported.minimum = unit.minimum;
+    }
+    reported == *unit
+}
+
+pub(super) fn matches_deactivate_reply(
+    reply: &DeactivateReply,
+    unit: &FailoverUnit,
+    target: &Replica,
+) -> bool {
+    matches_identity_reply(reply, unit, target)
+        || (reply.error == 0
+            && reply.unit == *unit
+            && reply.replica == lifecycle::dropped_replica(target))
+}
+
 pub(super) fn deactivate_reply(state: &EntityState) -> Effect {
     Effect::PeerDeactivateReply {
         target: local_primary(state),
         body: Box::new(DeactivateReply {
             unit: state.body.unit.clone(),
-            replica: Replica {
-                node: state.body.replica.node.clone(),
-                id: state.body.replica.id,
-                instance: state.body.replica.instance,
-                up: false,
-                state: NativeReplicaState::Dropped,
-                ..Replica::default()
+            replica: if state.phase == Phase::Closed {
+                lifecycle::dropped_description(state)
+            } else {
+                identity(&state.body.replica)
             },
             error: 0,
         }),
     }
 }
-fn pending_effects(state: &EntityState) -> Vec<Effect> {
+pub(super) fn pending_admission_removal(state: &EntityState) -> Option<&RemoteRemoval> {
+    let config = state.reconfiguration.as_ref()?;
+    state
+        .remote_idles
+        .iter()
+        .filter_map(|r| r.removal.as_ref())
+        .find(|removal| {
+            removal.result != Some(0)
+                && removal.fm_request.is_none()
+                && removal.body.unit == config.request.unit
+                && removal.replica.previous_role == NativeReplicaRole::Idle
+                && removal.replica.current_role == NativeReplicaRole::Secondary
+                && config.request.replicas.0.contains(&removal.replica)
+        })
+}
+
+pub(super) fn pending_effects(state: &EntityState) -> Vec<Effect> {
+    let Some(removal) = pending_admission_removal(state) else {
+        return phase_effects(state);
+    };
+    // The first catch-up may never adopt this Idle. Retire its RAP session
+    // independently of the survivor exchange, before granting final access.
+    let mut effects = vec![Effect::RemoveIdle {
+        body: removal.body.clone(),
+        replica: Box::new(removal.replica.clone()),
+        registration: state.runtime.clone().expect("open runtime"),
+    }];
+    if state.reconfiguration.as_ref().expect("admission").stage != ConfigurationStage::End {
+        effects.extend(phase_effects(state));
+    }
+    effects
+}
+
+fn phase_effects(state: &EntityState) -> Vec<Effect> {
     let config = state.reconfiguration.as_ref().expect("owned configuration");
     let effect = match config.stage {
         ConfigurationStage::Catchup => configuration_effect(state, NativeProxyFlags::CATCH_UP),
@@ -628,6 +844,169 @@ fn pending_effects(state: &EntityState) -> Vec<Effect> {
     };
     vec![effect]
 }
+
+// UpdateRemoteReplicaStates: a repeated FM request may mark the fresh I/S
+// down without changing the admission epoch, roles or replica lifetimes.
+fn admission_drop(original: &Configuration, update: &Configuration) -> bool {
+    if (original.unit.target, original.unit.minimum) != (3, 2)
+        || original.service.persisted
+        || original.replicas.0.len() != 3
+        || original.unit != update.unit
+        || original.service != update.service
+        || !original.replicas.0.iter().any(|r| {
+            r.previous_role == NativeReplicaRole::Secondary
+                && r.current_role == NativeReplicaRole::Secondary
+                && r.up
+        })
+    {
+        return false;
+    }
+    let Some(index) = original.replicas.0.iter().position(|r| {
+        r.previous_role == NativeReplicaRole::Idle
+            && r.current_role == NativeReplicaRole::Secondary
+            && r.up
+            && r.state == NativeReplicaState::Ready
+    }) else {
+        return false;
+    };
+    let mut expected = original.replicas.clone();
+    expected.0[index].up = false;
+    expected.0[index].state = NativeReplicaState::Dropped;
+    expected == update.replicas
+}
+
+// Validate the underlying Ready admission, never install it in place of the drop.
+fn ready_admission(body: &Configuration) -> Option<Configuration> {
+    let index = body.replicas.0.iter().position(|r| {
+        r.previous_role == NativeReplicaRole::Idle
+            && r.current_role == NativeReplicaRole::Secondary
+            && !r.up
+            && r.state == NativeReplicaState::Dropped
+    })?;
+    let mut original = body.clone();
+    original.replicas.0[index].up = true;
+    original.replicas.0[index].state = NativeReplicaState::Ready;
+    admission_drop(&original, body).then_some(original)
+}
+
+fn start_admission_removal(state: &mut EntityState, body: &Configuration) -> Result<()> {
+    let target = body
+        .replicas
+        .0
+        .iter()
+        .find(|r| r.previous_role == NativeReplicaRole::Idle)
+        .expect("validated I/S admission");
+    let remote = state
+        .remote_idles
+        .iter_mut()
+        .find(|r| r.target == target.node)
+        .ok_or(Failure::Admission("missing dropped admission build"))?;
+    // The Idle was built at the stable PC, even when the up admission
+    // has already advanced the Primary's local FT to the new epoch.
+    let build_unit = FailoverUnit {
+        current: body.unit.previous,
+        previous: Epoch::default(),
+        ..body.unit.clone()
+    };
+    let built = remote
+        .add_reply()
+        .filter(|r| r.error == 0 && r.unit == build_unit)
+        .ok_or(Failure::Admission(
+            "dropped admission requires the current Ready Idle",
+        ))?;
+    let mut expected = built.replica;
+    expected.previous_role = NativeReplicaRole::Idle;
+    expected.current_role = NativeReplicaRole::Secondary;
+    expected.up = false;
+    expected.state = NativeReplicaState::Dropped;
+    if *target != expected {
+        return Err(Failure::Admission(
+            "dropped admission changed the built Idle",
+        ));
+    }
+    remote.ready = false;
+    remote.removal = Some(RemoteRemoval {
+        body: Arc::new(AddInstance {
+            unit: body.unit.clone(),
+            service: body.service.clone(),
+            replica: local(body, &state.body.replica.node)?.clone(),
+        }),
+        replica: target.clone(),
+        fm_request: None,
+        result: None,
+        detail: ProxyErrorDetail::default(),
+    });
+    Ok(())
+}
+
+fn matches_deactivated(
+    state: &EntityState,
+    source: &NodeInstance,
+    configuration: &Configuration,
+    deactivation: &ReplicaDeactivationInfo,
+) -> bool {
+    state.reconfiguration.as_ref().is_some_and(|c| {
+        c.stage == ConfigurationStage::Deactivated
+            && (c.request == *configuration || admission_drop(&c.request, configuration))
+            && local_primary(state) == *source
+            && (state.primary_deactivation == Some((deactivation.epoch, deactivation.catchup_lsn))
+                || state
+                    .peer_creation
+                    .as_ref()
+                    .is_some_and(|p| p.deactivation == *deactivation))
+    })
+}
+
+fn update_admission(
+    current: &EntityState,
+    config: &Reconfiguration,
+    update: Configuration,
+) -> Result<Transition> {
+    let stage = match config.stage {
+        // Refresh both quorums. Only a matching Catchup completion can
+        // advance to Deactivate, not the overlapping refresh reply.
+        ConfigurationStage::Catchup => ConfigurationStage::Catchup,
+        ConfigurationStage::Deactivate => ConfigurationStage::Deactivate,
+        ConfigurationStage::Activate => {
+            // Never synthesize an ActivateReply. The unchanged S/S still
+            // owes its original activation before End can be issued.
+            if update.replicas.0.iter().any(|r| {
+                r.up && r.current_role == NativeReplicaRole::Secondary
+                    && !config.activated.contains(&r.node)
+            }) {
+                return Ok(Transition::ignored(Disposition::IgnoredPending));
+            }
+            ConfigurationStage::End
+        }
+        // Do not replace an in-flight final RAP operation or rewrite its
+        // committed result when activation won the race with NodeDown.
+        ConfigurationStage::End | ConfigurationStage::Complete => {
+            return Ok(Transition {
+                update: Update::None,
+                effects: pending_effects(current),
+                disposition: Disposition::Applied,
+            });
+        }
+        _ => return Ok(Transition::ignored(Disposition::IgnoredPending)),
+    };
+    let mut state = current.clone();
+    if stage == ConfigurationStage::Catchup {
+        // RAP may not have adopted the Idle yet. An adopted session can
+        // acknowledge this removal without invoking the replicator again.
+        start_admission_removal(&mut state, &update)?;
+    }
+    state.configuration = Some(update.clone());
+    let active = state.reconfiguration.as_mut().expect("pending admission");
+    active.request = update;
+    active.stage = stage;
+    let mut effects = pending_effects(&state);
+    if stage == ConfigurationStage::Deactivate {
+        // Refresh RAP without ending reconfiguration or satisfying the S/S reply.
+        effects.push(configuration_effect(&state, NativeProxyFlags::NONE));
+    }
+    Ok(lifecycle::changed(state, effects, true))
+}
+
 fn admitted(
     source: &NodeInstance,
     generation: &GenerationHeader,
@@ -652,9 +1031,7 @@ pub(super) fn transition(
     let Some(current) = current else {
         return Ok(Transition::ignored(Disposition::IgnoredStale));
     };
-    if !matches!(work.kind, Kind::Deactivate { .. })
-        && (current.phase != Phase::Ready || current.runtime.is_none())
-    {
+    if current.phase != Phase::Ready || current.runtime.is_none() {
         return Ok(Transition::ignored(Disposition::IgnoredStale));
     }
     match &work.kind {
@@ -682,6 +1059,18 @@ pub(super) fn transition(
             }
             if let Some(config) = &current.reconfiguration {
                 if body.configuration != config.request {
+                    if admission_drop(&config.request, &body.configuration) {
+                        if !admission.owner_ready
+                            || !admission.node_open
+                            || !admission.node_activated
+                        {
+                            return Ok(Transition::ignored(Disposition::IgnoredNotReady));
+                        }
+                        return update_admission(current, config, body.configuration);
+                    }
+                    if admission_drop(&body.configuration, &config.request) {
+                        return Ok(Transition::ignored(Disposition::IgnoredStale));
+                    }
                     if body
                         .configuration
                         .unit
@@ -711,7 +1100,13 @@ pub(super) fn transition(
             if !admission.owner_ready || !admission.node_open || !admission.node_activated {
                 return Ok(Transition::ignored(Disposition::IgnoredNotReady));
             }
-            shape(&body.configuration, current, &admission.local_node)?;
+            let ready = ready_admission(&body.configuration);
+            let requested = ready.as_ref().unwrap_or(&body.configuration);
+            shape(requested, current, &admission.local_node)?;
+            let mut state = current.clone();
+            if ready.is_some() {
+                start_admission_removal(&mut state, &body.configuration)?;
+            }
             if secondary_loss {
                 if local(&body.configuration, &admission.local_node)?.id != current.body.replica.id
                     || local(&body.configuration, &admission.local_node)?.instance
@@ -740,7 +1135,7 @@ pub(super) fn transition(
                             "Secondary repair requires one fresh Ready Idle",
                         ));
                     };
-                    let actual = local(&body.configuration, &fresh.target)?;
+                    let actual = local(requested, &fresh.target)?;
                     let mut expected = fresh.reply.as_ref().expect("Ready Idle").replica.clone();
                     expected.previous_role = NativeReplicaRole::Idle;
                     expected.current_role = NativeReplicaRole::Secondary;
@@ -751,7 +1146,6 @@ pub(super) fn transition(
                         ));
                     }
                 }
-                let mut state = current.clone();
                 apply_body(&mut state, &body.configuration, &admission.local_node)?;
                 state.reconfiguration = Some(Reconfiguration {
                     request: body.configuration,
@@ -850,7 +1244,6 @@ pub(super) fn transition(
                     "configuration omitted a remote build owner",
                 ));
             }
-            let mut state = current.clone();
             let mut effects = vec![];
             description::update(&mut state, &body.configuration.service, &mut effects);
             apply_body(&mut state, &body.configuration, &admission.local_node)?;
@@ -881,6 +1274,23 @@ pub(super) fn transition(
             }
             let body: Activate =
                 from_slice(&work.bytes).map_err(|_| Failure::Admission("invalid Activate"))?;
+            if current
+                .reconfiguration
+                .as_ref()
+                .is_some_and(|c| c.redirected_activation() && c.request == body.configuration)
+            {
+                if local_primary(current) != *source
+                    || current.primary_deactivation
+                        != Some((body.deactivation.epoch, body.deactivation.catchup_lsn))
+                {
+                    return Ok(Transition::ignored(Disposition::IgnoredStale));
+                }
+                return Ok(Transition {
+                    update: Update::None,
+                    effects: pending_effects(current),
+                    disposition: Disposition::Applied,
+                });
+            }
             let secondary_loss = secondary_transition(&body.configuration, current);
             let repair = body.configuration.unit.target >= 2
                 && valid_stateful_sizes(&body.configuration.service)
@@ -921,24 +1331,16 @@ pub(super) fn transition(
                     "Activate requires the original built Idle source",
                 ));
             }
-            let deactivated = current.reconfiguration.as_ref().is_some_and(|c| {
-                c.stage == ConfigurationStage::Deactivated
-                    && c.request == body.configuration
-                    && local_primary(current) == *source
-                    && (current.primary_deactivation
-                        == Some((body.deactivation.epoch, body.deactivation.catchup_lsn))
-                        || current
-                            .peer_creation
-                            .as_ref()
-                            .is_some_and(|p| p.deactivation == body.deactivation))
-            });
+            let deactivated =
+                matches_deactivated(current, source, &body.configuration, &body.deactivation);
             if let Some(config) = &current.reconfiguration {
-                if config.request != body.configuration {
-                    if body
-                        .configuration
-                        .unit
-                        .current
-                        .older_than(config.request.unit.current)
+                if !deactivated && config.request != body.configuration {
+                    if admission_drop(&body.configuration, &config.request)
+                        || body
+                            .configuration
+                            .unit
+                            .current
+                            .older_than(config.request.unit.current)
                     {
                         return Ok(Transition::ignored(Disposition::IgnoredStale));
                     }
@@ -1027,6 +1429,13 @@ pub(super) fn transition(
             }
             let body: Deactivate =
                 from_slice(&work.bytes).map_err(|_| Failure::Admission("invalid Deactivate"))?;
+            if current
+                .reconfiguration
+                .as_ref()
+                .is_some_and(|c| admission_drop(&body.configuration, &c.request))
+            {
+                return Ok(Transition::ignored(Disposition::IgnoredStale));
+            }
             let secondary_loss = secondary_transition(&body.configuration, current);
             if (completed_configuration(current).is_some() || secondary_loss)
                 && valid_stateful_sizes(&body.configuration.service)
@@ -1035,16 +1444,10 @@ pub(super) fn transition(
                 && body.configuration.unit.current.configuration & !0xffff_ffff
                     == current.body.unit.current.configuration & !0xffff_ffff
             {
-                if current.reconfiguration.as_ref().is_some_and(|c| {
-                    c.stage == ConfigurationStage::Deactivated && c.request == body.configuration
-                }) && !body.force
-                    && local_primary(current) == *source
-                    && (current.primary_deactivation
-                        == Some((body.deactivation.epoch, body.deactivation.catchup_lsn))
-                        || current
-                            .peer_creation
-                            .as_ref()
-                            .is_some_and(|p| p.deactivation == body.deactivation))
+                // A same-epoch retry replays the acknowledgement without rewriting
+                // the survivor's intermediate configuration. Activate installs the drop.
+                if !body.force
+                    && matches_deactivated(current, source, &body.configuration, &body.deactivation)
                 {
                     return Ok(Transition {
                         update: Update::None,
@@ -1069,7 +1472,12 @@ pub(super) fn transition(
                 {
                     return Ok(Transition::ignored(Disposition::IgnoredNotReady));
                 }
-                shape(&body.configuration, current, source)?;
+                let ready = ready_admission(&body.configuration);
+                shape(
+                    ready.as_ref().unwrap_or(&body.configuration),
+                    current,
+                    source,
+                )?;
                 let expected = local(&body.configuration, &admission.local_node)?;
                 if body.force
                     || (current.fm_primary
@@ -1154,31 +1562,6 @@ pub(super) fn transition(
             {
                 return Ok(Transition::ignored(Disposition::IgnoredStale));
             }
-            if current.reconfiguration.as_ref().is_some_and(|c| {
-                c.request == body.configuration && c.stage == ConfigurationStage::Retiring
-            }) && !body.force
-                && current
-                    .peer_creation
-                    .as_ref()
-                    .is_some_and(|p| p.source == *source && p.deactivation == body.deactivation)
-            {
-                let mut effects = vec![];
-                if current.phase == Phase::Closed
-                    && current
-                        .peer_creation
-                        .as_ref()
-                        .is_some_and(|p| p.close_completed && !p.host_down)
-                {
-                    effects.push(deactivate_reply(current));
-                } else {
-                    lifecycle::close_retry(current, &mut effects);
-                }
-                return Ok(Transition {
-                    update: Update::None,
-                    effects,
-                    disposition: Disposition::Applied,
-                });
-            }
             if !admission.owner_ready || !admission.node_open || !admission.node_activated {
                 return Ok(Transition::ignored(Disposition::IgnoredNotReady));
             }
@@ -1259,18 +1642,8 @@ pub(super) fn transition(
                 return Ok(Transition::ignored(Disposition::IgnoredStale));
             };
             let target = local(&config.request, source)?;
-            let expected = Replica {
-                node: target.node.clone(),
-                id: target.id,
-                instance: target.instance,
-                up: false,
-                state: NativeReplicaState::Dropped,
-                ..Replica::default()
-            };
             if !current.fm_primary
-                || body.unit != config.request.unit
-                || body.replica != expected
-                || body.error != 0
+                || !matches_deactivate_reply(&body, &config.request.unit, target)
                 || target.previous_role != NativeReplicaRole::Secondary
                 || !target.up
                 || config.deactivated.contains(source)
@@ -1325,12 +1698,17 @@ pub(super) fn transition(
             if !current.fm_primary
                 || config.stage != ConfigurationStage::Activate
                 || body.error != 0
-                || body.unit != stable(&config.request).unit
             {
                 return Ok(Transition::ignored(Disposition::IgnoredStale));
             }
-            let expected = local(&stable(&config.request), source)?.clone();
-            if body.replica != expected {
+            let stable = stable(&config.request);
+            let expected = local(&stable, source)?;
+            if !expected.up
+                || expected.current_role != NativeReplicaRole::Secondary
+                || expected.state != NativeReplicaState::Ready
+                || (!matches_identity_reply(&body, &stable.unit, expected)
+                    && (body.unit != stable.unit || body.replica != *expected))
+            {
                 return Ok(Transition::ignored(Disposition::IgnoredStale));
             }
             let mut state = current.clone();
@@ -1355,7 +1733,7 @@ pub(super) fn transition(
                 true,
             ))
         }
-        Kind::CompleteConfiguration => {
+        Kind::CompleteConfiguration(_) => {
             let body: ConfigurationCompletion = from_slice(&work.bytes)
                 .map_err(|_| Failure::Admission("invalid RAP configuration completion"))?;
             let Some(config) = &current.reconfiguration else {
@@ -1363,17 +1741,20 @@ pub(super) fn transition(
             };
             let flags = match config.stage {
                 ConfigurationStage::Catchup => NativeProxyFlags::CATCH_UP,
-                ConfigurationStage::End => NativeProxyFlags::END_RECONFIGURATION,
+                ConfigurationStage::End if pending_admission_removal(current).is_none() => {
+                    NativeProxyFlags::END_RECONFIGURATION
+                }
                 ConfigurationStage::Secondary => NativeProxyFlags::NONE,
                 _ => return Ok(Transition::ignored(Disposition::IgnoredStale)),
             };
             let mut local = body.local.clone();
             local.first_lsn = current.body.replica.first_lsn;
             local.last_lsn = current.body.replica.last_lsn;
-            if body.unit != config.request.unit
+            let rap = rap_configuration(current);
+            if body.unit != rap.unit
                 || body.flags != flags
                 || local != current.body.replica
-                || body.replicas != config.request.replicas
+                || body.replicas != rap.replicas
             {
                 return Ok(Transition::ignored(Disposition::IgnoredStale));
             }

@@ -238,6 +238,10 @@ pub struct Launch {
     pub incarnation: i64,
     #[serde(default)]
     pub peers: Vec<Peer>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub survivor_epoch: Option<Epoch>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped_admission: Option<Epoch>,
 }
 impl Launch {
     pub fn ingress(&self) -> Result<fube_node::control::ingress::Ingress> {
@@ -364,7 +368,7 @@ impl Launch {
     }
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Metadata {
     pub deployment: String,
@@ -378,6 +382,14 @@ pub struct Metadata {
     #[serde(default)]
     pub peer_addresses: Vec<SocketAddr>,
     pub profile: Option<ActualProfile>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct RecoveredHost {
+    pub metadata: Metadata,
+    pub host_id: String,
+    pub runtime_id: String,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -455,6 +467,17 @@ pub(crate) struct PeerUpdateReceipt {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub(crate) struct PeerDialReceipt {
+    pub deployment: String,
+    pub session: String,
+    pub node_pid: u32,
+    #[serde(with = "json_node")]
+    pub peer: NodeInstance,
+    pub address: SocketAddr,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub(crate) struct PeerDownReceipt {
     pub deployment: String,
     pub session: String,
@@ -519,6 +542,24 @@ impl HostReplacementReceipt {
     }
 }
 impl ActualProfile {
+    // A retained profile is not proof that the Node still owns a live app.
+    pub(crate) fn observe_live(&self, node_pid: u32) -> Result<()> {
+        let path = PathBuf::from(format!("/proc/{}", self.app_pid));
+        let stat = fs::read_to_string(path.join("stat")).map_err(err)?;
+        let (_, fields) = stat.rsplit_once(')').ok_or("invalid app observation")?;
+        let mut fields = fields.split_whitespace();
+        if matches!(fields.next(), None | Some("Z" | "X"))
+            || fields.next().and_then(|s| s.parse().ok()) != Some(node_pid)
+            || fields.next().and_then(|s| s.parse().ok()) != Some(self.app_pid)
+            || !fs::read_link(path.join("exe"))
+                .map_err(err)?
+                .starts_with(&self.runtime_root)
+        {
+            return Err("app does not belong to the live Node".into());
+        }
+        Ok(())
+    }
+
     pub fn validate(&self, launch: &Launch) -> Result<()> {
         if self.service != launch.profile.service()
             || self.service_type != fixed_type_for(launch.profile)

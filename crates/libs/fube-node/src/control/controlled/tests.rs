@@ -33,10 +33,14 @@ impl Fixture {
     }
 
     async fn with_authority(authority: Option<Arc<dyn ra::FmAuthority>>) -> Self {
+        Self::with_options(authority, Options::new(std::env::temp_dir())).await
+    }
+
+    async fn with_options(authority: Option<Arc<dyn ra::FmAuthority>>, options: Options) -> Self {
         let (local, fm) = links(false).await;
         let store = Arc::new(Store::memory(Settings::default()).await.unwrap());
         let node = Node::new_with_fm_authority(
-            Activation::new(Options::new(std::env::temp_dir())).unwrap(),
+            Activation::new(options).unwrap(),
             store.clone(),
             ra::Admission {
                 local_node: fm.remote().clone(),
@@ -139,6 +143,67 @@ async fn event(owner: &mut ControlledNode) -> ControlEvent {
         .await
         .unwrap()
         .unwrap()
+}
+
+#[tokio::test]
+async fn missing_get_lsn_uses_bound_peer_without_creating_a_local_replica() {
+    let mut options = Options::new(std::env::temp_dir());
+    options.profile = fube_hosting::local::Profile::VolatileStatefulLifecycle;
+    let mut f = Fixture::with_options(None, options).await;
+    let (link, remote) = links_to(true, peer()).await;
+    let binding = f.owner.register_peer(&peer(), link.clone()).unwrap();
+    let mut request = GetLsn::default();
+    request.unit.target = 2;
+    request.unit.minimum = 1;
+    request.unit.current.configuration = 12;
+    request.service.stateful = true;
+    request.service.partitions = 1;
+    request.service.target = 2;
+    request.service.minimum = 1;
+    request.replica.node = f.fm.remote().clone();
+    request.replica.id = 1;
+    request.replica.instance = 1;
+    remote
+        .send(get_lsn_message(&request, &remote.generation()).unwrap())
+        .await
+        .unwrap();
+    let input = link.receive(deadline()).await.unwrap().unwrap();
+    assert!(matches!(
+        f.owner.admit_peer(binding, input).unwrap(),
+        Admission::Accepted
+    ));
+    let until = deadline();
+    let action = loop {
+        f.owner.drive().unwrap();
+        f.owner.collect(Instant::now()).unwrap();
+        if let Some(offer) = f
+            .owner
+            .offers()
+            .first()
+            .filter(|_| !f.owner.pending().executing)
+        {
+            assert_eq!(offer.kind, ActionKind::GetLsnReply);
+            break offer.id;
+        }
+        assert!(f.owner.peer_command_error().is_none());
+        assert!(Instant::now() < until);
+        tokio::task::yield_now().await;
+    };
+    assert!(f.owner.snapshot().committed.is_none());
+    assert!(f.owner.start_send(action, f.id, until).is_err());
+    f.owner.start_send(action, binding, until).unwrap();
+    assert_eq!(event(&mut f.owner).await, ControlEvent::Written(action));
+    let frame = remote.receive(deadline()).await.unwrap().unwrap();
+    let (reply, generation) = decode_get_lsn_reply(&frame.message).unwrap();
+    assert_eq!(generation, link.generation());
+    assert_eq!(reply.replica.unit, request.unit);
+    assert_eq!(reply.replica.replica, request.replica);
+    assert_eq!(reply.replica.error, GET_LSN_NOT_FOUND);
+    assert_eq!(reply.deactivation, ReplicaDeactivationInfo::default());
+    f.owner.retire_peer_link(binding, deadline()).unwrap();
+    assert_eq!(event(&mut f.owner).await, ControlEvent::Closed(binding));
+    remote.close().await.unwrap();
+    f.finish().await;
 }
 
 #[tokio::test]

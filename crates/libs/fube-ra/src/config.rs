@@ -11,6 +11,8 @@ pub enum RetryState {
     Closing,
     Deleting,
     RegistrationAtDrop,
+    Reopening,
+    ChangeRole,
 }
 #[derive(Debug, Clone, Copy)]
 #[repr(usize)]
@@ -40,13 +42,25 @@ pub enum NodeProperty {
     EndpointPublishTimeoutTicks,
     LfumUploadRetryIntervalTicks,
     RemoteReplicaProgressQueryWaitTicks,
+    LastReplicaUpTimerIntervalTicks,
+    FmMessageRetryIntervalTicks,
+    PerNodeMinimumIntervalBetweenMessageToFmTicks,
+    MaxNumberOfReplicasInMessageToFm,
+    ReopenSuccessWaitIntervalTicks,
+    UpgradeProgressCheckIntervalTicks,
+    FabricDownloadRetryTicks,
+    FabricValidateRetryTicks,
+    FabricApplyRetryTicks,
+    UpgradeCloseTimeoutTicks,
+    ReconfigurationHealthThresholdTicks,
+    ResourceTracingIntervalTicks,
 }
 
 pub struct NativeConfig {
     pub(super) allow_active_replica_delete: bool,
-    thresholds: [[AtomicI32; 4]; 5],
+    thresholds: [[AtomicI32; 4]; 7],
     notification: [AtomicI64; 4],
-    node: [AtomicI64; 9],
+    node: [AtomicI64; 21],
 }
 impl NativeConfig {
     pub(super) fn new(settings: &Settings) -> Self {
@@ -74,6 +88,16 @@ impl NativeConfig {
             close,
             delete,
             drop,
+            RetryPolicy {
+                warning: 10,
+                drop: 40320,
+                ..RetryPolicy::registration()
+            },
+            RetryPolicy {
+                error: 2,
+                restart: 10,
+                ..RetryPolicy::registration()
+            },
         ];
         Self {
             allow_active_replica_delete: settings.allow_active_replica_delete,
@@ -98,15 +122,29 @@ impl NativeConfig {
                 300_000_000,
                 300_000_000,
                 i64::from(settings.remote_replica_progress_query_wait_ms) * 10_000,
+                ticks(15_000),
+                ticks(30_000),
+                ticks(20),
+                32,
+                ticks(300_000),
+                ticks(10_000),
+                ticks(60_000),
+                ticks(15_000),
+                ticks(90_000),
+                ticks(900_000),
+                ticks(300_000),
+                ticks(3_600_000),
             ]
             .map(AtomicI64::new),
         }
     }
     fn slot(&self, state: RetryState, field: Threshold) -> &AtomicI32 {
-        let state = if matches!(state, RetryState::RegistrationAtDrop)
-            && matches!(field, Threshold::Restart | Threshold::Error)
-        {
-            RetryState::Registration
+        let state = if matches!(field, Threshold::Restart | Threshold::Error) {
+            match state {
+                RetryState::RegistrationAtDrop => RetryState::Registration,
+                RetryState::Reopening => RetryState::Opening,
+                _ => state,
+            }
         } else {
             state
         };

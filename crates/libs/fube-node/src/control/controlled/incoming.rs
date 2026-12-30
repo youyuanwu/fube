@@ -65,7 +65,7 @@ impl ControlledNode {
                     return Err("generation update outside candidate grant".into());
                 }
             }
-            match Ingress::generation_update(&self.node, link, &frame)? {
+            match Ingress::generation_update(self.node.executor(), link, &mut frame)? {
                 ingress::Update::Retained => return Ok(Admission::Retained(Box::new(frame))),
                 ingress::Update::Reject(number) => {
                     let mut client = wire::FmClient::new(link)?;

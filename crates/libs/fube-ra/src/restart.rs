@@ -1,0 +1,539 @@
+//! Same-deployment restart for the reporting model, not Federation membership.
+use super::*;
+use std::path::Path;
+
+const RECORD_TYPE: &str = "ra/node/v1";
+
+#[derive(Serialize, Deserialize)]
+struct SavedNode {
+    format: u32,
+    local: NodeInstance,
+    fm: NodeInstance,
+    generation: i64,
+}
+
+impl SavedNode {
+    fn new(local: &NodeInstance, fm: &FmSession) -> Self {
+        Self {
+            format: 1,
+            local: local.clone(),
+            fm: fm.source.clone(),
+            generation: fm.generation.generation,
+        }
+    }
+
+    fn record(&self) -> Result<Record> {
+        Ok(Record {
+            key: RecordId::new(RECORD_TYPE, "incarnation"),
+            value: to_vec(self).map_err(|_| Failure::Capacity)?,
+        })
+    }
+}
+
+impl RestartBinding {
+    fn identity(&self) -> Result<store::Identity> {
+        if self.local.instance == 0
+            || self.fm.source.instance == 0
+            || self.local.id == self.fm.source.id
+            || self.fm.generation.owner != self.fm.source.id
+            || self.fm.generation.generation <= 0
+        {
+            return Err(Failure::Admission("invalid restart binding"));
+        }
+        Ok(store::Identity {
+            deployment: self.deployment.clone(),
+            node: format!("{:032x}", u128::from_be_bytes(self.local.id)),
+        })
+    }
+
+    /// Provision once, before admitting the initial incarnation. Never adopt
+    /// an existing database, even if it contains no FTs.
+    pub async fn create_new(
+        &self,
+        path: impl AsRef<Path>,
+        settings: store::Settings,
+    ) -> Result<store::Store> {
+        let record = SavedNode::new(&self.local, &self.fm).record()?;
+        let store = store::Store::create_new(path, self.identity()?, settings)
+            .await
+            .map_err(store_error)?;
+        if let Err(error) = write(&store, Request::Insert(record)).await {
+            store.close().await.map_err(store_error)?;
+            return Err(error);
+        }
+        Ok(store)
+    }
+}
+
+// The singleton grant is in the node namespace so another reservation cannot
+// race a handoff. Its tail is the exact canonical zero-or-one FT snapshot.
+fn grant(session: &RestartSession, node: &Record, ft: &[u8]) -> Result<Record> {
+    if session.id == 0 {
+        return Err(Failure::Admission("missing restart session"));
+    }
+    // Preserve the original stateless grant. Bind even an empty singleton
+    // inventory to the requested profile.
+    let mut value = session.id.to_be_bytes().to_vec();
+    value.extend_from_slice(&node.value);
+    match &session.profile {
+        RestartProfile::Stateless => {}
+        RestartProfile::VolatileSingleton => value.extend_from_slice(b"volatile-singleton/v1"),
+        RestartProfile::VolatileSecondary(owner) => {
+            value.extend_from_slice(b"volatile-secondary/v2");
+            value.extend(to_vec(owner).map_err(|_| Failure::Capacity)?);
+        }
+    }
+    value.extend_from_slice(ft);
+    Ok(Record {
+        key: RecordId::new(RECORD_TYPE, "handoff"),
+        value,
+    })
+}
+
+impl SecondaryRestart {
+    fn matches_epoch(&self, body: &AddInstance) -> bool {
+        let next = |from: Epoch, to: Epoch| {
+            from.primary() == to.primary()
+                && from.configuration.checked_add(1) == Some(to.configuration)
+        };
+        let local = body.unit.current;
+        let role = body.replica.current_role;
+        if let Some(admission) = self.dropped_admission.0 {
+            if !next(admission, self.survivor_epoch)
+                || body.replica.up
+                || body.replica.state != NativeReplicaState::Dropped
+            {
+                return false;
+            }
+            // Only a confirmed down admission can bridge a local Idle
+            // that missed Activate and the subsequent member removal.
+            if local != admission {
+                return role == NativeReplicaRole::None
+                    && body.unit.previous == Epoch::default()
+                    && next(local, admission);
+            }
+            if body.unit.previous != Epoch::default() {
+                return role == NativeReplicaRole::None && next(body.unit.previous, local);
+            }
+        }
+        body.unit.previous == Epoch::default()
+            && self.survivor_epoch.data_loss == local.data_loss
+            && matches!(
+                (
+                    role,
+                    self.survivor_epoch
+                        .configuration
+                        .checked_sub(local.configuration)
+                ),
+                // A removed, unadmitted Idle never changed membership.
+                (NativeReplicaRole::None | NativeReplicaRole::Idle, Some(0))
+                    | (
+                        NativeReplicaRole::None | NativeReplicaRole::Secondary,
+                        Some(1)
+                    )
+                    | (
+                        NativeReplicaRole::None | NativeReplicaRole::Primary,
+                        Some(0x1_0000_0001)
+                    )
+            )
+    }
+}
+
+impl RestartProfile {
+    /// Apply the same service and partition limits to the FM predecessor
+    /// and the RA's fixed record. Neither one confers a live replica role.
+    pub fn validate_slot(&self, body: &AddInstance) -> Result<()> {
+        let supported = match self {
+            Self::Stateless => !body.service.stateful,
+            Self::VolatileSingleton => {
+                body.service.stateful
+                    && body.service.partitions == 1
+                    && (body.service.target, body.service.minimum) == (1, 1)
+                    && (body.unit.target, body.unit.minimum) == (1, 1)
+                    && body.unit.consistency.kind == NativePartitionKind::Singleton
+            }
+            Self::VolatileSecondary(owner) => {
+                body.service.stateful
+                    && body.service.partitions == 1
+                    && (body.service.target, body.service.minimum) == (3, 2)
+                    && (body.unit.target, body.unit.minimum) == (3, 2)
+                    && body.unit.consistency.kind == NativePartitionKind::Singleton
+                    && owner.matches_epoch(body)
+                    && owner.primary.id != owner.secondary.id
+                    && [&owner.primary, &owner.secondary]
+                        .iter()
+                        .all(|node| node.instance != 0 && node.id != body.replica.node.id)
+                    && owner.replica > body.replica.id
+                    && owner.instance > body.replica.instance
+            }
+        };
+        if !supported || body.service.persisted || body.service.group {
+            return Err(Failure::Unsupported(
+                "foreign or unsupported restart profile",
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl StandbyDiscovery {
+    /// The single stateless slot and its local deletion fence, if present.
+    pub fn stateless_tombstone(&self) -> Result<Option<(&AddInstance, bool)>> {
+        self.volatile_tombstone(RestartProfile::Stateless)
+    }
+
+    pub fn volatile_tombstone(
+        &self,
+        profile: RestartProfile,
+    ) -> Result<Option<(&AddInstance, bool)>> {
+        let slot = self.inspect_volatile_tombstone()?;
+        if matches!(profile, RestartProfile::VolatileSecondary(_)) && slot.is_none() {
+            return Err(Failure::Admission("Secondary handoff requires a drop"));
+        }
+        if let Some((body, _)) = slot {
+            profile.validate_slot(body)?;
+        }
+        Ok(slot)
+    }
+
+    /// Inspect a fixed local slot without authorizing a handoff. The closed
+    /// description has no role; only the surviving FM can identify its owner.
+    pub fn inspect_volatile_tombstone(&self) -> Result<Option<(&AddInstance, bool)>> {
+        if self.activation.is_some() || self.units.len() > 1 {
+            return Err(Failure::Admission(
+                "expected unregistered single-slot restart",
+            ));
+        }
+        match self.units.values().next() {
+            Some(unit) if unit.body.service.persisted => {
+                Err(Failure::Unsupported("expected volatile inventory"))
+            }
+            Some(unit) => Ok(Some((&unit.body, unit.delete.deleted()))),
+            None => Ok(None),
+        }
+    }
+
+    /// Transfer an unpublished reservation to one trusted child session.
+    /// The supervisor must close this store before the child can claim it.
+    pub async fn stage_stateless_restart(&mut self, session: u128) -> Result<()> {
+        self.stage_volatile_restart(RestartSession::stateless(session))
+            .await
+    }
+
+    pub async fn stage_volatile_restart(&mut self, session: RestartSession) -> Result<()> {
+        let ft = match self.volatile_tombstone(session.profile.clone())? {
+            Some((body, deleted)) => encode(body, Phase::Closed, None, deleted)?,
+            None => vec![],
+        };
+        let node = SavedNode::new(&self.local, &self.owner).record()?;
+        let snapshot = execute(&*self.store, Request::Enumerate(RECORD_TYPE.into())).await?;
+        if !matches!(&*snapshot, Output::Snapshot(rows) if rows.as_slice() == std::slice::from_ref(&node))
+        {
+            return Err(Failure::Admission("missing or transferred reservation"));
+        }
+        write(&*self.store, Request::Insert(grant(&session, &node, &ft)?)).await?;
+        self.staged_session = Some(session);
+        Ok(())
+    }
+}
+
+impl RestartBinding {
+    /// Claim an already fixed stateless inventory exactly once. This does not
+    /// allocate another incarnation. Run initial discovery before live dispatch.
+    pub async fn claim_stateless(
+        &self,
+        path: impl AsRef<Path>,
+        session: u128,
+        settings: Settings,
+    ) -> Result<(store::Store, Executor)> {
+        self.claim_volatile(path, RestartSession::stateless(session), settings)
+            .await
+    }
+
+    pub async fn claim_volatile(
+        &self,
+        path: impl AsRef<Path>,
+        session: RestartSession,
+        settings: Settings,
+    ) -> Result<(store::Store, Executor)> {
+        settings.validate()?;
+        let store = store::Store::open_existing(path, self.identity()?, Default::default())
+            .await
+            .map_err(store_error)?;
+        match self.claim(&store, session, settings).await {
+            Ok(executor) => Ok((store, executor)),
+            Err(error) => {
+                store.close().await.map_err(store_error)?;
+                Err(error)
+            }
+        }
+    }
+
+    /// After the original supervisor fences the child and any app before profile
+    /// admission, retire its exact grant (if unclaimed). Never lower the counter.
+    /// Returns whether the retained tombstone is now locally deleted.
+    pub async fn retire_stateless_handoff(
+        &self,
+        path: impl AsRef<Path>,
+        session: u128,
+        prepared: &mut StandbyDiscovery,
+        progress: RestartProgress,
+    ) -> Result<bool> {
+        self.retire_volatile_handoff(path, RestartSession::stateless(session), prepared, progress)
+            .await
+    }
+
+    pub async fn retire_volatile_handoff(
+        &self,
+        path: impl AsRef<Path>,
+        session: RestartSession,
+        prepared: &mut StandbyDiscovery,
+        progress: RestartProgress,
+    ) -> Result<bool> {
+        if self.local != prepared.local
+            || self.fm != prepared.owner
+            || prepared.staged_session.as_ref() != Some(&session)
+        {
+            return Err(Failure::Admission("foreign failed RA reservation"));
+        }
+        let slot = prepared.volatile_tombstone(session.profile.clone())?;
+        if progress == RestartProgress::AwaitingRemoval && !matches!(slot, Some((_, false))) {
+            return Err(Failure::Admission("no reported tombstone to remove"));
+        }
+        let node = SavedNode::new(&self.local, &self.fm).record()?;
+        let fixed = match slot {
+            Some((body, deleted)) => encode(body, Phase::Closed, None, deleted)?,
+            None => vec![],
+        };
+        let transfer = grant(&session, &node, &fixed)?;
+        let store = store::Store::open_existing(path, self.identity()?, Default::default())
+            .await
+            .map_err(store_error)?;
+        let result = async {
+            let saved = execute(&store, Request::Enumerate(RECORD_TYPE.into())).await?;
+            let Output::Snapshot(records) = &*saved else {
+                return Err(Failure::Admission("missing failed RA reservation"));
+            };
+            let unclaimed = records.len() == 2
+                && records.contains(&transfer)
+                && progress == RestartProgress::BeforeNodeUp;
+            if !records.contains(&node) || (records.len() != 1 && !unclaimed) {
+                return Err(Failure::Admission(
+                    "foreign or inconsistent failed RA grant",
+                ));
+            }
+            let snapshot = execute(&store, Request::Enumerate(ENTITY_RECORD_TYPE.into())).await?;
+            let Output::Snapshot(entities) = &*snapshot else {
+                return Err(Failure::Admission("missing failed RA inventory"));
+            };
+            let deleted = match (slot, entities.as_slice()) {
+                (None, []) => false,
+                (Some((body, deleted)), [row]) if row.key == entity_key(body.unit.id.guid.0) => {
+                    if matches!(
+                        progress,
+                        RestartProgress::AwaitingProfile | RestartProgress::BindingPeers
+                    ) {
+                        // FM could only have reached this phase with an empty
+                        // upload or the reply following a committed deletion.
+                        if row.value != encode(body, Phase::Closed, None, true)? {
+                            return Err(Failure::Admission("missing confirmed RA deletion"));
+                        }
+                        true
+                    } else if row.value == fixed {
+                        deleted
+                    } else if !deleted
+                        && progress == RestartProgress::AwaitingRemoval
+                        && row.value == encode(body, Phase::Closed, None, true)?
+                    {
+                        true
+                    } else {
+                        return Err(Failure::Admission("failed RA changed its fixed FT"));
+                    }
+                }
+                _ => return Err(Failure::Admission("failed RA slot mismatch")),
+            };
+            if unclaimed {
+                write(&store, Request::Delete(transfer.key)).await?;
+            }
+            Ok(deleted)
+        }
+        .await;
+        store.close().await.map_err(store_error)?;
+        if result.is_ok() {
+            prepared.staged_session = None;
+        }
+        result
+    }
+
+    async fn claim(
+        &self,
+        store: &store::Store,
+        session: RestartSession,
+        settings: Settings,
+    ) -> Result<Executor> {
+        let snapshot = execute(store, Request::Enumerate(ENTITY_RECORD_TYPE.into())).await?;
+        let Output::Snapshot(records) = &*snapshot else {
+            return Err(Failure::Admission("missing restart inventory"));
+        };
+        let state = match records.as_slice() {
+            [] if matches!(session.profile, RestartProfile::VolatileSecondary(_)) => {
+                return Err(Failure::Admission("missing Secondary tombstone"));
+            }
+            [] => None,
+            [record] => {
+                if record.value.len() > settings.max_command_bytes
+                    || record.value.len()
+                        + SUBMISSION_OVERHEAD
+                        + record.key.id.len()
+                        + record.key.record_type.len()
+                        > settings.max_queued_bytes
+                {
+                    return Err(Failure::Capacity);
+                }
+                let mut budget = settings.max_queued_bytes;
+                let (body, fixed) = fixup(record, &self.local, self.local.instance, &mut budget)?;
+                let Fixed::Closed { deleted } = fixed else {
+                    return Err(Failure::Unsupported("expected closed restart inventory"));
+                };
+                session.profile.validate_slot(&body)?;
+                if encode(&body, Phase::Closed, None, deleted)? != record.value {
+                    return Err(Failure::Admission("expected fixed volatile tombstone"));
+                }
+                let mut state = lifecycle::closed_state(body, deleted);
+                if let RestartProfile::VolatileSecondary(owner) = &session.profile {
+                    if owner.primary.id == self.fm.source.id
+                        || owner.secondary.id == self.fm.source.id
+                    {
+                        return Err(Failure::Admission("invalid Secondary handoff"));
+                    }
+                    state.fm_primary = false;
+                    state.primary_deactivation = None;
+                    state.recovered_secondary = Some(owner.clone());
+                }
+                Some(state)
+            }
+            _ => return Err(Failure::Unsupported("multiple restart FTs")),
+        };
+        let node = SavedNode::new(&self.local, &self.fm).record()?;
+        let transfer = grant(
+            &session,
+            &node,
+            records.first().map_or(&[], |r| r.value.as_slice()),
+        )?;
+        let saved = execute(store, Request::Enumerate(RECORD_TYPE.into())).await?;
+        if !matches!(&*saved, Output::Snapshot(rows) if rows.len() == 2 && rows.contains(&node) && rows.contains(&transfer))
+        {
+            return Err(Failure::Admission("foreign or consumed restart grant"));
+        }
+        write(store, Request::Delete(transfer.key)).await?;
+        let executor = Executor::new(Arc::new(store.clone()), self.initial_admission(), settings)?;
+        if let RestartProfile::VolatileSecondary(owner) = session.profile {
+            executor.bind_peers(vec![owner.primary, owner.secondary])?;
+        }
+        if let Some(state) = state {
+            lock(&executor.shared.view).entities.insert(
+                state.body.unit.id.guid.0,
+                Snapshot {
+                    committed: Some(Arc::new(state)),
+                    fenced: false,
+                },
+            );
+        }
+        Ok(executor)
+    }
+
+    /// Fixed-owner executor inputs; not a substitute for the NodeUp exchange.
+    pub fn initial_admission(&self) -> Admission {
+        Admission {
+            local_node: self.local.clone(),
+            fm_source: self.fm.source.clone(),
+            generation: self.fm.generation.clone(),
+            owner_ready: true,
+            node_open: true,
+            node_activated: true,
+            fabric_upgrading: false,
+        }
+    }
+
+    /// Caller must first fence the old RA and hosts and obtain the surviving
+    /// FM's current session. `now_ticks` is UTC in SF DateTime ticks. A failed
+    /// or cancelled attempt can burn an incarnation; never reuse it manually.
+    pub async fn open_existing(
+        &self,
+        path: impl AsRef<Path>,
+        limits: store::Settings,
+        now_ticks: u64,
+        node: NodeDescription,
+        settings: Settings,
+    ) -> Result<(store::Store, StandbyDiscovery)> {
+        let mut store = store::Store::open_existing(path, self.identity()?, limits)
+            .await
+            .map_err(store_error)?;
+        match StandbyDiscovery::load_inventory(
+            &self.local,
+            self.fm.clone(),
+            node,
+            &mut store,
+            settings,
+            Some(now_ticks),
+        )
+        .await
+        {
+            Ok(model) => Ok((store, model)),
+            Err(error) => {
+                store.close().await.map_err(store_error)?;
+                Err(error)
+            }
+        }
+    }
+}
+
+pub(super) async fn prepare(
+    store: &store::Store,
+    local: &NodeInstance,
+    owner: &FmSession,
+    now_ticks: Option<u64>,
+) -> Result<(NodeInstance, u64, Option<Record>)> {
+    let snapshot = execute(store, Request::Enumerate(RECORD_TYPE.into())).await?;
+    let Output::Snapshot(records) = &*snapshot else {
+        return Err(Failure::Admission("expected node snapshot"));
+    };
+    let Some(ticks) = now_ticks else {
+        if !records.is_empty() {
+            return Err(Failure::Admission("bound store requires RestartBinding"));
+        }
+        let previous = local
+            .instance
+            .checked_sub(1)
+            .ok_or(Failure::Admission("expected a fresh node incarnation"))?;
+        return Ok((local.clone(), previous, None));
+    };
+    let [record] = records.as_slice() else {
+        return Err(Failure::Admission("expected one saved node"));
+    };
+    let mut budget = 1024usize;
+    let mut saved: SavedNode = from_slice_with_budget(&record.value, &mut |bytes| {
+        budget = budget
+            .checked_sub(bytes)
+            .ok_or(fubst::Error::ResourceLimit("saved node"))?;
+        Ok(())
+    })
+    .map_err(|_| Failure::Admission("invalid saved node"))?;
+    if saved.format != 1
+        || saved.record()? != *record
+        || saved.local.id != local.id
+        || saved.local.instance < local.instance
+        || saved.fm != owner.source
+        || saved.generation <= 0
+        || saved.generation > owner.generation.generation
+    {
+        return Err(Failure::Admission("foreign or stale saved node"));
+    }
+    // Federation/SiteNode.cpp:1347-1348. An unpublished attempt may have
+    // advanced the store beyond both FM's observation and the local clock.
+    let previous = saved.local.instance;
+    saved.local.instance = previous.checked_add(1).ok_or(Failure::Capacity)?.max(ticks);
+    saved.generation = owner.generation.generation;
+    let reservation = saved.record()?;
+    Ok((saved.local, previous, Some(reservation)))
+}

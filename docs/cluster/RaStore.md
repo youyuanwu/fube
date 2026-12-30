@@ -214,7 +214,34 @@ limits reject oversized existing contents, never truncate them. Structural
 integrity checks do not detect arbitrary valid-looking payload edits; no
 cryptographic envelope or native migration is claimed. RA entity serialization/
 envelopes belong above P1. The [minimal P2 seam](RaProtocolFoundation.md) now
-stores a selected aggregate; restart loading/recovery remains unimplemented.
+stores a selected aggregate. [R5a](RustRaPort.md#r5a-local-store-load-and-fixups)
+loads and fixes these records for startup reporting only. `Store::is_exclusive`
+checks client ownership, not application exit or node incarnation allocation.
+The opt-in [R5b path](RustRaPort.md#r5b-bound-restart-and-node-incarnation)
+uses one additional P1 record (`ra/node/v1`, `incarnation`) for the local
+high-water mark and surviving FM binding. It counts against store limits,
+not the FT count. No SQLite schema change or automatic migration is involved.
+[R5d](RustRaPort.md#r5d-reserved-stateless-rejoin) temporarily adds a second
+record in that namespace, `handoff`, containing the session ID, expected
+node record and exact fixed FT bytes (if present). The [volatile singleton](RustRaPort.md#r5i-volatile-singleton-inventory)
+adds a profile tag between the node record and FT bytes, even for an empty
+slot. A [configured replica](RustRaPort.md#r5m-configured-primary-loss)
+binds both surviving Node instances in role order, their completed epoch
+and the new replica ID and instance in the `volatile-secondary/v2` grant.
+For an [admission completed with the destination down](RustRaPort.md#r5x-destination-loss-before-activate-commits),
+the grant also binds that admission epoch as a trailing field. Ordinary
+grants omit it. The earlier Idle epoch is accepted only with that evidence.
+The FT still carries its historical epoch. Its first transfer requires a
+nondeleted drop. After a [lost deletion reply](RustRaPort.md#r5n-interrupted-former-primary-rejoin)
+or [failed peer rebind](RustRaPort.md#r5l-interrupted-secondary-peer-rebinding)
+the exact committed deletion travels with the next grant. The stateless encoding is
+unchanged. Both the value and the
+snapshot must fit P1 budgets. The successor checks the complete snapshot
+and deletes the grant under exclusive ownership before registration.
+An unconsumed grant blocks another reservation. It does not authorize adoption.
+Only [explicit pre-Hosting re-fencing](RustRaPort.md#r5f-re-fencing-a-failed-replacement-child)
+by the original owner may retire an abandoned grant after a child exit.
+Retirement never lowers the stored high-water mark.
 
 [`sqlite.rs`](../../crates/libs/fube-ra-store/src/sqlite.rs) configures and queries
 effective **WAL + synchronous=FULL** on the sole writer before any successful

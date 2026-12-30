@@ -4,21 +4,48 @@ use fube_core::protocol::NativeProxyFlags;
 use fube_core::protocol::STATE_CHANGED_ON_DATA_LOSS;
 use std::time::Instant;
 
-const GET_LSN_NOT_FOUND: i64 = 0x8007_1cf0_u32 as i32 as i64;
+#[path = "abort_demote.rs"]
+mod abort_demote;
+#[path = "data_loss.rs"]
+mod data_loss;
+#[path = "failover_update.rs"]
+mod failover_update;
+#[path = "supersession.rs"]
+mod supersession;
+
+const PRIMARY_STEP: i64 = 0x1_0000_0001;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SwapStage {
     Demote,
+    AbortDemote,
+    DemoteCancelled,
+    DemoteCompleted,
     Continue,
     GetLsn,
+    DataLoss,
+    DataLossDeclared,
     ChangeConfiguration,
     Catchup,
     Deactivate,
     Deactivated,
+    Superseded,
     Activate,
     Secondary,
     End,
     Complete,
+}
+impl SwapStage {
+    pub fn retry_pending(self) -> bool {
+        !matches!(
+            self,
+            Self::Complete
+                | Self::Superseded
+                | Self::DemoteCancelled
+                | Self::DemoteCompleted
+                | Self::DataLossDeclared
+        )
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -40,6 +67,7 @@ pub struct PrimarySwap {
     pub endpoint_available: bool,
     started: Instant,
     rap: Configuration,
+    refresh_pending: bool,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct ProgressQuery {
@@ -61,14 +89,7 @@ pub(super) fn forced_deactivation_reply(state: &EntityState) -> Option<Effect> {
         target: owner.source.clone(),
         body: Box::new(DeactivateReply {
             unit: owner.request.configuration.unit.clone(),
-            replica: Replica {
-                node: state.body.replica.node.clone(),
-                id: state.body.replica.id,
-                instance: state.body.replica.instance,
-                up: false,
-                state: NativeReplicaState::Dropped,
-                ..Replica::default()
-            },
+            replica: lifecycle::dropped_description(state),
             error: 0,
         }),
     })
@@ -106,39 +127,14 @@ fn forced_deactivation(
     {
         return Ok(Some(Transition::ignored(Disposition::IgnoredStale)));
     }
-    if let Some(owner) = &current.forced_deactivation {
-        if owner.source != *source || owner.request != request {
-            return Err(Failure::Unsupported(
-                "forced Deactivate supersession is gated",
-            ));
-        }
-        let mut out = vec![];
-        if let Some(reply) = forced_deactivation_reply(current) {
-            out.push(reply);
-        } else {
-            lifecycle::close_retry(current, &mut out);
-        }
-        return Ok(Some(Transition {
-            update: Update::None,
-            effects: out,
-            disposition: Disposition::Applied,
-        }));
-    }
-    let closed = current.phase == Phase::Closed
-        && current.runtime.is_none()
-        && current.usage.is_none()
-        && admission.node_open
-        && admission.owner_ready
-        && admission.node_activated;
-    if !ready(current, admission) && !closed {
+    if !ready(current, admission) {
         return Ok(Some(Transition::ignored(Disposition::IgnoredNotReady)));
     }
-    let active = reconfiguration::completed_configuration(current).ok_or(Failure::Unsupported(
-        "forced Deactivate requires active membership",
-    ))?;
     let local = replica(&request.configuration, &admission.local_node)?;
     if current.body.service.persisted
         || request.deactivation != ReplicaDeactivationInfo::default()
+        || !local.up
+        || local.state != NativeReplicaState::Ready
         || local.current_role != NativeReplicaRole::Secondary
         || local.id != current.body.replica.id
         || local.instance != current.body.replica.instance
@@ -154,23 +150,42 @@ fn forced_deactivation(
             .as_ref()
             .is_some_and(|q| q.source != *source || q.request.unit != request.configuration.unit)
         || current.swap.as_ref().is_some_and(|s| {
-            s.stage != SwapStage::Complete
+            !matches!(s.stage, SwapStage::Complete | SwapStage::Superseded)
                 && (s.stage != SwapStage::Continue || s.intent.unit != request.configuration.unit)
         })
     {
         return Err(Failure::Admission(
-            "forced Deactivate changed the planned handoff owner",
+            "forced Deactivate changed the transition owner",
         ));
     }
     let mut intent = request.configuration.clone();
+    let (active, removal) = failover_membership(current, &intent.unit)?;
     for r in &mut intent.replicas.0 {
         let previous = replica(active, &r.node)?;
-        r.previous_role = previous.current_role;
+        r.previous_role = if removal {
+            previous.previous_role
+        } else {
+            previous.current_role
+        };
         if r.node == *source {
             r.service_endpoint = previous.service_endpoint.clone();
         }
     }
-    validate(&intent, current)?;
+    if abort_demote::primary_return(&intent) {
+        abort_demote::validate_survivor_membership(current, source, &intent)?;
+    } else if is_failover(&intent) {
+        if current.body.replica.current_role != NativeReplicaRole::Secondary
+            || current
+                .swap
+                .as_ref()
+                .is_some_and(|s| s.stage == SwapStage::Continue)
+        {
+            return Err(Failure::Admission("not a failover Secondary"));
+        }
+        data_loss::validate_peer(&intent, current, source)?;
+    } else {
+        validate(&intent, current)?;
+    }
     let mut state = current.clone();
     state.forced_deactivation = Some(ForcedDeactivation {
         source: source.clone(),
@@ -196,6 +211,9 @@ fn failover_membership<'a>(
     state: &'a EntityState,
     unit: &FailoverUnit,
 ) -> Result<(&'a Configuration, bool)> {
+    if let Some(previous) = supersession::previous(state, unit) {
+        return Ok((previous, true));
+    }
     let completed = reconfiguration::completed_configuration(state);
     if let Some(active) = state.reconfiguration.as_ref().filter(|c| {
         completed.is_none_or(|latest| !c.request.unit.current.older_than(latest.unit.current))
@@ -230,18 +248,18 @@ fn retains_removal_pc(unit: &FailoverUnit, active: &Reconfiguration) -> bool {
 fn failover_epoch(
     unit: &FailoverUnit,
     active: &Configuration,
-    removal: bool,
+    retain_pc: bool,
     interrupted: bool,
 ) -> bool {
     let old = &active.unit;
-    unit.previous == if removal { old.previous } else { old.current }
+    unit.previous == if retain_pc { old.previous } else { old.current }
         && unit.current.data_loss == old.current.data_loss
         && unit
             .current
             .configuration
             .checked_sub(old.current.configuration)
-            .and_then(|d| d.checked_sub(i64::from(interrupted && !removal)))
-            .is_some_and(|d| d > 0 && d % 0x1_0000_0001 == 0)
+            .and_then(|d| d.checked_sub(i64::from(interrupted && !retain_pc)))
+            .is_some_and(|d| d > 0 && d % PRIMARY_STEP == 0)
 }
 
 fn cold_data_loss(body: &Configuration) -> bool {
@@ -251,7 +269,7 @@ fn cold_data_loss(body: &Configuration) -> bool {
         && body.service.target >= 2
         && body.unit.target == body.service.target
         && body.unit.minimum == body.service.minimum
-        && body.unit.previous.data_loss.checked_add(1) == Some(body.unit.current.data_loss)
+        && body.unit.previous.data_loss < body.unit.current.data_loss
         && body.unit.previous.configuration.checked_add(0x1_0000_0001)
             == Some(body.unit.current.configuration)
         && body.replicas.0.len() >= 2
@@ -281,6 +299,7 @@ fn validate_cold_data_loss(body: &Configuration, state: &EntityState) -> Result<
         .0
         .retain(|replica| replica.current_role.is_active());
     if !cold_data_loss(body)
+        || body.unit.previous.data_loss.checked_add(1) != Some(body.unit.current.data_loss)
         || body.service != active.service
         || body.unit.previous != active.unit.current
         || body.unit.id != active.unit.id
@@ -323,7 +342,21 @@ fn validate_cold_data_loss(body: &Configuration, state: &EntityState) -> Result<
     Ok(())
 }
 
-fn validate_failover(body: &Configuration, state: &EntityState) -> Result<()> {
+fn is_failover(body: &Configuration) -> bool {
+    body.replicas.0.iter().any(|r| {
+        r.previous_role == NativeReplicaRole::Primary
+            && matches!(
+                r.current_role,
+                NativeReplicaRole::None | NativeReplicaRole::Secondary
+            )
+            && !r.up
+    })
+}
+
+fn validate_failover(body: &Configuration, state: &EntityState, from_peer: bool) -> Result<()> {
+    if let Some(previous) = supersession::previous(state, &body.unit) {
+        return supersession::validate(previous, body, from_peer);
+    }
     if body.unit.current.data_loss != body.unit.previous.data_loss {
         return validate_cold_data_loss(body, state);
     }
@@ -374,6 +407,14 @@ fn validate_failover(body: &Configuration, state: &EntityState) -> Result<()> {
     for (i, r) in body.replicas.0.iter().enumerate() {
         let expected = replica(old, &r.node)?;
         let mut normalized = r.clone();
+        if from_peer
+            && !interrupted
+            && r.node != state.body.replica.node
+            && failover_update::dropped_successor(expected, r)
+        {
+            normalized.instance = expected.instance;
+            normalized.replication_endpoint = expected.replication_endpoint.clone();
+        }
         normalized.previous_role = expected.previous_role;
         normalized.current_role = expected.current_role;
         normalized.up = expected.up;
@@ -442,6 +483,91 @@ fn validate_failover(body: &Configuration, state: &EntityState) -> Result<()> {
     Ok(())
 }
 
+/// A closed FT remembers its own identity and PC. Only CC advances; the
+/// reply uses the requester's instance even if our tombstone is newer.
+pub(super) fn inactive_get_lsn(
+    bytes: &[u8],
+    source: &NodeInstance,
+    generation: &GenerationHeader,
+    current: Option<&EntityState>,
+    admission: &Admission,
+    peers: &[NodeInstance],
+) -> Result<Transition> {
+    peer::admit(
+        source,
+        generation,
+        admission,
+        peers.iter().find(|p| *p == source),
+    )?;
+    if !admission.owner_ready || !admission.node_open {
+        return Ok(Transition::ignored(Disposition::IgnoredNotReady));
+    }
+    if generation.number.older_than(&admission.generation) {
+        return Ok(Transition::ignored(Disposition::IgnoredStale));
+    }
+    let request: GetLsn = from_slice(bytes).map_err(|_| Failure::Admission("invalid GetLSN"))?;
+    if request.unit.id.guid.0 == FM_SERVICE_ID
+        || request.unit.id != request.unit.consistency.id
+        || request.replica.node != admission.local_node
+        || request.replica.id < 0
+        || request.replica.instance < 0
+        || !request.service.stateful
+        || request.service.persisted
+        || request.service.group
+        || request.service.partitions != 1
+        || !valid_stateful_sizes(&request.service)
+        || request.unit.target != request.service.target
+        || request.unit.minimum != request.service.minimum
+    {
+        return Err(Failure::Unsupported(
+            "expected local volatile GetLSN target",
+        ));
+    }
+    let mut reply = GetLsnReply {
+        replica: AddInstanceReply {
+            unit: request.unit,
+            replica: request.replica,
+            error: GET_LSN_NOT_FOUND,
+        },
+        deactivation: ReplicaDeactivationInfo::default(),
+    };
+    let update = if let Some(current) = current {
+        if current.body.service != request.service
+            || current.body.unit.consistency != reply.replica.unit.consistency
+        {
+            return Err(Failure::Unsupported(
+                "closed GetLSN service update is gated",
+            ));
+        }
+        let mut state = current.clone();
+        Arc::make_mut(&mut state.body).unit.current = reply.replica.unit.current;
+        if state.body.replica.id == reply.replica.replica.id {
+            reply.replica = AddInstanceReply {
+                unit: state.body.unit.clone(),
+                replica: Replica {
+                    node: admission.local_node.clone(),
+                    id: state.body.replica.id,
+                    instance: reply.replica.replica.instance,
+                    state: NativeReplicaState::Dropped,
+                    ..Replica::default()
+                },
+                error: 0,
+            };
+        }
+        Update::Durable(state)
+    } else {
+        Update::None
+    };
+    Ok(Transition {
+        update,
+        effects: vec![Effect::PeerGetLsnReply {
+            target: source.clone(),
+            body: Box::new(reply),
+        }],
+        disposition: Disposition::Applied,
+    })
+}
+
 fn progress_query(
     work: &Submission,
     current: &EntityState,
@@ -451,8 +577,9 @@ fn progress_query(
     if current.swap.as_ref().is_some_and(|s| {
         !matches!(
             s.stage,
-            SwapStage::Complete | SwapStage::ChangeConfiguration
-        )
+            SwapStage::Complete | SwapStage::ChangeConfiguration | SwapStage::Superseded
+        ) && !(matches!(work.kind, Kind::GetLsn { .. })
+            && matches!(s.stage, SwapStage::Deactivated | SwapStage::Secondary))
     }) {
         return Ok(None);
     }
@@ -469,6 +596,11 @@ fn progress_query(
             }
             let request: GetLsn = from_slice(&work.bytes)
                 .map_err(|_| Failure::Admission("invalid failover progress query"))?;
+            if current.reconfiguration.as_ref().is_some_and(|c| {
+                c.redirected_activation() && c.request.unit.current == request.unit.current
+            }) {
+                return Ok(Some(Transition::ignored(Disposition::IgnoredStale)));
+            }
             if current
                 .swap
                 .as_ref()
@@ -476,12 +608,37 @@ fn progress_query(
             {
                 return Ok(None);
             }
-            let (membership, removal) = failover_membership(current, &request.unit)?;
+            // CopyCCToPC preserves an existing PC, including an unfinished I/S.
+            let activating = reconfiguration::pending_idle_activation(current);
+            let redirected = abort_demote::redirected_query(current, source, &request);
+            let interrupted = supersession::previous(current, &request.unit);
+            if interrupted.is_none()
+                && current.swap.as_ref().is_some_and(|s| {
+                    matches!(
+                        s.stage,
+                        SwapStage::Deactivated | SwapStage::Secondary | SwapStage::Superseded
+                    )
+                })
+            {
+                return Ok(Some(Transition::ignored(Disposition::IgnoredStale)));
+            }
+            let (membership, retain_pc) = match activating.or(redirected).or(interrupted) {
+                Some(pending) => (pending, true),
+                None => failover_membership(current, &request.unit)?,
+            };
             if request.unit.current.older_than(current.body.unit.current) {
                 return Ok(Some(Transition::ignored(Disposition::IgnoredStale)));
             }
-            if replica(membership, source)?.current_role != NativeReplicaRole::Secondary
-                || current.body.replica.current_role != NativeReplicaRole::Secondary
+            let candidate = replica(membership, source)?;
+            let returning = !retain_pc
+                && candidate.current_role == NativeReplicaRole::Primary
+                && abort_demote::survivor_epoch(membership, &request.unit);
+            if (!returning && candidate.current_role != NativeReplicaRole::Secondary)
+                || (interrupted.is_some()
+                    && (!candidate.up || candidate.state != NativeReplicaState::Ready))
+                || (activating.is_some() && candidate.previous_role != NativeReplicaRole::Secondary)
+                || (redirected.is_none()
+                    && current.body.replica.current_role != NativeReplicaRole::Secondary)
                 || request.replica.node != admission.local_node
                 || request.replica.id != current.body.replica.id
                 || request.replica.instance != current.body.replica.instance
@@ -490,10 +647,14 @@ fn progress_query(
                 || request.unit.consistency != membership.unit.consistency
                 || request.unit.target != membership.unit.target
                 || request.unit.minimum != membership.unit.minimum
-                || !(failover_epoch(&request.unit, membership, removal, false)
+                || !(redirected.is_some()
+                    || failover_epoch(&request.unit, membership, retain_pc, false)
+                    || (!retain_pc
+                        && !returning
+                        && data_loss::refresh_query(current, membership, source, &request))
                     || (membership.replicas.0.len() == membership.service.target as usize
                         && membership.service.minimum < membership.service.target
-                        && failover_epoch(&request.unit, membership, removal, true)))
+                        && failover_epoch(&request.unit, membership, retain_pc, true)))
             {
                 return Err(Failure::Unsupported(
                     "not the exact original survivor progress query",
@@ -522,6 +683,10 @@ fn progress_query(
                 }));
             }
             let mut state = current.clone();
+            if let Some(previous) = interrupted {
+                state.swap.as_mut().expect("interrupted promotion").stage = SwapStage::Superseded;
+                state.configuration = Some(previous.clone());
+            }
             // Keep completed membership as the baseline for the next Activate.
             if state
                 .swap
@@ -532,7 +697,7 @@ fn progress_query(
             }
             let mut body = (*state.body).clone();
             body.unit = request.unit.clone();
-            body.unit.previous = if removal {
+            body.unit.previous = if retain_pc {
                 membership.unit.previous
             } else {
                 membership.unit.current
@@ -540,14 +705,14 @@ fn progress_query(
             if let Some(configuration) = &mut state.configuration {
                 configuration.unit = body.unit.clone();
                 for r in &mut configuration.replicas.0 {
-                    r.previous_role = if removal {
+                    r.previous_role = if retain_pc {
                         replica(membership, &r.node)?.previous_role
                     } else {
                         r.current_role
                     };
                 }
             }
-            body.replica.previous_role = if removal {
+            body.replica.previous_role = if retain_pc {
                 replica(membership, &body.replica.node)?.previous_role
             } else {
                 body.replica.current_role
@@ -612,6 +777,13 @@ fn progress_query(
         {
             let body: Activate = from_slice(&work.bytes)
                 .map_err(|_| Failure::Admission("invalid planned activation"))?;
+            if let (Some(pending), Some(query)) = (
+                reconfiguration::pending_idle_activation(current),
+                &current.progress_query,
+            ) {
+                return reconfiguration::redirect_activation(current, pending, query, source, body)
+                    .map(Some);
+            }
             let Some(active) = reconfiguration::completed_configuration(current).filter(|c| {
                 current.body.replica.current_role == NativeReplicaRole::Secondary
                     && body.configuration.unit.current.configuration & !0xffff_ffff
@@ -680,7 +852,12 @@ fn progress_query(
         Kind::Deactivate {
             source,
             generation: header,
-        } if current.progress_query.is_some() => {
+        } if current.progress_query.is_some()
+            || current
+                .swap
+                .as_ref()
+                .is_none_or(|s| s.stage == SwapStage::Complete) =>
+        {
             if !peers.contains(source) {
                 return Err(Failure::Admission("unbound survivor Deactivate source"));
             }
@@ -689,7 +866,12 @@ fn progress_query(
             }
             let body: Deactivate = from_slice(&work.bytes)
                 .map_err(|_| Failure::Admission("invalid survivor Deactivate"))?;
-            let query = current.progress_query.as_ref().expect("query");
+            if abort_demote::primary_return(&body.configuration) {
+                return abort_demote::survivor_deactivate(current, source, body).map(Some);
+            }
+            let Some(query) = &current.progress_query else {
+                return Ok(None);
+            };
             if body
                 .configuration
                 .unit
@@ -698,12 +880,13 @@ fn progress_query(
             {
                 return Ok(Some(Transition::ignored(Disposition::IgnoredStale)));
             }
-            validate_failover(&body.configuration, current)?;
+            data_loss::validate_peer(&body.configuration, current, source)?;
             if body.force
                 || body.configuration.unit != query.request.unit
                 || *source != query.source
                 || query.reply.is_none()
                 || replica(&body.configuration, source)?.current_role != NativeReplicaRole::Primary
+                || !replica(&body.configuration, &admission.local_node)?.up
                 || replica(&body.configuration, &admission.local_node)?.current_role
                     != NativeReplicaRole::Secondary
                 || body.deactivation.epoch != body.configuration.unit.current
@@ -756,6 +939,7 @@ fn new_transition(body: Configuration, failover: bool, stage: SwapStage) -> Prim
         endpoint: EndpointPublishState::default(),
         endpoint_available: false,
         started: Instant::now(),
+        refresh_pending: false,
     }
 }
 fn elapsed(swap: &PrimarySwap) -> i64 {
@@ -763,12 +947,12 @@ fn elapsed(swap: &PrimarySwap) -> i64 {
 }
 
 pub(super) fn handles(work: &Submission, state: Option<&EntityState>) -> Result<bool> {
-    if matches!(work.kind, Kind::Deactivate { .. })
-        && from_slice::<Deactivate>(&work.bytes)
-            .map_err(|_| Failure::Admission("invalid Deactivate"))?
-            .force
-    {
-        return Ok(true);
+    if matches!(work.kind, Kind::Deactivate { .. }) {
+        let body = from_slice::<Deactivate>(&work.bytes)
+            .map_err(|_| Failure::Admission("invalid Deactivate"))?;
+        if body.force || abort_demote::primary_return(&body.configuration) {
+            return Ok(true);
+        }
     }
     if state.is_some_and(|s| {
         s.swap
@@ -801,7 +985,7 @@ pub(super) fn handles(work: &Submission, state: Option<&EntityState>) -> Result<
             }
             Kind::ActivateReply { .. }
             | Kind::DeactivateReply { .. }
-            | Kind::CompleteConfiguration
+            | Kind::CompleteConfiguration(_)
             | Kind::RetryConfiguration => s
                 .reconfiguration
                 .as_ref()
@@ -819,6 +1003,7 @@ pub(super) fn handles(work: &Submission, state: Option<&EntityState>) -> Result<
         Kind::GetLsn { .. }
         | Kind::GetLsnReply { .. }
         | Kind::CompleteStatus
+        | Kind::CompleteCancelCatchup(_)
         | Kind::ProxyEndpoint
         | Kind::EndpointReply { .. } => true,
         Kind::DoReconfiguration { .. } => {
@@ -844,7 +1029,7 @@ pub(super) fn handles(work: &Submission, state: Option<&EntityState>) -> Result<
         Kind::Deactivate { .. }
         | Kind::DeactivateReply { .. }
         | Kind::ActivateReply { .. }
-        | Kind::CompleteConfiguration
+        | Kind::CompleteConfiguration(_)
         | Kind::RetryConfiguration => {
             state.is_some_and(|s| s.swap.is_some() || s.progress_query.is_some())
         }
@@ -1068,6 +1253,15 @@ fn get_lsn_request(state: &EntityState, remote: &Replica) -> Effect {
 fn effects(state: &EntityState) -> Vec<Effect> {
     let swap = state.swap.as_ref().expect("swap");
     let mut result = match swap.stage {
+        SwapStage::AbortDemote => vec![Effect::CancelCatchupReplicaSet {
+            body: state.body.clone(),
+            registration: state.runtime.clone().expect("demoting runtime"),
+        }],
+        SwapStage::DemoteCancelled | SwapStage::DemoteCompleted | SwapStage::Superseded => vec![],
+        SwapStage::DataLoss => vec![Effect::DataLossReport(Box::new(
+            swap.data_loss_report().expect("phase 1 data loss"),
+        ))],
+        SwapStage::DataLossDeclared => vec![],
         SwapStage::Demote | SwapStage::Catchup => {
             vec![configuration_effect(state, NativeProxyFlags::CATCH_UP)]
         }
@@ -1136,6 +1330,7 @@ fn effects(state: &EntityState) -> Vec<Effect> {
                 .filter(|r| {
                     r.current_role == NativeReplicaRole::Secondary
                         && r.up
+                        && !swap.restarting.contains(&r.node)
                         && !swap.deactivated.contains(&r.node)
                 })
                 .map(|target| Effect::PeerDeactivate {
@@ -1164,8 +1359,6 @@ fn effects(state: &EntityState) -> Vec<Effect> {
                         node: state.body.replica.node.clone(),
                         id: state.body.replica.id,
                         instance: state.body.replica.instance,
-                        up: false,
-                        state: NativeReplicaState::Dropped,
                         ..Replica::default()
                     },
                     error: 0,
@@ -1201,7 +1394,10 @@ fn effects(state: &EntityState) -> Vec<Effect> {
             }),
         }],
     };
-    if matches!(swap.stage, SwapStage::Catchup | SwapStage::Activate) {
+    if matches!(
+        swap.stage,
+        SwapStage::Catchup | SwapStage::Deactivate | SwapStage::Activate
+    ) {
         for target in &swap.restarting {
             let mut configuration = swap.intent.clone();
             for r in &mut configuration.replicas.0 {
@@ -1216,6 +1412,9 @@ fn effects(state: &EntityState) -> Vec<Effect> {
                 }),
             });
         }
+    }
+    if swap.refresh_pending {
+        result.push(configuration_effect(state, NativeProxyFlags::NONE));
     }
     if swap.endpoint_available {
         result.push(Effect::ReplicaEndpointUpdated(Box::new(
@@ -1234,76 +1433,47 @@ fn advance_get_lsn(state: &mut EntityState, config: &NativeConfig) -> Result<()>
         .chain(
             swap.remote_progress
                 .iter()
-                .filter(|p| p.replica.error == 0)
+                .filter(|p| p.replica.error == 0 && !p.is_closed())
                 .map(|p| (p.replica.replica.clone(), p.deactivation.clone())),
         )
         .collect();
     if progress.iter().any(|(r, h)| {
-        r.first_lsn < 0
-            || r.last_lsn < 0
-            || h.catchup_lsn < 0
-            || h.epoch.data_loss != swap.body.unit.previous.data_loss
-            || swap.body.unit.previous.older_than(h.epoch)
+        r.first_lsn < 0 || r.last_lsn < 0 || h.catchup_lsn < 0 || !swap.accepts_history(h.epoch)
     }) {
         return Err(Failure::Admission("invalid no-data-loss progress/history"));
     }
-    for previous in [true, false] {
-        let members: Vec<_> = swap
-            .body
-            .replicas
-            .0
-            .iter()
-            .filter(|r| {
-                if previous {
-                    r.previous_role.is_active()
-                } else {
-                    r.current_role.is_active()
-                }
-            })
-            .collect();
-        if !cold_data_loss(&swap.body)
-            && progress
-                .iter()
-                .filter(|(p, _)| members.iter().any(|r| r.node == p.node))
-                .count()
-                < members.len().div_ceil(2)
-        {
+    match data_loss::quorum(swap, config) {
+        data_loss::Quorum::Wait => return Ok(()),
+        data_loss::Quorum::Lost => {
+            swap.stage = SwapStage::DataLoss;
             return Ok(());
         }
+        data_loss::Quorum::Ready => {}
     }
-    if elapsed(swap) < config.node(NodeProperty::RemoteReplicaProgressQueryWaitTicks)
-        && swap.body.replicas.0.iter().any(|r| {
-            r.up && r.current_role.is_active()
-                && r.node != local.node
-                && !swap
-                    .remote_progress
-                    .iter()
-                    .any(|p| p.replica.replica.node == r.node)
-        })
-    {
-        return Ok(());
-    }
-    let Some(latest) = progress
+    let latest = progress
         .iter()
         .filter(|(r, h)| r.last_lsn >= h.catchup_lsn)
-        .map(|(_, h)| (h.epoch.data_loss, h.epoch.configuration & !0xffff_ffff))
-        .max()
-    else {
+        .map(|(_, h)| h.epoch.primary())
+        .max_by_key(|epoch| (epoch.data_loss, epoch.configuration));
+    if latest.is_none() && swap.body.unit.current.data_loss == swap.body.unit.previous.data_loss {
         return Ok(());
-    };
+    }
+    // After declared loss, no survivor may have completed its old catch-up.
+    // In that case compare all known LSNs rather than waiting forever.
     let eligible: Vec<_> = progress
         .iter()
-        .filter(|(_, h)| (h.epoch.data_loss, h.epoch.configuration & !0xffff_ffff) >= latest)
+        .filter(|(_, h)| latest.is_none_or(|epoch| !h.epoch.primary().older_than(epoch)))
         .collect();
     let highest = eligible
         .iter()
         .map(|(r, _)| r.last_lsn)
         .max()
         .expect("eligible history");
-    let mut candidate = eligible
-        .iter()
-        .find(|(r, _)| r.last_lsn == highest)
-        .expect("highest");
+    // A completed GetLSN still counts after a replica goes Down. If only
+    // Down replicas have the highest progress, wait rather than lose data.
+    let Some(mut candidate) = eligible.iter().find(|(r, _)| r.up && r.last_lsn == highest) else {
+        return Ok(());
+    };
     if swap.failover && candidate.0.node == local.node {
         let lowest = eligible
             .iter()
@@ -1312,7 +1482,8 @@ fn advance_get_lsn(state: &mut EntityState, config: &NativeConfig) -> Result<()>
             .expect("eligible");
         if lowest < highest && (local.first_lsn == 0 || local.first_lsn > lowest + 1) {
             for other in &eligible {
-                if other.0.last_lsn == highest
+                if other.0.up
+                    && other.0.last_lsn == highest
                     && other.0.first_lsn > 0
                     && (candidate.0.first_lsn == 0 || other.0.first_lsn < candidate.0.first_lsn)
                 {
@@ -1341,11 +1512,16 @@ fn advance_get_lsn(state: &mut EntityState, config: &NativeConfig) -> Result<()>
         }
         swap.change = Some(change);
         swap.stage = SwapStage::ChangeConfiguration;
-        let active = state
-            .reconfiguration
-            .as_ref()
-            .expect("completed membership");
-        let original = replica(&active.request, &state.body.replica.node)?.clone();
+        let active = if swap.is_primary_return() {
+            &swap.body
+        } else {
+            &state
+                .reconfiguration
+                .as_ref()
+                .expect("completed membership")
+                .request
+        };
+        let original = replica(active, &state.body.replica.node)?.clone();
         state.body = Arc::new(AddInstance {
             unit: swap.intent.unit.clone(),
             replica: Replica {
@@ -1354,24 +1530,17 @@ fn advance_get_lsn(state: &mut EntityState, config: &NativeConfig) -> Result<()>
                 last_lsn: -1,
                 ..original
             },
-            service: active.request.service.clone(),
+            service: active.service.clone(),
         });
     } else {
-        swap.rap = swap.body.clone();
-        if !swap.failover {
-            swap.restarting = planned_secondary_restarts(swap);
-            for r in &mut swap.rap.replicas.0 {
-                if swap.restarting.contains(&r.node) {
-                    r.up = false;
-                }
-            }
-        }
+        swap.restarting = secondary_restarts(swap);
+        swap.project_rap();
         swap.stage = SwapStage::Catchup;
     }
     Ok(())
 }
 
-fn planned_secondary_restarts(swap: &PrimarySwap) -> Vec<NodeInstance> {
+fn secondary_restarts(swap: &PrimarySwap) -> Vec<NodeInstance> {
     let local = swap
         .local_progress
         .as_ref()
@@ -1380,7 +1549,10 @@ fn planned_secondary_restarts(swap: &PrimarySwap) -> Vec<NodeInstance> {
         .replicas
         .0
         .iter()
-        .filter(|r| r.up && r.current_role == NativeReplicaRole::Secondary)
+        .filter(|r| {
+            r.up && r.state == NativeReplicaState::Ready
+                && r.current_role == NativeReplicaRole::Secondary
+        })
         .filter(|r| {
             swap.remote_progress
                 .iter()
@@ -1396,6 +1568,43 @@ fn planned_secondary_restarts(swap: &PrimarySwap) -> Vec<NodeInstance> {
         .collect()
 }
 
+fn finish_deactivation(swap: &mut PrimarySwap) {
+    let mut members: usize = 0;
+    let mut completed = 0;
+    for r in &swap.body.replicas.0 {
+        if !r.previous_role.is_active() {
+            continue;
+        }
+        members += 1;
+        if r.current_role == NativeReplicaRole::Primary
+            || r.state == NativeReplicaState::Dropped
+            || swap.deactivated.contains(&r.node)
+        {
+            completed += 1;
+        } else if r.up && !swap.restarting.contains(&r.node) {
+            return;
+        }
+    }
+    if completed >= members.div_ceil(2) {
+        swap.stage = SwapStage::Activate;
+        finish_activation(swap);
+    }
+}
+
+fn finish_restart(swap: &mut PrimarySwap, node: &NodeInstance) -> Result<()> {
+    let mut dropped = replica(&swap.body, node)?.clone();
+    dropped.up = false;
+    dropped.state = NativeReplicaState::Dropped;
+    replace(&mut swap.body, dropped)?;
+    swap.restarting.retain(|n| n != node);
+    match swap.stage {
+        SwapStage::Deactivate => finish_deactivation(swap),
+        SwapStage::Activate => finish_activation(swap),
+        _ => {}
+    }
+    Ok(())
+}
+
 fn finish_activation(swap: &mut PrimarySwap) {
     if swap.restarting.is_empty()
         && swap
@@ -1407,6 +1616,7 @@ fn finish_activation(swap: &mut PrimarySwap) {
             .all(|r| swap.activated.contains(&r.node))
     {
         swap.stage = SwapStage::End;
+        swap.refresh_pending = false;
         swap.rap = swap.body.clone();
     }
 }
@@ -1418,6 +1628,11 @@ pub(super) fn transition(
     config: &NativeConfig,
     peers: &[NodeInstance],
 ) -> Result<Transition> {
+    if let Kind::GetLsn { source, generation } = &work.kind {
+        if current.is_none_or(|s| s.phase == Phase::Closed) {
+            return inactive_get_lsn(&work.bytes, source, generation, current, admission, peers);
+        }
+    }
     let Some(current) = current else {
         return Ok(Transition::ignored(Disposition::IgnoredNotReady));
     };
@@ -1426,6 +1641,9 @@ pub(super) fn transition(
     }
     if !ready(current, admission) {
         return Ok(Transition::ignored(Disposition::IgnoredNotReady));
+    }
+    if matches!(work.kind, Kind::CompleteCancelCatchup(_)) {
+        return abort_demote::complete(current, &work.bytes);
     }
     if let Some(result) = progress_query(work, current, admission, peers)? {
         return Ok(result);
@@ -1513,16 +1731,40 @@ pub(super) fn transition(
             {
                 return stale();
             }
-            if let Some(swap) = current.swap.as_ref().filter(|s| {
-                !matches!(
-                    s.stage,
-                    SwapStage::Complete | SwapStage::ChangeConfiguration
-                ) || !s
+            let superseding = from_fm
+                && current
                     .body
                     .unit
                     .current
                     .older_than(body.configuration.unit.current)
+                && is_failover(&body.configuration)
+                && supersession::previous(current, &body.configuration.unit).is_some();
+            if let Some(swap) = current.swap.as_ref().filter(|s| {
+                !superseding
+                    && (!matches!(
+                        s.stage,
+                        SwapStage::Complete | SwapStage::ChangeConfiguration
+                    ) || !s
+                        .body
+                        .unit
+                        .current
+                        .older_than(body.configuration.unit.current))
             }) {
+                if from_fm
+                    && swap.failover
+                    && failover_update::stale_instance(swap, &body.configuration)
+                {
+                    return stale();
+                }
+                if matches!(
+                    swap.stage,
+                    SwapStage::DataLoss | SwapStage::DataLossDeclared
+                ) {
+                    return data_loss::reconfigure(current, swap, body, from_fm);
+                }
+                if let Some(result) = abort_demote::handle(current, swap, &body, from_fm)? {
+                    return Ok(result);
+                }
                 let expected = if from_fm {
                     &swap.intent
                 } else {
@@ -1533,11 +1775,18 @@ pub(super) fn transition(
                         .configuration
                 };
                 if &body.configuration != expected {
-                    return Err(Failure::Unsupported("swap supersession is gated"));
+                    if !from_fm || !swap.failover || body.phase0_duration != i64::MAX {
+                        return Err(Failure::Unsupported("swap supersession is gated"));
+                    }
+                    if failover_update::apply_losses(&mut state, &body.configuration, config)? {
+                        apply(&mut state, &admission.local_node)?;
+                        let out = effects(&state);
+                        return Ok(lifecycle::changed(state, out, true));
+                    }
                 }
                 let replay = if from_fm
                     && !swap.failover
-                    && swap.stage != SwapStage::Demote
+                    && swap.forwarded.is_some()
                     && replica(&swap.intent, &admission.local_node)?.previous_role
                         == NativeReplicaRole::Primary
                 {
@@ -1553,16 +1802,12 @@ pub(super) fn transition(
                     disposition: Disposition::Applied,
                 });
             }
-            let failover = body.configuration.replicas.0.iter().any(|r| {
-                r.previous_role == NativeReplicaRole::Primary
-                    && matches!(
-                        r.current_role,
-                        NativeReplicaRole::None | NativeReplicaRole::Secondary
-                    )
-                    && !r.up
-            });
+            if abort_demote::primary_return(&body.configuration) {
+                return abort_demote::resume_primary(current, &body, from_fm);
+            }
+            let failover = is_failover(&body.configuration);
             if failover {
-                validate_failover(&body.configuration, current)?;
+                validate_failover(&body.configuration, current, false)?;
             } else {
                 validate(&body.configuration, current)?;
             }
@@ -1607,6 +1852,15 @@ pub(super) fn transition(
             if failover {
                 state.remote_idles.clear();
             }
+            if superseding {
+                let next = state.swap.as_mut().expect("new promotion");
+                for r in &mut next.body.replicas.0 {
+                    r.first_lsn = -1;
+                    r.last_lsn = -1;
+                    r.service_endpoint.clear();
+                }
+                next.project_rap();
+            }
             apply(&mut state, &admission.local_node)?;
         }
         Kind::GetLsn {
@@ -1622,6 +1876,7 @@ pub(super) fn transition(
                 return stale();
             };
             if body.unit != swap.intent.unit
+                || swap.is_primary_return()
                 || body.service != swap.intent.service
                 || body.replica.node != admission.local_node
                 || body.replica.id != current.body.replica.id
@@ -1705,7 +1960,7 @@ pub(super) fn transition(
             if !generation(source, peer, header, admission)? {
                 return stale();
             }
-            let body: GetLsnReply =
+            let mut body: GetLsnReply =
                 from_slice(&work.bytes).map_err(|_| Failure::Admission("invalid GetLSNReply"))?;
             let Some(swap) = current
                 .swap
@@ -1715,34 +1970,61 @@ pub(super) fn transition(
                 return stale();
             };
             let expected = replica(&swap.body, peer)?;
-            let unknown = !swap.failover
-                && body.replica.error == GET_LSN_NOT_FOUND
-                && body.deactivation
-                    == (ReplicaDeactivationInfo {
-                        epoch: Epoch::default(),
-                        catchup_lsn: -2,
-                    });
             // A survivor reports its own PC, not the candidate's requested PC.
             let mut reported_unit = body.replica.unit.clone();
             reported_unit.previous = swap.body.unit.previous;
             if reported_unit != swap.body.unit
-                || (body.replica.error != 0 && !unknown)
                 || !expected.up
                 || expected.current_role != NativeReplicaRole::Secondary
-                || !same_replica(&body.replica.replica, expected)
-                || (!unknown
-                    && (body.replica.replica.first_lsn < 0
-                        || body.replica.replica.last_lsn < 0
-                        || body.deactivation.epoch.data_loss != swap.body.unit.previous.data_loss
-                        || swap.body.unit.previous.older_than(body.deactivation.epoch)
-                        || body.deactivation.catchup_lsn < 0))
+                || swap
+                    .remote_progress
+                    .iter()
+                    .any(|r| r.replica.replica.node == *peer)
             {
                 return stale();
             }
-            if swap
-                .remote_progress
-                .iter()
-                .any(|r| r.replica.replica.node == *peer)
+            let remote = &body.replica.replica;
+            let identity = Replica {
+                node: expected.node.clone(),
+                id: expected.id,
+                instance: expected.instance,
+                ..Replica::default()
+            };
+            if body.is_closed() {
+                if *remote
+                    != (Replica {
+                        state: NativeReplicaState::Dropped,
+                        ..identity
+                    })
+                    || body.deactivation != ReplicaDeactivationInfo::default()
+                {
+                    return stale();
+                }
+                // MarkAsDropped retains the member's roles for quorum counts.
+                let mut dropped = expected.clone();
+                dropped.up = false;
+                dropped.state = NativeReplicaState::Dropped;
+                replace(&mut state.swap.as_mut().expect("swap").body, dropped)?;
+            } else if body.replica.error == GET_LSN_NOT_FOUND {
+                // The wire carries the request echo and invalid (-1) history.
+                // SetLSNToUnknown uses the dropped (-2) sentinel locally.
+                if (*remote != identity && (swap.failover || !same_replica(remote, expected)))
+                    || body.deactivation.epoch != Epoch::default()
+                    || !matches!(body.deactivation.catchup_lsn, -1 | -2)
+                {
+                    return stale();
+                }
+                body.deactivation.catchup_lsn = -2;
+                if remote.last_lsn == -1 {
+                    body.replica.replica.first_lsn = -2;
+                    body.replica.replica.last_lsn = -2;
+                }
+            } else if body.replica.error != 0
+                || !same_replica(remote, expected)
+                || remote.first_lsn < 0
+                || remote.last_lsn < 0
+                || !swap.accepts_history(body.deactivation.epoch)
+                || body.deactivation.catchup_lsn < 0
             {
                 return stale();
             }
@@ -1754,7 +2036,7 @@ pub(super) fn transition(
                 .push(body);
             advance_get_lsn(&mut state, config)?;
         }
-        Kind::CompleteConfiguration => {
+        Kind::CompleteConfiguration(_) => {
             let body: ConfigurationCompletion = from_slice(&work.bytes)
                 .map_err(|_| Failure::Admission("invalid swap completion"))?;
             let Some(swap) = &current.swap else {
@@ -1762,30 +2044,39 @@ pub(super) fn transition(
             };
             let flags = match swap.stage {
                 SwapStage::Demote | SwapStage::Catchup => NativeProxyFlags::CATCH_UP,
+                SwapStage::Deactivate | SwapStage::Activate if swap.refresh_pending => {
+                    NativeProxyFlags::NONE
+                }
                 SwapStage::Secondary => NativeProxyFlags::NONE,
                 SwapStage::End => NativeProxyFlags::END_RECONFIGURATION,
                 _ => return stale(),
             };
+            let expected = replica(&swap.rap, &admission.local_node)?;
             if body.unit != swap.rap.unit
                 || body.flags != flags
                 || body.replicas != swap.rap.replicas
-                || !same_replica(&body.local, replica(&swap.rap, &admission.local_node)?)
+                || !same_replica(&body.local, expected)
             {
                 return stale();
             }
             let changed = body.error == STATE_CHANGED_ON_DATA_LOSS
-                && cold_data_loss(&swap.intent)
+                && swap.failover
+                && swap.intent.unit.current.data_loss > swap.intent.unit.previous.data_loss
                 && swap.stage == SwapStage::Catchup;
             state.swap.as_mut().expect("swap").error = if changed { 0 } else { body.error };
             if body.error != 0 && !changed {
                 return Ok(lifecycle::changed(state, vec![], false));
             }
+            if swap.refresh_pending {
+                state.swap.as_mut().expect("swap").refresh_pending = false;
+                return Ok(lifecycle::changed(state, vec![], false));
+            }
+            let unchanged_primary = swap.is_primary_return() && !swap.failover;
             if (body.local.current_role == NativeReplicaRole::Primary
                 && body.local.service_endpoint.is_empty())
                 || (body.local.current_role == NativeReplicaRole::Secondary
                     && !body.local.service_endpoint.is_empty())
-                || body.local.first_lsn < 0
-                || body.local.last_lsn < 0
+                || !swap.valid_progress(&body.local, expected)
             {
                 return Err(Failure::Admission(
                     "swap RAP completion omitted role endpoint/progress",
@@ -1793,6 +2084,7 @@ pub(super) fn transition(
             }
             if swap.stage == SwapStage::Catchup
                 && !changed
+                && !unchanged_primary
                 && swap
                     .local_progress
                     .as_ref()
@@ -1811,29 +2103,39 @@ pub(super) fn transition(
                     let s = state.swap.as_mut().expect("swap");
                     s.forwarded = Some(DoReconfiguration {
                         configuration: s.body.clone(),
-                        phase0_duration: i64::try_from(s.started.elapsed().as_nanos() / 100)
-                            .unwrap_or(i64::MAX - 1)
-                            .clamp(1, i64::MAX - 1),
+                        phase0_duration: elapsed(s).clamp(1, i64::MAX - 1),
                     });
                     s.stage = SwapStage::Continue;
                 }
                 SwapStage::Catchup => {
-                    state.primary_deactivation = Some((body.unit.current, body.local.last_lsn));
-                    let has_remote = swap
-                        .body
-                        .replicas
-                        .0
-                        .iter()
-                        .any(|r| r.up && r.current_role == NativeReplicaRole::Secondary);
+                    if body.local.last_lsn >= 0 {
+                        state.primary_deactivation = Some((body.unit.current, body.local.last_lsn));
+                    }
                     let s = state.swap.as_mut().expect("swap");
-                    s.stage = if !has_remote {
-                        s.rap = s.body.clone();
-                        SwapStage::End
-                    } else if swap.failover {
-                        SwapStage::Deactivate
+                    if changed {
+                        // OnDataLoss replaced the Primary's state. Even a
+                        // caught-up Secondary now needs a fresh build.
+                        s.restarting = s
+                            .body
+                            .replicas
+                            .0
+                            .iter()
+                            .filter(|r| {
+                                r.node != admission.local_node
+                                    && r.up
+                                    && r.state == NativeReplicaState::Ready
+                                    && (r.previous_role.is_active() || r.current_role.is_active())
+                            })
+                            .map(|r| r.node.clone())
+                            .collect();
+                    }
+                    if swap.failover || unchanged_primary {
+                        s.stage = SwapStage::Deactivate;
+                        finish_deactivation(s);
                     } else {
-                        SwapStage::Activate
-                    };
+                        s.stage = SwapStage::Activate;
+                        finish_activation(s);
+                    }
                 }
                 _ => {
                     let s = state.swap.as_mut().expect("swap");
@@ -1871,18 +2173,34 @@ pub(super) fn transition(
                 || body.configuration.unit != swap.intent.unit
                 || body.configuration.service != swap.intent.service
                 || body.configuration.replicas.0.len() != swap.intent.replicas.0.len()
-                || body.deactivation.epoch != swap.intent.unit.current
+                || (swap.is_primary_return() && body.configuration != swap.intent)
+                || (!swap.is_primary_return()
+                    && body.deactivation.epoch != swap.intent.unit.current)
                 || body.deactivation.catchup_lsn < 0
                 || (swap.failover && body.deactivation != deactivation(current)?)
             {
                 return stale();
             }
-            for r in &body.configuration.replicas.0 {
+            let mut replaced = false;
+            for (index, r) in body.configuration.replicas.0.iter().enumerate() {
+                if body.configuration.replicas.0[..index]
+                    .iter()
+                    .any(|other| other.node == r.node)
+                {
+                    return stale();
+                }
                 let expected = replica(&swap.rap, &r.node)?;
+                if swap.ordinary_failover()
+                    && expected.previous_role == NativeReplicaRole::Secondary
+                    && r.node != admission.local_node
+                    && failover_update::dropped_successor(expected, r)
+                {
+                    replaced = true;
+                    continue;
+                }
                 let mut actual = r.clone();
-                if !r.up
-                    && r.state == NativeReplicaState::Dropped
-                    && r.current_role == NativeReplicaRole::Secondary
+                if failover_update::is_loss(expected, r)
+                    && (swap.failover || r.state == NativeReplicaState::Dropped)
                     && r.node != admission.local_node
                 {
                     actual.up = expected.up;
@@ -1892,21 +2210,18 @@ pub(super) fn transition(
                     return stale();
                 }
             }
-            if swap.stage == SwapStage::Complete || swap.stage == SwapStage::Secondary {
-                return Ok(Transition {
-                    update: Update::None,
-                    effects: effects(current),
-                    disposition: Disposition::Applied,
-                });
-            }
-            if swap.stage
-                != if swap.failover {
-                    SwapStage::Deactivated
-                } else {
-                    SwapStage::Continue
+            match swap.stage {
+                SwapStage::Secondary if replaced => {}
+                SwapStage::Secondary | SwapStage::Complete => {
+                    return Ok(Transition {
+                        update: Update::None,
+                        effects: effects(current),
+                        disposition: Disposition::Applied,
+                    });
                 }
-            {
-                return stale();
+                SwapStage::Deactivated if swap.failover => {}
+                SwapStage::Continue if !swap.failover => {}
+                _ => return stale(),
             }
             let s = state.swap.as_mut().expect("swap");
             s.body = body.configuration.clone();
@@ -1937,12 +2252,30 @@ pub(super) fn transition(
             else {
                 return stale();
             };
+            let Ok(losses) = failover_update::losses(&swap.intent, &body.configuration) else {
+                return stale();
+            };
             if body.force
                 || replica(&swap.intent, source)?.current_role != NativeReplicaRole::Primary
-                || body.configuration != swap.intent
+                || losses.iter().any(|r| r.node == admission.local_node)
                 || deactivation(current)? != body.deactivation
             {
                 return stale();
+            }
+            if losses
+                .iter()
+                .any(|r| replica(&swap.intent, &r.node).is_ok_and(|old| old.instance < r.instance))
+            {
+                if !swap.ordinary_failover() {
+                    return stale();
+                }
+                let s = state.swap.as_mut().expect("deactivated");
+                s.intent = body.configuration.clone();
+                s.body = body.configuration;
+                s.project_rap();
+                apply(&mut state, &admission.local_node)?;
+                let out = effects(&state);
+                return Ok(lifecycle::changed(state, out, true));
             }
             return Ok(Transition {
                 update: Update::None,
@@ -1960,71 +2293,36 @@ pub(super) fn transition(
             let body: DeactivateReply = from_slice(&work.bytes)
                 .map_err(|_| Failure::Admission("invalid survivor DeactivateReply"))?;
             if let Some(swap) = current.swap.as_ref().filter(|s| {
-                !s.failover
-                    && matches!(s.stage, SwapStage::Catchup | SwapStage::Activate)
-                    && s.restarting.contains(source)
+                matches!(
+                    s.stage,
+                    SwapStage::Catchup | SwapStage::Deactivate | SwapStage::Activate
+                ) && s.restarting.contains(source)
             }) {
                 let remote = replica(&swap.body, source)?;
-                let expected = Replica {
-                    node: remote.node.clone(),
-                    id: remote.id,
-                    instance: remote.instance,
-                    up: false,
-                    state: NativeReplicaState::Dropped,
-                    ..Replica::default()
-                };
-                if body.unit != swap.body.unit || body.replica != expected || body.error != 0 {
+                if !reconfiguration::matches_deactivate_reply(&body, &swap.body.unit, remote) {
                     return stale();
                 }
-                let s = state.swap.as_mut().expect("swap");
-                let mut dropped = remote.clone();
-                dropped.up = false;
-                dropped.state = NativeReplicaState::Dropped;
-                replace(&mut s.body, dropped)?;
-                s.restarting.retain(|node| node != source);
-                if s.stage == SwapStage::Activate {
-                    finish_activation(s);
-                }
+                finish_restart(state.swap.as_mut().expect("swap"), source)?;
                 apply(&mut state, &admission.local_node)?;
                 let out = effects(&state);
                 return Ok(lifecycle::changed(state, out, true));
             }
-            let Some(swap) = current
-                .swap
-                .as_ref()
-                .filter(|s| s.failover && s.stage == SwapStage::Deactivate)
-            else {
+            let Some(swap) = current.swap.as_ref().filter(|s| {
+                (s.failover || s.is_primary_return()) && s.stage == SwapStage::Deactivate
+            }) else {
                 return stale();
             };
             let remote = replica(&swap.body, peer)?;
-            let expected = Replica {
-                node: remote.node.clone(),
-                id: remote.id,
-                instance: remote.instance,
-                up: false,
-                state: NativeReplicaState::Dropped,
-                ..Replica::default()
-            };
             if !remote.up
                 || remote.current_role != NativeReplicaRole::Secondary
                 || swap.deactivated.contains(peer)
-                || body.unit != swap.body.unit
-                || body.replica != expected
-                || body.error != 0
+                || !reconfiguration::matches_deactivate_reply(&body, &swap.body.unit, remote)
             {
                 return stale();
             }
             let s = state.swap.as_mut().expect("failover");
             s.deactivated.push(peer.clone());
-            if s.body
-                .replicas
-                .0
-                .iter()
-                .filter(|r| r.up && r.current_role == NativeReplicaRole::Secondary)
-                .all(|r| s.deactivated.contains(&r.node))
-            {
-                s.stage = SwapStage::Activate;
-            }
+            finish_deactivation(s);
         }
         Kind::ActivateReply {
             source,
@@ -2044,30 +2342,29 @@ pub(super) fn transition(
             };
             let expected = stable(&swap.body);
             let remote = replica(&expected, peer)?;
+            let identity_only =
+                reconfiguration::matches_identity_reply(&body, &expected.unit, remote);
             if !remote.up
                 || remote.current_role != NativeReplicaRole::Secondary
+                || remote.state != NativeReplicaState::Ready
                 || swap.restarting.contains(peer)
                 || swap.activated.contains(peer)
-                || body.unit != expected.unit
                 || body.error != 0
-                || !same_replica(&body.replica, remote)
-                || body.replica.first_lsn < 0
-                || body.replica.last_lsn < 0
-                || !body.replica.service_endpoint.is_empty()
+                || (!identity_only
+                    && (body.unit != expected.unit
+                        || !same_replica(&body.replica, remote)
+                        || !swap.valid_progress(&body.replica, remote)
+                        || !body.replica.service_endpoint.is_empty()))
             {
                 return stale();
             }
             let s = state.swap.as_mut().expect("swap");
-            replace(&mut s.body, body.replica)?;
-            // EndReconfiguration still needs the transition's PC roles.
-            let original = replica(&s.intent, peer)?;
-            s.body
-                .replicas
-                .0
-                .iter_mut()
-                .find(|r| r.node == *peer)
-                .expect("peer")
-                .previous_role = original.previous_role;
+            if !identity_only {
+                // EndReconfiguration still needs the transition's PC roles.
+                let mut reported = body.replica;
+                reported.previous_role = replica(&s.intent, peer)?.previous_role;
+                replace(&mut s.body, reported)?;
+            }
             s.activated.push(peer.clone());
             finish_activation(s);
         }
@@ -2142,7 +2439,7 @@ pub(super) fn transition(
             let Some(s) = &mut state.swap else {
                 return stale();
             };
-            if s.stage == SwapStage::Complete {
+            if !s.stage.retry_pending() {
                 return stale();
             }
             s.endpoint.timer(

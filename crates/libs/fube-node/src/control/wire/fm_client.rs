@@ -6,18 +6,20 @@ use super::{one_way, Link, Result};
 use fube_ra::protocol::NativeReplicaRole;
 use fube_ra::{
     entity::Effect,
-    protocol::{GenerationNumber, ReplicaUp, FM_ACTOR},
+    protocol::{GenerationNumber, ReplicaUp, FMM_ACTOR},
 };
 use serde::Serialize;
 
 pub(in crate::control) struct FmClient {
     pub(in crate::control) sender: one_way::Sender,
+    actor: i64,
 }
 
 impl FmClient {
     pub(in crate::control) fn new(link: &Link) -> Result<Self> {
         Ok(Self {
             sender: one_way::Sender::new(link)?,
+            actor: link.session.role().manager_actor(),
         })
     }
 
@@ -39,6 +41,7 @@ impl FmClient {
             Effect::ChangeConfiguration(body) => {
                 self.send_body(body, "ChangeConfiguration", true).await
             }
+            Effect::DataLossReport(body) => self.send_body(body, "DatalossReport", true).await,
             Effect::ReplicaEndpointUpdated(body) => {
                 self.send_body(body, "ReplicaEndpointUpdated", false).await
             }
@@ -63,9 +66,16 @@ impl FmClient {
             Effect::ServiceTypeWorkCaptured {
                 body: Some(body), ..
             } => self.send_body(body, "ServiceTypeNotification", false).await,
-            Effect::ReplicaUp(body) => self.send_body(body, "ReplicaUp", true).await,
+            Effect::ReplicaUp(body) => self.replica_up(body).await,
             _ => Err("unsupported FM control effect".into()),
         }
+    }
+
+    async fn replica_up(&mut self, body: &ReplicaUp) -> Result<()> {
+        if body.from_fmm != (self.actor == FMM_ACTOR) {
+            return Err("ReplicaUp belongs to another manager".into());
+        }
+        self.send_body(body, "ReplicaUp", true).await
     }
 
     pub(in crate::control) async fn generation_update_reject(
@@ -82,7 +92,7 @@ impl FmClient {
         action: &str,
         high_priority: bool,
     ) -> Result<()> {
-        let request = one_way::request(body, action, FM_ACTOR, high_priority, None)?;
+        let request = one_way::request(body, action, self.actor, high_priority, None)?;
         self.sender.send(request).await
     }
 }
@@ -90,9 +100,7 @@ impl FmClient {
 impl Link {
     /// Send a one-way inventory report; completion means local writing, not an FM ACK.
     pub async fn replica_up(&self, body: &ReplicaUp) -> Result<()> {
-        FmClient::new(self)?
-            .send_body(body, "ReplicaUp", true)
-            .await
+        FmClient::new(self)?.replica_up(body).await
     }
 }
 
@@ -208,6 +216,12 @@ mod tests {
             (
                 Effect::ChangeConfiguration(Box::new(configuration.clone())),
                 "ChangeConfiguration",
+                true,
+                to_vec(&configuration).unwrap(),
+            ),
+            (
+                Effect::DataLossReport(Box::new(configuration.clone())),
+                "DatalossReport",
                 true,
                 to_vec(&configuration).unwrap(),
             ),

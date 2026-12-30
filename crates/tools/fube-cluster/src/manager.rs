@@ -1,5 +1,5 @@
 use crate::{
-    fm::{self, Accepted, Bootstrap, Command, Ledger},
+    fm::{self, Accepted, AppLaunch, Bootstrap, Command, Ledger},
     profile::*,
     wire,
 };
@@ -13,6 +13,61 @@ use wire::{FmReport, Link, NodeClient, NodeRequest, Target, Targets};
 mod commit;
 mod reopen;
 use commit::{Action, CommitQueue};
+
+pub(crate) enum RecoveryStep<'a> {
+    Phase(&'a Bootstrap),
+    CheckSurvivors(&'a Manager),
+    #[cfg(test)]
+    LostRemovalReply,
+    AppRequested,
+    Launch,
+    HostReported,
+    Registered(&'a RecoveredHost),
+}
+
+#[cfg(test)]
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum RaCrash {
+    Phase(Bootstrap),
+    LostRemovalReply,
+    BeforeLaunch,
+    BeforeObservation,
+    Registered,
+    PeerReady(usize),
+    PeerConnected(usize),
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HostingGate {
+    Prepare,
+    Launch,
+    Publish,
+    Admit,
+    BindPeer(usize),
+    AcceptPeer(usize),
+    ConfirmPeer(usize),
+}
+
+#[cfg(test)]
+pub(crate) struct HostingPause {
+    pub(crate) gate: HostingGate,
+    pub(crate) reached: tokio::sync::oneshot::Sender<()>,
+    pub(crate) resume: tokio::sync::oneshot::Receiver<()>,
+}
+
+#[cfg(test)]
+impl RaCrash {
+    pub(crate) fn matches(&self, step: &RecoveryStep<'_>) -> bool {
+        match (self, step) {
+            (Self::Phase(expected), RecoveryStep::Phase(actual)) => expected == *actual,
+            (Self::BeforeLaunch, RecoveryStep::AppRequested)
+            | (Self::BeforeObservation, RecoveryStep::HostReported)
+            | (Self::Registered, RecoveryStep::Registered(_)) => true,
+            _ => false,
+        }
+    }
+}
 
 pub(crate) struct Connection {
     pub(crate) launch: Launch,
@@ -52,9 +107,34 @@ pub struct Manager {
     pub(crate) finished: Option<Value>,
     pub(crate) targets: Targets,
     pub(crate) progressing_io: bool,
+    #[cfg(test)]
+    pub(crate) crash_ra_at: Option<RaCrash>,
+    #[cfg(test)]
+    pub(crate) hosting_pause: Option<HostingPause>,
     commits: CommitQueue,
 }
 impl Manager {
+    /// Move the only FM owner into the retained RA restart. The supervisor
+    /// serves a frozen status snapshot and fences commands until it returns.
+    pub(crate) fn take_for_ra_restart(&mut self) -> Result<Self> {
+        self.check_update_admission()?;
+        let inactive = Self {
+            profile: self.profile,
+            deployment: self.deployment.clone(),
+            ledger: Ledger::new([]),
+            children: Vec::new(),
+            finished: None,
+            targets: Targets::new(self.children[0].launch.fm.clone(), vec![])?,
+            progressing_io: false,
+            #[cfg(test)]
+            crash_ra_at: None,
+            #[cfg(test)]
+            hosting_pause: None,
+            commits: CommitQueue::new(),
+        };
+        Ok(std::mem::replace(self, inactive))
+    }
+
     // Fence prior ordered ingress without claiming native completion or cancelling a consuming pump.
     pub(crate) async fn quiesce(&mut self) -> Result<()> {
         self.commits.advance(&mut self.ledger, true).await?;
@@ -194,11 +274,36 @@ impl Manager {
             finished: None,
             targets,
             progressing_io: false,
+            #[cfg(test)]
+            crash_ra_at: None,
+            #[cfg(test)]
+            hosting_pause: None,
             commits: CommitQueue::new(),
         })
     }
 
     pub(crate) async fn attach(&mut self, index: usize, metadata: Metadata) -> Result<Metadata> {
+        self.attach_with_progress(index, metadata, |_| {
+            Err("missing recovered Hosting owner".into())
+        })
+        .await
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn pause_hosting(&mut self, gate: HostingGate) -> Result<()> {
+        if let Some(pause) = self.hosting_pause.take_if(|p| p.gate == gate) {
+            let _ = pause.reached.send(());
+            pause.resume.await.map_err(err)?;
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn attach_with_progress(
+        &mut self,
+        index: usize,
+        metadata: Metadata,
+        mut recovered: impl FnMut(RecoveryStep<'_>) -> Result<()> + Send,
+    ) -> Result<Metadata> {
         if self.commits.busy() {
             return Err("FM update owner is awaiting its original commit/actions".into());
         }
@@ -240,7 +345,17 @@ impl Manager {
         }
         self.validate_metadata(index, &metadata, false)?;
         self.children[index].metadata = Some(metadata.clone());
-        let end = Instant::now() + Duration::from_secs(30);
+        let end = Instant::now()
+            + if self.ledger.placements[index].restart_inventory.is_some() {
+                crate::restart::RA_BOOTSTRAP_TIMEOUT + Duration::from_secs(10)
+            } else {
+                Duration::from_secs(30)
+            };
+        let resuming = self.ledger.placements[index].restart_inventory.is_some();
+        let mut phase = Bootstrap::NodeUp;
+        if resuming {
+            recovered(RecoveryStep::Phase(&phase))?;
+        }
         self.targets.set_address(&launch.node, metadata.address)?;
         self.children[index].link = Some(self.targets.connect(&launch.node, end).await?);
         self.ledger.placements[index].link_alive = true;
@@ -252,6 +367,42 @@ impl Manager {
                     return Err(error);
                 }
             }
+            if resuming && phase != self.ledger.placements[index].bootstrap {
+                phase = self.ledger.placements[index].bootstrap.clone();
+                #[cfg(test)]
+                if phase == Bootstrap::RestartRemoval
+                    && self.crash_ra_at == Some(RaCrash::LostRemovalReply)
+                {
+                    self.crash_ra_at = None;
+                    let link = self.children[index].link.as_ref().unwrap();
+                    let reply = link.receive(end).await?.ok_or("missing deletion reply")?;
+                    assert_eq!(reply.action()?, "DeleteReplicaReply");
+                    recovered(RecoveryStep::LostRemovalReply)?;
+                }
+                if phase == Bootstrap::Metadata {
+                    let inventory = self.ledger.placements[index]
+                        .restart_inventory
+                        .as_mut()
+                        .ok_or("missing recovered inventory")?;
+                    if !matches!(inventory.app_launch, AppLaunch::NotPrepared) {
+                        return Err("duplicate recovered Hosting preparation".into());
+                    }
+                    inventory.app_launch = AppLaunch::Withheld(Box::new(metadata.clone()));
+                    #[cfg(test)]
+                    self.pause_hosting(HostingGate::Prepare).await?;
+                    if launch.profile.configured_inventory() {
+                        recovered(RecoveryStep::CheckSurvivors(self))?;
+                    }
+                }
+                recovered(RecoveryStep::Phase(&phase))?;
+                #[cfg(test)]
+                if phase == Bootstrap::Metadata {
+                    self.pause_hosting(HostingGate::Launch).await?;
+                }
+            }
+            if resuming && phase == Bootstrap::Metadata {
+                self.advance_recovered_app(index, &mut recovered).await?;
+            }
             if self.ledger.placements[index].bootstrap == Bootstrap::Metadata
                 && launch
                     .directory
@@ -261,6 +412,18 @@ impl Manager {
             {
                 let metadata: Metadata = read_json(&launch.directory.join("profile.json"))?;
                 self.validate_metadata(index, &metadata, true)?;
+                if resuming {
+                    #[cfg(test)]
+                    self.pause_hosting(HostingGate::Admit).await?;
+                    let host = self.recovered_host(index)?;
+                    if host.metadata != metadata {
+                        return Err("profile changed after recovered host observation".into());
+                    }
+                    host.observe_live(&launch)?;
+                    if launch.profile.configured_inventory() {
+                        recovered(RecoveryStep::CheckSurvivors(self))?;
+                    }
+                }
                 self.ledger.placements[index]
                     .admit_profile(metadata.profile.clone().ok_or("missing actual profile")?)?;
                 self.children[index].metadata = Some(metadata.clone());
@@ -271,6 +434,69 @@ impl Manager {
             }
             tokio::time::sleep(Duration::from_millis(2)).await;
         }
+    }
+
+    fn recovered_host(&self, index: usize) -> Result<&RecoveredHost> {
+        self.ledger.placements[index]
+            .restart_inventory
+            .as_ref()
+            .and_then(|inventory| inventory.host.as_deref())
+            .ok_or_else(|| "missing recovered host owner".into())
+    }
+
+    async fn advance_recovered_app(
+        &mut self,
+        index: usize,
+        recovered: &mut impl FnMut(RecoveryStep<'_>) -> Result<()>,
+    ) -> Result<()> {
+        let owner = &self.children[index];
+        let inventory = self.ledger.placements[index]
+            .restart_inventory
+            .as_mut()
+            .ok_or("missing recovered inventory")?;
+        match &inventory.app_launch {
+            AppLaunch::NotPrepared => return Err("recovered Hosting was not prepared".into()),
+            AppLaunch::Withheld(listener) => {
+                let path = owner.launch.directory.join("app-request.json");
+                if !path.try_exists().map_err(err)? {
+                    return Ok(());
+                }
+                let request: Metadata = read_json(&path)?;
+                Self::check_metadata(owner, &request, false)?;
+                if &request != listener.as_ref() {
+                    return Err("recovered app request changed listener".into());
+                }
+                recovered(RecoveryStep::AppRequested)?;
+                if owner.launch.profile.configured_inventory() {
+                    recovered(RecoveryStep::CheckSurvivors(self))?;
+                }
+                // Even an uncertain pipe write burns the permission.
+                self.ledger.placements[index]
+                    .restart_inventory
+                    .as_mut()
+                    .expect("withheld launch")
+                    .app_launch = AppLaunch::Issued;
+                recovered(RecoveryStep::Launch)?;
+                #[cfg(test)]
+                self.pause_hosting(HostingGate::Publish).await?;
+                return Ok(());
+            }
+            AppLaunch::Issued => {}
+        }
+        let path = owner.launch.directory.join("recovered-host.json");
+        if inventory.host.is_some() || !path.try_exists().map_err(err)? {
+            return Ok(());
+        }
+        recovered(RecoveryStep::HostReported)?;
+        let host: RecoveredHost = read_json(&path)?;
+        Self::check_metadata(owner, &host.metadata, true)?;
+        host.observe_live(&owner.launch)?;
+        // Re-fencing needs the live app owner even if publication is refused.
+        inventory.host = Some(Box::new(host));
+        if owner.launch.profile.configured_inventory() {
+            recovered(RecoveryStep::CheckSurvivors(self))?;
+        }
+        recovered(RecoveryStep::Registered(self.recovered_host(index)?))
     }
 
     pub(crate) fn validate_metadata(
@@ -389,14 +615,18 @@ impl Manager {
                 self.update(
                     |ledger| {
                         let placement = &mut ledger.placements[index];
-                        body.validate_fresh_stateless().map_err(err)?;
-                        let expected = NodeUp::fresh_stateless(
+                        let mut expected = NodeUp::fresh_stateless(
                             placement.launch.name(),
                             "fube-cluster-local".into(),
                             address,
                             FabricVersionInstance::native_default(),
                         )
                         .map_err(err)?;
+                        if let Some(inventory) = &placement.restart_inventory {
+                            expected.any_replica_found = inventory.tombstone.is_some();
+                        } else {
+                            body.validate_fresh_stateless().map_err(err)?;
+                        }
                         if body != expected {
                             return Err(
                                 "unexpected/stale native NodeUp identity or recovery contents"
@@ -538,6 +768,11 @@ impl Manager {
                 if owner != Owner::Fm {
                     return Err("FMM configuration reply is gated".into());
                 }
+                if let Some(destination) = next.restart_admission_to_observe() {
+                    if self.verify_bound_survivor_apps(destination).is_err() {
+                        next.fence_restart_build();
+                    }
+                }
                 next.configuration_reply(index, body)?;
             }
             FmReport::ChangeConfiguration(payload) => {
@@ -557,6 +792,14 @@ impl Manager {
                         actions.push(self.configuration_action(&next, body)?);
                     }
                 }
+            }
+            FmReport::DataLossReport(payload) => {
+                let (_, owner) = payload.into_parts()?;
+                if owner != Owner::Fm {
+                    return Err("FMM data-loss reporting is gated".into());
+                }
+                // A report is not scenario authorization to accept data loss.
+                return Ok(None);
             }
             FmReport::GenerationUpdateReject(payload) => {
                 let (current, _) = payload.into_parts()?;
@@ -611,7 +854,14 @@ impl Manager {
                 let request = NodeRequest::replica_up_reply(&response, &generation)?;
                 actions.push(Action::send(index, &link, request)?);
                 if next.placements[index].bootstrap == Bootstrap::FinalUpload {
-                    next.placements[index].bootstrap = Bootstrap::Metadata;
+                    next.placements[index].bootstrap =
+                        if next.placements[index].restart_inventory.is_some()
+                            && !response.replicas.0.is_empty()
+                        {
+                            Bootstrap::RestartRemoval
+                        } else {
+                            Bootstrap::Metadata
+                        };
                 }
             }
             FmReport::ServiceTypeNotification(payload) => {
@@ -627,6 +877,11 @@ impl Manager {
                 let (body, owner) = payload.into_parts()?;
                 if owner != Owner::Fm || !self.profile.peer_replicas() {
                     return Err("AddReplicaReply requires the original peer-idle FM profile".into());
+                }
+                if let Some(destination) = next.restart_idle_in_state(NativeReplicaState::InBuild) {
+                    if self.verify_bound_survivor_apps(destination).is_err() {
+                        next.fence_restart_build();
+                    }
                 }
                 next.idle_reply(index, body)?;
             }
@@ -651,7 +906,23 @@ impl Manager {
                 if owner != Owner::Fm {
                     return Err("FMM semantic reply unsupported".into());
                 }
-                next.reply(index, body, removing)?;
+                let placement = &mut next.placements[index];
+                if removing && placement.bootstrap == Bootstrap::RestartRemoval {
+                    if !placement
+                        .restart_inventory
+                        .as_ref()
+                        .is_some_and(|inventory| inventory.removed(&body))
+                    {
+                        return Err("restart needs the exact processed removal reply".into());
+                    }
+                    next.catalog
+                        .edit_replica(&body.unit.id, &body.replica.node, |replica| {
+                            replica.flags.deleted = true;
+                        })?;
+                    placement.bootstrap = Bootstrap::Metadata;
+                } else {
+                    next.reply(index, body, removing)?;
+                }
             }
         }
         next.complete_service_updates();
@@ -1020,8 +1291,18 @@ impl Manager {
             self.request_repair_build().await?;
         }
         self.read_repair_host().await?;
+        let lost_survivor = self
+            .ledger
+            .restart_idle_in_state(NativeReplicaState::Ready)
+            .is_some_and(|destination| self.verify_bound_survivor_apps(destination).is_err());
         self.update(
-            |ledger| ledger.start_repair_configuration(Instant::now()),
+            |ledger| {
+                if lost_survivor {
+                    ledger.fence_restart_build();
+                    return Ok(None);
+                }
+                ledger.start_repair_configuration(Instant::now())
+            },
             |manager, ledger, body| {
                 body.as_ref()
                     .map(|body| manager.configuration_action(ledger, body))
@@ -1633,11 +1914,15 @@ impl Manager {
             .get(index)
             .ok_or("missing original Primary owner")?;
         let link = child.link.as_ref().ok_or("missing original Primary link")?;
-        Action::send(
+        let send = Action::send(
             index,
             link,
             NodeRequest::do_reconfiguration(body, &child.generation())?,
-        )
+        )?;
+        Ok(match ledger.restart_admission_target(body) {
+            Some(destination) => send.guard_admission(self.admission_survivors_live(destination)),
+            None => send,
+        })
     }
     pub(crate) async fn send_configuration(&mut self, body: &DoReconfiguration) -> Result<()> {
         self.update(
@@ -1777,6 +2062,17 @@ impl Manager {
     /// Returns the retained operation outcome, never transport-write success.
     /// `quit` is accepted here; the foreground then calls owned shutdown.
     pub async fn execute(&mut self, command: Command) -> Result<Value> {
+        self.execute_with_rebuild_guard(command, |_, _| {
+            Err("configured SQLite rebuild requires the original Node supervisor".into())
+        })
+        .await
+    }
+
+    pub(crate) async fn execute_with_rebuild_guard(
+        &mut self,
+        command: Command,
+        verify_survivors: impl FnOnce(&Self, usize) -> Result<()> + Send,
+    ) -> Result<Value> {
         if self.finished.is_some() {
             return Err("deployment already shut down".into());
         }
@@ -1832,15 +2128,19 @@ impl Manager {
                         Accepted::Reconfigure(body) => {
                             manager.configuration_action(ledger, body)?
                         }
-                        Accepted::Build => manager.idle_action(
-                            ledger,
-                            &ledger
-                                .repair
-                                .as_ref()
-                                .ok_or("missing repair owner")?
-                                .build
-                                .body,
-                        )?,
+                        Accepted::Build => {
+                            // Only a new build needs live owners. Replays use the retained outcome.
+                            if manager.profile.configured_inventory() {
+                                let destination = ledger
+                                    .repair_destination_index()
+                                    .ok_or("missing repair destination")?;
+                                if ledger.placements[destination].restart_inventory.is_some() {
+                                    verify_survivors(manager, destination)?;
+                                }
+                            }
+                            let repair = ledger.repair.as_ref().ok_or("missing repair owner")?;
+                            manager.idle_action(ledger, &repair.build.body)?
+                        }
                         Accepted::Cancel(body) => manager.removal_action(ledger, body)?,
                         _ => return Ok(Vec::new()),
                     };

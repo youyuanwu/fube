@@ -18,6 +18,38 @@ use std::{
 use tokio::sync::oneshot;
 
 const WAIT: Duration = Duration::from_secs(3);
+#[path = "entity/abort_demote.rs"]
+mod abort_demote;
+#[path = "entity/activate.rs"]
+mod activate;
+#[path = "entity/create_replica.rs"]
+mod create_replica;
+#[path = "entity/data_loss.rs"]
+mod data_loss;
+#[path = "entity/deactivate.rs"]
+mod deactivate;
+#[path = "entity/failover_update.rs"]
+mod failover_update;
+#[path = "entity/fault.rs"]
+mod fault;
+#[path = "entity/fm_epoch.rs"]
+mod fm_epoch;
+#[path = "entity/fmm_generation.rs"]
+mod fmm_generation;
+#[path = "entity/fmm_startup.rs"]
+mod fmm_startup;
+#[path = "entity/get_lsn.rs"]
+mod get_lsn;
+#[path = "entity/operations.rs"]
+mod operations_tests;
+mod standby;
+#[path = "entity/storage_load.rs"]
+mod storage_load;
+#[path = "entity/survivors.rs"]
+mod survivors;
+#[path = "entity/upgrade.rs"]
+mod upgrade_tests;
+
 struct Gate {
     entered: oneshot::Sender<()>,
     release: oneshot::Receiver<()>,
@@ -145,6 +177,17 @@ async fn setup_with_authority(
     timeout: Duration,
     authority: Arc<dyn FmAuthority>,
 ) -> (Store, Executor, Arc<Hooks>) {
+    let (store, hooks) = controlled_store(timeout).await;
+    let executor = Executor::new_with_fm_authority(
+        Arc::new(store.clone()),
+        admission(),
+        Settings::default(),
+        authority,
+    )
+    .unwrap();
+    (store, executor, hooks)
+}
+async fn controlled_store(timeout: Duration) -> (Store, Arc<Hooks>) {
     let hooks = Arc::new(Hooks::default());
     let store = Store::new(
         Controlled {
@@ -158,14 +201,7 @@ async fn setup_with_authority(
     )
     .await
     .unwrap();
-    let executor = Executor::new_with_fm_authority(
-        Arc::new(store.clone()),
-        admission(),
-        Settings::default(),
-        authority,
-    )
-    .unwrap();
-    (store, executor, hooks)
+    (store, hooks)
 }
 async fn finish(store: &Store, executor: &Executor) {
     let stats = executor.close(WAIT).await.unwrap();
@@ -674,9 +710,12 @@ async fn generation_update_does_not_publish_private_commits_and_queued_work_rech
     }
 }
 async fn wait_lfum(executor: &Executor) -> LfumInventory {
+    wait_lfum_for(executor, Owner::Fm).await
+}
+async fn wait_lfum_for(executor: &Executor, owner: Owner) -> LfumInventory {
     tokio::time::timeout(WAIT, async {
         loop {
-            if let Some(inventory) = executor.lfum_inventory().unwrap() {
+            if let Some(inventory) = executor.lfum_inventory_for(owner).unwrap() {
                 return inventory;
             }
             tokio::task::yield_now().await;
@@ -3041,16 +3080,16 @@ async fn bounded_effect_reservation_and_close_do_not_duplicate_or_admit_more_wor
     store.close().await.unwrap();
 }
 
-#[tokio::test]
-async fn real_sqlite_store_commits_one_versioned_aggregate_without_restart_claim() {
+struct Directory(std::path::PathBuf);
+impl Drop for Directory {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).unwrap();
+    }
+}
+
+fn private_directory() -> Directory {
     use std::os::unix::fs::DirBuilderExt;
     use std::os::unix::fs::PermissionsExt;
-    struct Directory(std::path::PathBuf);
-    impl Drop for Directory {
-        fn drop(&mut self) {
-            std::fs::remove_dir_all(&self.0).unwrap();
-        }
-    }
     let path = std::env::temp_dir().join(format!(
         "fube-ra-entity-{}-{}",
         std::process::id(),
@@ -3068,16 +3107,20 @@ async fn real_sqlite_store_commits_one_versioned_aggregate_without_restart_claim
         std::fs::metadata(&dir.0).unwrap().permissions().mode() & 0o777,
         0o700
     );
-    let store = Store::create_new(
-        dir.0.join("ra.sqlite"),
-        Identity {
-            deployment: "test".into(),
-            node: "node".into(),
-        },
-        StoreSettings::default(),
-    )
-    .await
-    .unwrap();
+    dir
+}
+
+#[tokio::test]
+async fn real_sqlite_storage_load_reports_only_fresh_tombstones_and_preserves_deletion() {
+    let dir = private_directory();
+    let path = dir.0.join("ra.sqlite");
+    let identity = Identity {
+        deployment: "test".into(),
+        node: "node".into(),
+    };
+    let store = Store::create_new(&path, identity.clone(), StoreSettings::default())
+        .await
+        .unwrap();
     let executor =
         Executor::new(Arc::new(store.clone()), admission(), Settings::default()).unwrap();
     let request = body(1);
@@ -3108,6 +3151,68 @@ async fn real_sqlite_store_commits_one_versioned_aggregate_without_restart_claim
         _ => panic!("expected committed entity aggregate"),
     }
     finish(&store, &executor).await;
+    let mut store = Store::open_existing(&path, identity.clone(), StoreSettings::default())
+        .await
+        .unwrap();
+    let mut loaded = storage_load::load(&mut store, 21).await.unwrap();
+    assert!(loaded.registration().any_replica_found);
+    assert!(loaded.registration().packages.0.is_empty());
+    assert!(storage_load::start(&mut loaded, true).is_empty());
+    let mut report = loaded.take_report(0).unwrap().unwrap();
+    assert!(report.last && report.replicas.0.is_empty());
+    let info = report.dropped.0.pop().unwrap();
+    assert_eq!(info.unit.current, request.unit.current);
+    assert_eq!(
+        info.replicas.0[0].description,
+        Replica {
+            node: NodeInstance {
+                instance: 21,
+                ..admission().local_node
+            },
+            id: request.replica.id,
+            instance: request.replica.instance,
+            state: NativeReplicaState::Dropped,
+            up: false,
+            ..Default::default()
+        }
+    );
+    report.replicas.0.push(info);
+    let mut stale = report.clone();
+    stale.replicas.0[0].replicas.0[0].description.node = admission().local_node;
+    assert_eq!(
+        loaded.replica_up_reply(&admission().fm_source, &generation_header(7), &stale),
+        Ok(Disposition::IgnoredStale)
+    );
+    assert!(loaded.delete_updates().next().is_none());
+    loaded
+        .replica_up_reply(&admission().fm_source, &generation_header(7), &report)
+        .unwrap();
+    assert!(loaded.take_remove_reply().is_none());
+    loaded
+        .submit_stored_delete([1; 16])
+        .unwrap()
+        .wait()
+        .await
+        .unwrap();
+    loaded.poll_delete([1; 16], 1).unwrap();
+    assert!(loaded.take_delete_reply().is_none());
+    assert_eq!(
+        loaded.take_remove_reply().unwrap().replica.node.instance,
+        21
+    );
+    assert_eq!(loaded.status(), ReplicaUploadStatus::Complete);
+    drop(loaded);
+    store.close().await.unwrap();
+    let mut store = Store::open_existing(&path, identity, StoreSettings::default())
+        .await
+        .unwrap();
+    assert!(storage_load::load(&mut store, 21).await.is_err());
+    let mut deleted = storage_load::load(&mut store, 22).await.unwrap();
+    assert!(deleted.registration().any_replica_found);
+    assert!(storage_load::start(&mut deleted, true).is_empty());
+    let last = deleted.take_report(0).unwrap().unwrap();
+    assert!(last.last && last.dropped.0.is_empty() && last.replicas.0.is_empty());
+    store.close().await.unwrap();
 }
 
 // Translated native scenarios, not executions of C++ handlers. All native paths
@@ -3489,13 +3594,21 @@ async fn open_peer_request(
     peers: Vec<NodeInstance>,
     request: CreateReplica,
 ) -> CreateReplica {
+    open_peer_request_at(executor, peers, request, "127.0.0.1:12345").await
+}
+async fn open_peer_request_at(
+    executor: &Executor,
+    peers: Vec<NodeInstance>,
+    request: CreateReplica,
+    endpoint: &str,
+) -> CreateReplica {
     executor.bind_peers(peers).unwrap();
     run(executor, peer_create(request.clone())).await;
     effects(executor);
     registered(executor, &request.replica.0, state(executor).open_token).await;
     let mut completion = complete(&state(executor).body, 0);
     completion.replica.service_endpoint.clear();
-    completion.replica.replication_endpoint = "127.0.0.1:12345".into();
+    completion.replica.replication_endpoint = endpoint.into();
     run(executor, Command::CompleteOpen(Box::new(completion))).await;
     assert!(matches!(
         effects(executor).as_slice(),
@@ -7542,6 +7655,35 @@ async fn activating_configured_survivor_in_pool(
     minimum: i32,
     nodes: i32,
 ) -> ConfigurationCompletion {
+    let body = configured_survivor_activation(executor, target, minimum, nodes).await;
+    run(
+        executor,
+        Command::Activate {
+            source: peer_source(),
+            generation: generation_header(admission().generation.generation),
+            body: Box::new(body),
+        },
+    )
+    .await;
+    configured(&effects(executor))
+}
+
+async fn configured_survivor_activation(
+    executor: &Executor,
+    target: i32,
+    minimum: i32,
+    nodes: i32,
+) -> Activate {
+    configured_survivor_with_history(executor, target, minimum, nodes, 0).await
+}
+
+async fn configured_survivor_with_history(
+    executor: &Executor,
+    target: i32,
+    minimum: i32,
+    nodes: i32,
+    catchup_lsn: i64,
+) -> Activate {
     let peers: Vec<_> = std::iter::once(peer_source())
         .chain((0..nodes - 2).map(|i| NodeInstance {
             id: [20 + i as u8; 16],
@@ -7549,6 +7691,7 @@ async fn activating_configured_survivor_in_pool(
         }))
         .collect();
     let mut request = peer_request();
+    request.deactivation.catchup_lsn = catchup_lsn;
     request.replica.0.service.target = target;
     request.replica.0.service.minimum = minimum;
     request.replica.0.unit.target = target;
@@ -7583,28 +7726,19 @@ async fn activating_configured_survivor_in_pool(
     let mut unit = original.body.unit.clone();
     unit.previous = unit.current;
     unit.current.configuration += 1;
-    run(
-        executor,
-        Command::Activate {
-            source: peer_source(),
-            generation: generation_header(admission().generation.generation),
-            body: Box::new(Activate {
-                configuration: Configuration {
-                    unit,
-                    service: original.body.service.clone(),
-                    replicas: fubst::serde::ObjectArray(replicas),
-                },
-                deactivation: original
-                    .peer_creation
-                    .as_ref()
-                    .unwrap()
-                    .deactivation
-                    .clone(),
-            }),
+    Activate {
+        configuration: Configuration {
+            unit,
+            service: original.body.service.clone(),
+            replicas: fubst::serde::ObjectArray(replicas),
         },
-    )
-    .await;
-    configured(&effects(executor))
+        deactivation: original
+            .peer_creation
+            .as_ref()
+            .unwrap()
+            .deactivation
+            .clone(),
+    }
 }
 
 fn failover_progress(
@@ -8457,11 +8591,24 @@ async fn configured_failover_keeps_pc_and_cc_read_quorums_separate_and_waits_for
             ),
         )
         .await;
-        assert!(effects(&executor).is_empty());
-        assert_eq!(
-            state(&executor).swap.as_ref().unwrap().stage,
-            SwapStage::GetLsn
-        );
+        let report = effects(&executor);
+        let [Effect::DataLossReport(body)] = report.as_slice() else {
+            panic!("expected a phase-1 data-loss report")
+        };
+        assert_eq!(body.unit, intent.unit);
+        assert_eq!(body.service, intent.service);
+        assert_eq!(body.replicas.0.len(), if pc_only { 2 } else { 4 });
+        assert!(body
+            .replicas
+            .0
+            .iter()
+            .all(|r| r.current_role.is_active() && r.previous_role == NativeReplicaRole::None));
+        assert!(body
+            .replicas
+            .0
+            .iter()
+            .filter(|r| r.up)
+            .all(|r| (r.first_lsn, r.last_lsn) == (1, 8)));
         // Even expiration cannot turn two PC replies into a read quorum of three.
         executor
             .config()
@@ -8471,10 +8618,10 @@ async fn configured_failover_keeps_pc_and_cc_read_quorums_separate_and_waits_for
             Command::RetryConfiguration(intent.unit.id.clone()),
         )
         .await;
-        assert!(effects(&executor).is_empty());
+        assert_eq!(effects(&executor), report);
         assert_eq!(
             state(&executor).swap.as_ref().unwrap().stage,
-            SwapStage::GetLsn
+            SwapStage::DataLoss
         );
         finish(&store, &executor).await;
     }
@@ -8952,6 +9099,675 @@ async fn failover_survivor_get_lsn_and_ss_deactivate_wait_for_their_own_commits(
                 assert_eq!(state(&executor).usage, original.usage);
             }
         }
+        finish(&store, &executor).await;
+    }
+}
+
+#[tokio::test]
+async fn fenced_admission_drop_requires_the_surviving_activation_and_committed_end() {
+    fenced_admission_drop(ConfigurationStage::Activate).await;
+}
+
+#[tokio::test]
+async fn fenced_admission_drop_during_catchup_requires_a_matching_quorum_completion() {
+    fenced_admission_drop(ConfigurationStage::Catchup).await;
+}
+
+#[tokio::test]
+async fn fenced_admission_drop_during_deactivation_preserves_the_pending_survivor() {
+    fenced_admission_drop(ConfigurationStage::Deactivate).await;
+}
+
+async fn ready_repair_admission() -> (Store, Executor, Arc<Hooks>, Configuration) {
+    let (store, executor, hooks) = setup(WAIT).await;
+    let mut removal = built_three_idles(&executor).await;
+    complete_primary_activation(&executor, &removal).await;
+    removal.unit.previous = removal.unit.current;
+    removal.unit.current.configuration += 1;
+    for r in &mut removal.replicas.0 {
+        r.previous_role = r.current_role;
+    }
+    let lost = &mut removal.replicas.0[2];
+    lost.current_role = NativeReplicaRole::None;
+    lost.up = false;
+    lost.state = NativeReplicaState::Dropped;
+    finish_same_primary_restoration(&executor, &hooks, removal).await;
+    let primary = state(&executor);
+    let mut build = fm_idle_request(&primary);
+    build.replica.id += 100;
+    build.replica.instance += 100;
+    run(&executor, fm_add_idle(build.clone())).await;
+    effects(&executor);
+    let mut fresh = build.replica;
+    fresh.replication_endpoint = "127.0.0.1:12400".into();
+    let generation = generation_header(admission().generation.generation);
+    run(
+        &executor,
+        Command::CreateReplicaReply {
+            source: fresh.node.clone(),
+            generation: generation.clone(),
+            body: Box::new(CreateReplicaReply {
+                unit: build.unit.clone(),
+                replica: fresh.clone(),
+                error: 0,
+            }),
+        },
+    )
+    .await;
+    effects(&executor);
+    run(
+        &executor,
+        Command::CompleteBuild(Box::new(BuildCompletion {
+            unit: build.unit,
+            local: primary.body.replica.clone(),
+            remote: fresh.clone(),
+            error: 0,
+            detail: ProxyErrorDetail::default(),
+        })),
+    )
+    .await;
+    effects(&executor);
+    let mut repair = primary.configuration.clone().unwrap();
+    repair.unit.previous = repair.unit.current;
+    repair.unit.current.configuration += 1;
+    for r in &mut repair.replicas.0 {
+        r.previous_role = r.current_role;
+    }
+    fresh.previous_role = NativeReplicaRole::Idle;
+    fresh.current_role = NativeReplicaRole::Secondary;
+    fresh.state = NativeReplicaState::Ready;
+    repair.replicas.0.push(fresh);
+    (store, executor, hooks, repair)
+}
+
+#[tokio::test]
+async fn reported_primary_loss_during_activation_allows_exact_metadata_delete_only() {
+    let (store, executor, _, repair) = ready_repair_admission().await;
+    run(&executor, reconfigure(repair.clone())).await;
+    let catchup = configured(&effects(&executor));
+    run(&executor, Command::CompleteConfiguration(Box::new(catchup))).await;
+    effects(&executor);
+    run(
+        &executor,
+        Command::DeactivateReply {
+            source: repair.replicas.0[1].node.clone(),
+            generation: generation_header(admission().generation.generation),
+            body: Box::new(deactivation_reply(&repair)),
+        },
+    )
+    .await;
+    effects(&executor);
+    let before = state(&executor);
+    assert_eq!(
+        before.reconfiguration.as_ref().unwrap().stage,
+        ConfigurationStage::Activate
+    );
+    let delete = (*before.body).clone();
+    assert!(executor
+        .submit(primary_delete(delete.clone(), false))
+        .unwrap()
+        .wait(WAIT)
+        .await
+        .is_err());
+    run(
+        &executor,
+        Command::HostDown(Box::new(HostDown {
+            unit: delete.unit.id.clone(),
+            host: before.runtime.as_ref().unwrap().host.clone(),
+        })),
+    )
+    .await;
+    effects(&executor);
+    run(&executor, Command::RetryReport(delete.unit.id.clone())).await;
+    assert!(matches!(
+        effects(&executor).as_slice(),
+        [Effect::ReplicaUp(_)]
+    ));
+    let mut foreign = delete.clone();
+    foreign.replica.instance += 1;
+    assert!(executor
+        .submit(primary_delete(foreign, false))
+        .unwrap()
+        .wait(WAIT)
+        .await
+        .is_err());
+    assert!(!state(&executor).local_deleted);
+    for _ in 0..2 {
+        run(&executor, primary_delete(delete.clone(), false)).await;
+        assert!(
+            matches!(effects(&executor).as_slice(), [Effect::DeleteReplicaReply(reply)]
+            if reply.unit == delete.unit && reply.replica.id == delete.replica.id
+                && reply.replica.instance == delete.replica.instance && !reply.replica.up)
+        );
+        assert!(state(&executor).local_deleted);
+    }
+    finish(&store, &executor).await;
+}
+
+#[tokio::test]
+async fn fenced_admission_drop_on_first_delivery_retires_idle_without_removing_membership() {
+    for veto in [true, false] {
+        let (store, executor, hooks, repair) = ready_repair_admission().await;
+        let before = state(&executor);
+        let mut down = repair.clone();
+        down.replicas.0[2].up = false;
+        down.replicas.0[2].state = NativeReplicaState::Dropped;
+        for case in 0..5 {
+            let mut bad = down.clone();
+            match case {
+                0 => bad.replicas.0[2].instance += 1,
+                1 => bad.replicas.0[2].replication_endpoint = "127.0.0.1:12401".into(),
+                2 => bad.replicas.0[2].state = NativeReplicaState::Ready,
+                3 => bad.replicas.0[1].up = false,
+                _ => bad.unit.current.configuration += 1,
+            }
+            assert!(executor
+                .submit(reconfigure(bad))
+                .unwrap()
+                .wait(WAIT)
+                .await
+                .is_err());
+        }
+        let (entered, release) = hooks.pause(veto);
+        let ticket = executor.submit(reconfigure(down.clone())).unwrap();
+        tokio::time::timeout(WAIT, entered).await.unwrap().unwrap();
+        assert_eq!(state(&executor), before);
+        assert!(effects(&executor).is_empty());
+        release.send(()).unwrap();
+        if veto {
+            assert!(matches!(ticket.wait(WAIT).await, Err(Failure::Store(_))));
+            assert_eq!(state(&executor), before);
+            assert!(effects(&executor).is_empty());
+            finish(&store, &executor).await;
+            continue;
+        }
+        ticket.wait(WAIT).await.unwrap();
+        let actions = effects(&executor);
+        let catchup = configured(&actions);
+        assert_eq!(catchup.flags, NativeProxyFlags::CATCH_UP);
+        assert_eq!(catchup.replicas, down.replicas);
+        let removed = RemovalCompletion {
+            unit: down.unit.clone(),
+            local: catchup.local.clone(),
+            remote: down.replicas.0[2].clone(),
+            error: 0,
+            detail: ProxyErrorDetail::default(),
+        };
+        assert!(matches!(actions.as_slice(),
+            [Effect::RemoveIdle { body, replica, .. }, Effect::UpdateConfiguration { .. }]
+            if body.unit == removed.unit && body.replica == removed.local && **replica == removed.remote));
+        assert_eq!(
+            run(&executor, reconfigure(repair.clone())).await,
+            Disposition::IgnoredStale
+        );
+        let mut stale = removed.clone();
+        stale.unit = before.body.unit.clone();
+        assert_eq!(
+            run(&executor, Command::CompleteRemoval(Box::new(stale))).await,
+            Disposition::IgnoredStale
+        );
+        let mut failed = removed.clone();
+        failed.error = -1;
+        run(&executor, Command::CompleteRemoval(Box::new(failed))).await;
+        assert!(effects(&executor).is_empty());
+        run(&executor, reconfigure(down.clone())).await;
+        assert_eq!(effects(&executor), actions);
+
+        let mut end = catchup.clone();
+        end.flags = NativeProxyFlags::END_RECONFIGURATION;
+        run(&executor, Command::CompleteConfiguration(Box::new(catchup))).await;
+        assert!(matches!(
+            effects(&executor).as_slice(),
+            [Effect::RemoveIdle { .. }, Effect::PeerDeactivate { .. }]
+        ));
+        let survivor = &down.replicas.0[1];
+        let generation = generation_header(admission().generation.generation);
+        run(
+            &executor,
+            Command::DeactivateReply {
+                source: survivor.node.clone(),
+                generation: generation.clone(),
+                body: Box::new(deactivation_reply(&down)),
+            },
+        )
+        .await;
+        assert!(matches!(
+            effects(&executor).as_slice(),
+            [Effect::RemoveIdle { .. }, Effect::PeerActivate { .. }]
+        ));
+        let mut unit = down.unit.clone();
+        unit.previous = Epoch::default();
+        let mut replica = survivor.clone();
+        replica.previous_role = NativeReplicaRole::None;
+        run(
+            &executor,
+            Command::ActivateReply {
+                source: survivor.node.clone(),
+                generation,
+                body: Box::new(ActivateReply {
+                    unit,
+                    replica,
+                    error: 0,
+                }),
+            },
+        )
+        .await;
+        let cleanup = effects(&executor);
+        assert_eq!(cleanup, actions[..1]);
+        let mut failed = removed.clone();
+        failed.error = -2;
+        failed.detail.message = "Idle cleanup failed after activation".into();
+        run(
+            &executor,
+            Command::CompleteRemoval(Box::new(failed.clone())),
+        )
+        .await;
+        let waiting = state(&executor);
+        let removal = waiting
+            .remote_idle(&removed.remote.node)
+            .unwrap()
+            .removal
+            .as_ref()
+            .unwrap();
+        assert_eq!(removal.result, Some(failed.error));
+        assert_eq!(removal.detail, failed.detail);
+        assert_eq!(
+            waiting.reconfiguration.as_ref().unwrap().activated,
+            std::slice::from_ref(&survivor.node)
+        );
+        assert_eq!(
+            run(&executor, Command::CompleteConfiguration(Box::new(end))).await,
+            Disposition::IgnoredStale
+        );
+        let mut foreign = removed.clone();
+        foreign.remote.replication_endpoint.clear();
+        assert_eq!(
+            run(&executor, Command::CompleteRemoval(Box::new(foreign))).await,
+            Disposition::IgnoredStale
+        );
+        assert!(effects(&executor).is_empty());
+        capture_committed_lfum(&executor, &down, down.unit.current, true).await;
+        for retry in [
+            reconfigure(down.clone()),
+            Command::RetryConfiguration(down.unit.id.clone()),
+        ] {
+            run(&executor, retry).await;
+            assert_eq!(effects(&executor), cleanup);
+        }
+        run(
+            &executor,
+            Command::CompleteRemoval(Box::new(removed.clone())),
+        )
+        .await;
+        let actions = effects(&executor);
+        assert!(matches!(
+            actions.as_slice(),
+            [Effect::UpdateConfiguration { .. }]
+        ));
+        let end = configured(&actions);
+        assert_eq!(end.flags, NativeProxyFlags::END_RECONFIGURATION);
+        assert_eq!(end.replicas, down.replicas);
+        let mut failed_end = end.clone();
+        failed_end.error = -3;
+        run(
+            &executor,
+            Command::CompleteConfiguration(Box::new(failed_end.clone())),
+        )
+        .await;
+        let waiting = state(&executor);
+        let config = waiting.reconfiguration.as_ref().unwrap();
+        assert_eq!(config.stage, ConfigurationStage::End);
+        assert_eq!(config.error, failed_end.error);
+        assert_eq!(config.activated, std::slice::from_ref(&survivor.node));
+        capture_committed_lfum(&executor, &down, down.unit.current, true).await;
+        for late in [failed, removed] {
+            assert_eq!(
+                run(&executor, Command::CompleteRemoval(Box::new(late))).await,
+                Disposition::IgnoredStale
+            );
+        }
+        let mut stale = end.clone();
+        stale.replicas = repair.replicas.clone();
+        assert_eq!(
+            run(&executor, Command::CompleteConfiguration(Box::new(stale))).await,
+            Disposition::IgnoredStale
+        );
+        assert_eq!(state(&executor), waiting);
+        assert!(effects(&executor).is_empty());
+        for retry in [
+            Command::RetryConfiguration(down.unit.id.clone()),
+            reconfigure(down.clone()),
+        ] {
+            run(&executor, retry).await;
+            assert_eq!(effects(&executor), actions);
+        }
+        let (entered, release) = hooks.pause(false);
+        let ticket = executor
+            .submit(Command::CompleteConfiguration(Box::new(end)))
+            .unwrap();
+        tokio::time::timeout(WAIT, entered).await.unwrap().unwrap();
+        assert_eq!(state(&executor), waiting);
+        assert!(effects(&executor).is_empty());
+        release.send(()).unwrap();
+        ticket.wait(WAIT).await.unwrap();
+        let completion = effects(&executor);
+        assert!(
+            matches!(completion.as_slice(), [Effect::DoReconfigurationReply(reply)]
+            if !reply.replicas.0[2].up && reply.replicas.0[2].state == NativeReplicaState::Dropped)
+        );
+        let committed = state(&executor);
+        let calls = hooks.calls.load(Ordering::SeqCst);
+        assert_eq!(
+            run(
+                &executor,
+                Command::CompleteConfiguration(Box::new(failed_end))
+            )
+            .await,
+            Disposition::IgnoredStale
+        );
+        assert_eq!(committed.reconfiguration.as_ref().unwrap().error, 0);
+        assert_eq!(
+            run(&executor, Command::RetryConfiguration(down.unit.id.clone())).await,
+            Disposition::IgnoredStale
+        );
+        assert_eq!(
+            run(&executor, reconfigure(repair)).await,
+            Disposition::IgnoredStale
+        );
+        assert!(effects(&executor).is_empty());
+        run(&executor, reconfigure(down)).await;
+        assert_eq!(effects(&executor), completion);
+        assert_eq!(state(&executor), committed);
+        assert_eq!(hooks.calls.load(Ordering::SeqCst), calls);
+        finish(&store, &executor).await;
+    }
+}
+
+async fn fenced_admission_drop(stage: ConfigurationStage) {
+    for veto in [true, false] {
+        let (store, executor, hooks, repair) = ready_repair_admission().await;
+        let generation = generation_header(admission().generation.generation);
+        run(&executor, reconfigure(repair.clone())).await;
+        let catchup = configured(&effects(&executor));
+        let mut down = repair.clone();
+        down.replicas.0[2].up = false;
+        down.replicas.0[2].state = NativeReplicaState::Dropped;
+        let deactivated = || Command::DeactivateReply {
+            source: repair.replicas.0[1].node.clone(),
+            generation: generation.clone(),
+            body: Box::new(deactivation_reply(&repair)),
+        };
+        let ack = |index: usize| {
+            let mut unit = repair.unit.clone();
+            unit.previous = Epoch::default();
+            let mut replica = repair.replicas.0[index].clone();
+            replica.previous_role = NativeReplicaRole::None;
+            Command::ActivateReply {
+                source: replica.node.clone(),
+                generation: generation.clone(),
+                body: Box::new(ActivateReply {
+                    unit,
+                    replica,
+                    error: 0,
+                }),
+            }
+        };
+        if stage != ConfigurationStage::Catchup {
+            run(
+                &executor,
+                Command::CompleteConfiguration(Box::new(catchup.clone())),
+            )
+            .await;
+            assert!(matches!(effects(&executor).as_slice(),
+                [Effect::PeerDeactivate { body, .. }] if body.configuration == repair));
+        }
+        if stage == ConfigurationStage::Activate {
+            run(&executor, deactivated()).await;
+            assert_eq!(effects(&executor).len(), 2);
+            assert_eq!(
+                run(&executor, reconfigure(down.clone())).await,
+                Disposition::IgnoredPending
+            );
+            assert!(effects(&executor).is_empty());
+            run(&executor, ack(1)).await;
+            effects(&executor);
+        }
+        let before = state(&executor);
+        assert_eq!(before.reconfiguration.as_ref().unwrap().stage, stage);
+        let mut foreign = down.clone();
+        foreign.replicas.0[2].instance += 1;
+        assert!(executor
+            .submit(reconfigure(foreign))
+            .unwrap()
+            .wait(WAIT)
+            .await
+            .is_err());
+        let (entered, release) = hooks.pause(veto);
+        let ticket = executor.submit(reconfigure(down.clone())).unwrap();
+        tokio::time::timeout(WAIT, entered).await.unwrap().unwrap();
+        assert_eq!(state(&executor), before);
+        assert!(effects(&executor).is_empty());
+        release.send(()).unwrap();
+        if veto {
+            assert!(matches!(ticket.wait(WAIT).await, Err(Failure::Store(_))));
+            assert_eq!(state(&executor), before);
+            assert!(effects(&executor).is_empty());
+            finish(&store, &executor).await;
+            continue;
+        }
+        ticket.wait(WAIT).await.unwrap();
+        if stage == ConfigurationStage::Catchup {
+            let refresh = effects(&executor);
+            let updated = configured(&refresh);
+            assert_eq!(updated.flags, NativeProxyFlags::CATCH_UP);
+            assert_eq!(updated.replicas, down.replicas);
+            let removed = RemovalCompletion {
+                unit: down.unit.clone(),
+                local: updated.local.clone(),
+                remote: down.replicas.0[2].clone(),
+                error: 0,
+                detail: ProxyErrorDetail::default(),
+            };
+            assert!(matches!(refresh.as_slice(),
+                [Effect::RemoveIdle { body, replica, .. }, Effect::UpdateConfiguration { .. }]
+                if body.unit == removed.unit && body.replica == removed.local && **replica == removed.remote));
+            let mut stale = removed.clone();
+            stale.remote.instance -= 1;
+            assert_eq!(
+                run(&executor, Command::CompleteRemoval(Box::new(stale))).await,
+                Disposition::IgnoredStale
+            );
+            let mut membership_only = updated.clone();
+            membership_only.flags = NativeProxyFlags::NONE;
+            for stale in [catchup, membership_only] {
+                assert_eq!(
+                    run(&executor, Command::CompleteConfiguration(Box::new(stale))).await,
+                    Disposition::IgnoredStale
+                );
+            }
+            assert_eq!(
+                run(&executor, reconfigure(repair.clone())).await,
+                Disposition::IgnoredStale
+            );
+            assert_eq!(run(&executor, ack(1)).await, Disposition::IgnoredStale);
+            assert!(effects(&executor).is_empty());
+            run(&executor, reconfigure(down.clone())).await;
+            assert_eq!(effects(&executor), refresh);
+            run(&executor, Command::CompleteRemoval(Box::new(removed))).await;
+            assert!(effects(&executor).is_empty());
+            run(&executor, Command::RetryConfiguration(down.unit.id.clone())).await;
+            assert_eq!(effects(&executor), refresh[1..]);
+            run(&executor, Command::CompleteConfiguration(Box::new(updated))).await;
+        }
+        if stage == ConfigurationStage::Deactivate {
+            let refresh = effects(&executor);
+            assert!(matches!(refresh.as_slice(),
+                [Effect::PeerDeactivate { target, body }, Effect::UpdateConfiguration { .. }]
+                if *target == repair.replicas.0[1].node && body.configuration == down));
+            let update = configured(&refresh);
+            assert_eq!(update.flags, NativeProxyFlags::NONE);
+            assert_eq!(update.replicas, down.replicas);
+            assert_eq!(
+                run(&executor, Command::CompleteConfiguration(Box::new(update))).await,
+                Disposition::IgnoredStale
+            );
+            assert_eq!(run(&executor, ack(1)).await, Disposition::IgnoredStale);
+            assert_eq!(
+                run(&executor, reconfigure(repair.clone())).await,
+                Disposition::IgnoredStale
+            );
+            assert!(effects(&executor).is_empty());
+            capture_committed_lfum(&executor, &down, down.unit.current, true).await;
+            run(&executor, reconfigure(down.clone())).await;
+        }
+        if stage != ConfigurationStage::Activate {
+            assert!(matches!(effects(&executor).as_slice(),
+                [Effect::PeerDeactivate { target, body }] if *target == repair.replicas.0[1].node
+                    && body.configuration == down));
+            run(&executor, deactivated()).await;
+            assert!(matches!(effects(&executor).as_slice(),
+                [Effect::PeerActivate { target, body }] if *target == repair.replicas.0[1].node
+                    && body.configuration == down));
+            assert_eq!(run(&executor, ack(2)).await, Disposition::IgnoredStale);
+            assert!(effects(&executor).is_empty());
+            run(&executor, ack(1)).await;
+        }
+        let end = configured(&effects(&executor));
+        assert_eq!(end.flags, NativeProxyFlags::END_RECONFIGURATION);
+        assert_eq!(end.replicas, down.replicas);
+        assert_eq!(
+            state(&executor).reconfiguration.as_ref().unwrap().activated,
+            vec![repair.replicas.0[1].node.clone()]
+        );
+        assert_eq!(run(&executor, ack(2)).await, Disposition::IgnoredStale);
+        assert_eq!(
+            run(&executor, reconfigure(repair.clone())).await,
+            Disposition::IgnoredStale
+        );
+        let mut stale = end.clone();
+        stale.replicas = repair.replicas.clone();
+        assert_eq!(
+            run(&executor, Command::CompleteConfiguration(Box::new(stale))).await,
+            Disposition::IgnoredStale
+        );
+        assert!(effects(&executor).is_empty());
+        run(&executor, Command::CompleteConfiguration(Box::new(end))).await;
+        let reply = effects(&executor);
+        assert!(
+            matches!(reply.as_slice(), [Effect::DoReconfigurationReply(body)] if !body.replicas.0[2].up
+            && body.replicas.0[2].state == NativeReplicaState::Dropped)
+        );
+        run(&executor, reconfigure(down)).await;
+        assert_eq!(effects(&executor), reply);
+        finish(&store, &executor).await;
+    }
+}
+
+#[tokio::test]
+async fn fenced_admission_drop_survivor_keeps_ic_until_activate_with_or_without_retry() {
+    for retry in [false, true] {
+        let (store, executor, _) = setup(WAIT).await;
+        active_configured_survivor(&executor, 3, 2).await;
+        let original = state(&executor);
+        let history = original
+            .peer_creation
+            .as_ref()
+            .unwrap()
+            .deactivation
+            .clone();
+        let deactivate = |configuration| Command::Deactivate {
+            source: peer_source(),
+            generation: generation_header(admission().generation.generation),
+            body: Box::new(Deactivate {
+                configuration,
+                force: false,
+                deactivation: history.clone(),
+            }),
+        };
+        let activate = |configuration| Command::Activate {
+            source: peer_source(),
+            generation: generation_header(admission().generation.generation),
+            body: Box::new(Activate {
+                configuration,
+                deactivation: history.clone(),
+            }),
+        };
+        let mut removal = original.configuration.clone().unwrap();
+        removal.unit.previous = removal.unit.current;
+        removal.unit.current.configuration += 1;
+        for r in &mut removal.replicas.0 {
+            r.previous_role = r.current_role;
+        }
+        let lost = &mut removal.replicas.0[2];
+        lost.current_role = NativeReplicaRole::None;
+        lost.state = NativeReplicaState::Dropped;
+        lost.up = false;
+        run(&executor, deactivate(removal.clone())).await;
+        effects(&executor);
+        run(&executor, activate(removal.clone())).await;
+        let completion = configured(&effects(&executor));
+        run(
+            &executor,
+            Command::CompleteConfiguration(Box::new(completion)),
+        )
+        .await;
+        effects(&executor);
+
+        let mut repair = removal;
+        repair.unit.previous = repair.unit.current;
+        repair.unit.current.configuration += 1;
+        let fresh = &mut repair.replicas.0[2];
+        fresh.id += 100;
+        fresh.instance += 100;
+        fresh.previous_role = NativeReplicaRole::Idle;
+        fresh.current_role = NativeReplicaRole::Secondary;
+        fresh.state = NativeReplicaState::Ready;
+        fresh.up = true;
+        run(&executor, deactivate(repair.clone())).await;
+        let reply = effects(&executor);
+        assert!(matches!(
+            reply.as_slice(),
+            [Effect::PeerDeactivateReply { .. }]
+        ));
+        let before = state(&executor);
+        let mut down = repair.clone();
+        down.replicas.0[2].up = false;
+        down.replicas.0[2].state = NativeReplicaState::Dropped;
+        let mut foreign = down.clone();
+        foreign.replicas.0[2].instance += 1;
+        for bad in [deactivate(foreign.clone()), activate(foreign)] {
+            assert!(executor.submit(bad).unwrap().wait(WAIT).await.is_err());
+        }
+        assert!(effects(&executor).is_empty());
+        if retry {
+            run(&executor, deactivate(down.clone())).await;
+            assert_eq!(effects(&executor), reply);
+        }
+        assert_eq!(state(&executor), before);
+        capture_committed_lfum(&executor, &repair, repair.unit.current, false).await;
+        run(&executor, activate(down.clone())).await;
+        let completion = configured(&effects(&executor));
+        assert_eq!(completion.replicas, down.replicas);
+        capture_committed_lfum(&executor, &down, Epoch::default(), false).await;
+        let mut stale = completion.clone();
+        stale.replicas = repair.replicas.clone();
+        for late in [
+            deactivate(repair.clone()),
+            activate(repair),
+            Command::CompleteConfiguration(Box::new(stale)),
+        ] {
+            assert_eq!(run(&executor, late).await, Disposition::IgnoredStale);
+        }
+        assert!(effects(&executor).is_empty());
+        run(
+            &executor,
+            Command::CompleteConfiguration(Box::new(completion)),
+        )
+        .await;
+        assert!(matches!(
+            effects(&executor).as_slice(),
+            [Effect::PeerActivateReply { .. }]
+        ));
         finish(&store, &executor).await;
     }
 }
@@ -9830,6 +10646,41 @@ async fn closed_secondary_replacement_from_promoted_primary_requires_exact_fresh
         assert!(effects(&executor).is_empty());
         assert_eq!(state(&executor).body, closed.body);
     }
+    // The promoted peer can deactivate the old ID before creating its
+    // replacement. Advancing the tombstone CC is not a membership change.
+    let mut configuration = original.reconfiguration.as_ref().unwrap().request.clone();
+    configuration.unit.previous = configuration.unit.current;
+    configuration.unit.current = body.unit.current;
+    for member in &mut configuration.replicas.0 {
+        member.previous_role = member.current_role;
+        member.current_role = if member.node == source {
+            NativeReplicaRole::Primary
+        } else {
+            NativeReplicaRole::Secondary
+        };
+    }
+    run(
+        &executor,
+        Command::Deactivate {
+            source: source.clone(),
+            generation: generation_header(7),
+            body: Box::new(Deactivate {
+                configuration,
+                force: false,
+                deactivation: history.clone(),
+            }),
+        },
+    )
+    .await;
+    let advanced = state(&executor);
+    assert_eq!(advanced.reconfiguration, closed.reconfiguration);
+    assert_eq!(advanced.body.unit.current, body.unit.current);
+    deactivate::assert_identity_reply(
+        &executor,
+        &source,
+        &advanced.body.unit,
+        &closed.body.replica,
+    );
     run(
         &executor,
         Command::CreateReplica {
@@ -12979,6 +13830,9 @@ async fn planned_swap_uses_timed_read_quorums_and_history_without_failover_redir
         "catchup-capability",
         "unknown",
         "unknown-no-quorum",
+        "missing",
+        "closed",
+        "closed-no-quorum",
     ] {
         let (store, executor, hooks) = setup(WAIT).await;
         active_configured_survivor(&executor, 3, 2).await;
@@ -13022,7 +13876,7 @@ async fn planned_swap_uses_timed_read_quorums_and_history_without_failover_redir
             .unwrap()
             .deactivation
             .clone();
-        if !matches!(case, "no-quorum" | "unknown-no-quorum") {
+        if !case.ends_with("no-quorum") {
             run(
                 &executor,
                 failover_progress(&intent, &intent.replicas.0[0], history.clone(), last),
@@ -13036,7 +13890,39 @@ async fn planned_swap_uses_timed_read_quorums_and_history_without_failover_redir
                 .iter()
                 .any(|e| matches!(e, Effect::UpdateConfiguration { .. })));
         }
-        if matches!(case, "unknown" | "unknown-no-quorum") {
+        if matches!(case, "missing" | "closed" | "closed-no-quorum") {
+            let member = &intent.replicas.0[2];
+            let mut reply = GetLsnReply {
+                replica: AddInstanceReply {
+                    unit: intent.unit.clone(),
+                    replica: Replica {
+                        node: member.node.clone(),
+                        id: member.id,
+                        instance: member.instance,
+                        ..Default::default()
+                    },
+                    error: GET_LSN_NOT_FOUND,
+                },
+                ..Default::default()
+            };
+            if case != "missing" {
+                reply.replica.error = 0;
+                reply.replica.unit.previous = Epoch::default();
+                reply.replica.replica.state = NativeReplicaState::Dropped;
+            }
+            let command = |body| Command::GetLsnReply {
+                source: member.node.clone(),
+                generation: generation_header(7),
+                body: Box::new(body),
+            };
+            let mut stale = reply.clone();
+            stale.replica.replica.instance -= 1;
+            assert_eq!(
+                run(&executor, command(stale)).await,
+                Disposition::IgnoredStale
+            );
+            assert_eq!(run(&executor, command(reply)).await, Disposition::Applied);
+        } else if matches!(case, "unknown" | "unknown-no-quorum") {
             run(
                 &executor,
                 Command::GetLsnReply {
@@ -13080,7 +13966,7 @@ async fn planned_swap_uses_timed_read_quorums_and_history_without_failover_redir
             .await;
         }
         let actions = effects(&executor);
-        if matches!(case, "no-quorum" | "unknown-no-quorum") {
+        if case.ends_with("no-quorum") {
             assert_eq!(
                 state(&executor).swap.as_ref().unwrap().stage,
                 SwapStage::GetLsn
@@ -13094,7 +13980,17 @@ async fn planned_swap_uses_timed_read_quorums_and_history_without_failover_redir
             assert_eq!(catchup.local.node, admission().local_node);
             assert_eq!(catchup.local.last_lsn, last);
             assert!(state(&executor).swap.as_ref().unwrap().change.is_none());
-            if matches!(case, "delayed" | "catchup-capability" | "unknown") {
+            if case == "closed" {
+                let dropped = catchup_replica(&actions, &intent.replicas.0[2].node);
+                assert!(!dropped.up && dropped.state == NativeReplicaState::Dropped);
+                assert!(!actions
+                    .iter()
+                    .any(|e| matches!(e, Effect::PeerDeactivate { .. })));
+            }
+            if matches!(
+                case,
+                "delayed" | "catchup-capability" | "unknown" | "missing"
+            ) {
                 assert!(actions.iter().any(|e| matches!(e,
                     Effect::PeerDeactivate { body, .. } if body.force
                         && body.deactivation == ReplicaDeactivationInfo::default())));
@@ -13163,7 +14059,7 @@ async fn planned_swap_uses_timed_read_quorums_and_history_without_failover_redir
                 assert!(!effects(&executor)
                     .iter()
                     .any(|e| matches!(e, Effect::UpdateConfiguration { .. })));
-                let reply = DeactivateReply {
+                let mut reply = DeactivateReply {
                     unit: intent.unit.clone(),
                     replica: Replica {
                         node: restarted.node.clone(),
@@ -13175,6 +14071,11 @@ async fn planned_swap_uses_timed_read_quorums_and_history_without_failover_redir
                     },
                     error: 0,
                 };
+                if case == "missing" {
+                    reply.unit.previous = Epoch::default();
+                    reply.replica.state = NativeReplicaState::Ready;
+                    reply.replica.up = true;
+                }
                 let ack = |body| Command::DeactivateReply {
                     source: restarted.node.clone(),
                     generation: generation_header(admission().generation.generation),
@@ -13229,9 +14130,8 @@ fn catchup_replica(actions: &[Effect], node: &NodeInstance) -> Replica {
 }
 
 #[tokio::test]
-async fn planned_forced_deactivation_closes_exact_lifetime_before_reply_without_advancing_history()
-{
-    for former_primary in [false, true] {
+async fn forced_deactivation_closes_exact_lifetime_before_reply_without_advancing_history() {
+    for case in ["planned", "former-primary", "failover", "queried-failover"] {
         for (fail, unknown) in [(false, false), (true, false), (false, true)] {
             let (store, executor, hooks) = setup(if unknown {
                 Duration::from_millis(50)
@@ -13239,7 +14139,7 @@ async fn planned_forced_deactivation_closes_exact_lifetime_before_reply_without_
                 WAIT
             })
             .await;
-            if former_primary {
+            if case == "former-primary" {
                 let active = built_three_idles(&executor).await;
                 complete_primary_activation(&executor, &active).await;
             } else {
@@ -13268,7 +14168,35 @@ async fn planned_forced_deactivation_closes_exact_lifetime_before_reply_without_
                     NativeReplicaRole::Secondary
                 };
             }
-            if former_primary {
+            if case.ends_with("failover") {
+                intent = failover_configuration(&before, &candidate);
+                if case == "queried-failover" {
+                    run(
+                        &executor,
+                        Command::GetLsn {
+                            body: Box::new(AddInstance {
+                                unit: intent.unit.clone(),
+                                service: intent.service.clone(),
+                                replica: Replica {
+                                    node: admission().local_node,
+                                    id: before.body.replica.id,
+                                    instance: before.body.replica.instance,
+                                    ..Default::default()
+                                },
+                            }),
+                            source: candidate.clone(),
+                            generation: generation_header(7),
+                        },
+                    )
+                    .await;
+                    let status = status_completion(&effects(&executor));
+                    run(&executor, Command::CompleteStatus(Box::new(status))).await;
+                    assert!(matches!(
+                        effects(&executor).as_slice(),
+                        [Effect::PeerGetLsnReply { .. }]
+                    ));
+                }
+            } else if case == "former-primary" {
                 run(&executor, reconfigure(intent.clone())).await;
                 let mut demote = configured(&effects(&executor));
                 demote.local.service_endpoint.clear();
@@ -13389,12 +14317,16 @@ async fn planned_forced_deactivation_closes_exact_lifetime_before_reply_without_
                 Effect::PeerDeactivateReply { target, body }
                 if *target == candidate && body.unit == request.configuration.unit
                     && body.replica.id == before.body.replica.id && body.replica.instance == before.body.replica.instance)));
-            run(&executor, command(request)).await;
-            assert!(matches!(
-                effects(&executor).as_slice(),
-                [Effect::PeerDeactivateReply { .. }]
-            ));
-            if !unknown {
+            if unknown {
+                deactivate::assert_fenced_replay(&executor, command(request)).await;
+            } else {
+                run(&executor, command(request)).await;
+                deactivate::assert_identity_reply(
+                    &executor,
+                    &candidate,
+                    &closed.body.unit,
+                    &closed.body.replica,
+                );
                 run(&executor, primary_delete((*closed.body).clone(), false)).await;
                 assert!(matches!(
                     effects(&executor).as_slice(),
@@ -13459,11 +14391,11 @@ async fn planned_forced_deactivation_of_closed_secondary_replies_without_reopeni
         },
     )
     .await;
-    assert!(
-        matches!(effects(&executor).as_slice(), [Effect::PeerDeactivateReply { target, body }]
-        if *target == candidate && body.unit == intent.unit && body.replica.id == original.body.replica.id)
-    );
+    let mut expected = original.body.unit.clone();
+    expected.current = intent.unit.current;
+    deactivate::assert_identity_reply(&executor, &candidate, &expected, &original.body.replica);
     assert_eq!(state(&executor).phase, Phase::Closed);
+    assert!(state(&executor).forced_deactivation.is_none());
     assert!(state(&executor).runtime.is_none() && state(&executor).usage.is_none());
     finish(&store, &executor).await;
 }
@@ -13935,12 +14867,23 @@ async fn planned_swap_candidate_requires_both_lsn_results_endpoint_commit_and_fi
         for r in &mut stable.replicas.0 {
             r.previous_role = NativeReplicaRole::None;
         }
+        let expected = activate.configuration.replicas.0[0].clone();
+        let mut ack = stable.replicas.0[0].clone();
+        if fail {
+            ack = Replica {
+                node: ack.node,
+                id: ack.id,
+                instance: ack.instance,
+                ..Default::default()
+            };
+            stable.unit.previous = activate.configuration.unit.previous;
+        }
         run(
             &executor,
             Command::ActivateReply {
                 body: Box::new(ActivateReply {
                     unit: stable.unit,
-                    replica: stable.replicas.0[0].clone(),
+                    replica: ack,
                     error: 0,
                 }),
                 source: peer_source(),
@@ -13953,6 +14896,7 @@ async fn planned_swap_candidate_requires_both_lsn_results_endpoint_commit_and_fi
         .await;
         let end = configured(&effects(&executor));
         assert_eq!(end.flags, NativeProxyFlags::END_RECONFIGURATION);
+        assert_eq!(end.replicas.0[0], expected);
         let (entered, release) = hooks.pause(false);
         let ticket = executor
             .submit(Command::CompleteConfiguration(Box::new(end)))
@@ -14050,7 +14994,20 @@ async fn configured_secondary_retirement_preserves_both_quorums_and_exact_phase_
         Disposition::IgnoredStale
     );
     assert!(effects(&executor).is_empty());
-    run(&executor, peer_deactivated(deactivation_reply(&retirement))).await;
+    let mut metadata = deactivation_reply(&retirement);
+    metadata.unit.previous = Epoch::default();
+    metadata.replica.state = NativeReplicaState::Ready;
+    metadata.replica.up = true;
+    let mut wrong = metadata.clone();
+    wrong.unit.current.configuration += 1;
+    assert_eq!(
+        run(&executor, peer_deactivated(wrong)).await,
+        Disposition::IgnoredStale
+    );
+    assert!(effects(&executor).is_empty());
+    metadata.unit.target = 0;
+    metadata.unit.minimum = 0;
+    run(&executor, peer_deactivated(metadata)).await;
     let end = configured(&effects(&executor));
     assert_eq!(end.flags, NativeProxyFlags::END_RECONFIGURATION);
     let (entered, release) = hooks.pause(false);
@@ -14174,7 +15131,20 @@ async fn configured_secondary_deactivate_ack_requires_successful_close_and_resol
                 .iter()
                 .any(|e| matches!(e, Effect::PeerDeactivateReply { .. })));
             run(&executor, command()).await;
-            assert!(effects(&executor).is_empty());
+            deactivate::assert_identity_reply(
+                &executor,
+                &peer_source(),
+                &closed.body.unit,
+                &closed.body.replica,
+            );
+            assert!(state(&executor).peer_host_loss());
+            assert!(
+                !state(&executor)
+                    .peer_creation
+                    .as_ref()
+                    .unwrap()
+                    .close_completed
+            );
             finish(&store, &executor).await;
             continue;
         }
@@ -14191,7 +15161,9 @@ async fn configured_secondary_deactivate_ack_requires_successful_close_and_resol
         assert!(!effects(&executor)
             .iter()
             .any(|e| matches!(e, Effect::PeerDeactivateReply { .. })));
-        run(&executor, command()).await;
+        assert_eq!(run(&executor, command()).await, Disposition::IgnoredPending);
+        assert!(effects(&executor).is_empty());
+        run(&executor, Command::RetryClose(closed.body.unit.id.clone())).await;
         assert!(matches!(
             effects(&executor).as_slice(),
             [Effect::Close { .. }]
@@ -14219,11 +15191,17 @@ async fn configured_secondary_deactivate_ack_requires_successful_close_and_resol
         assert!(actions.iter().any(|e| matches!(e, Effect::PeerDeactivateReply { body, .. } if body.replica.state == NativeReplicaState::Dropped && !body.replica.up)));
         assert_eq!(state(&executor).phase, Phase::Closed);
         assert!(state(&executor).runtime.is_none() && state(&executor).usage.is_none());
-        run(&executor, command()).await;
-        assert!(matches!(
-            effects(&executor).as_slice(),
-            [Effect::PeerDeactivateReply { .. }]
-        ));
+        if unknown {
+            deactivate::assert_fenced_replay(&executor, command()).await;
+        } else {
+            run(&executor, command()).await;
+            deactivate::assert_identity_reply(
+                &executor,
+                &peer_source(),
+                &closed.body.unit,
+                &closed.body.replica,
+            );
+        }
         finish(&store, &executor).await;
     }
 }
@@ -15156,6 +16134,325 @@ fn ack(mut report: ReplicaUp, in_dropped: bool) -> Command {
             number: admission().generation,
             for_fm_replica: false,
         },
+    }
+}
+
+fn startup(executor: &Executor) -> Result<Disposition> {
+    executor.process_node_up_ack(
+        &admission().fm_source,
+        &generation_header(7),
+        &NodeUpAck::default(),
+        &FabricVersionInstance::default(),
+    )
+}
+
+async fn closed_for_upload(executor: &Executor, id: u8) {
+    close_for_upload(executor, body(id)).await;
+}
+
+async fn close_for_upload(executor: &Executor, request: AddInstance) {
+    let id = request.unit.id.guid.0;
+    make_ready(executor, &request).await;
+    run(
+        executor,
+        Command::HostDown(Box::new(HostDown {
+            unit: request.unit.id,
+            host: registration().host,
+        })),
+    )
+    .await;
+    effects(executor);
+    assert_eq!(
+        executor.snapshot(id).committed.unwrap().phase,
+        Phase::Closed
+    );
+}
+
+#[tokio::test]
+async fn initial_upload_cannot_skip_private_creation_or_report_a_live_replica() {
+    let (store, executor, hooks) = setup(WAIT).await;
+    let (entered, release) = hooks.pause(false);
+    let opening = executor.submit(add(body(1))).unwrap();
+    entered.await.unwrap();
+    assert_eq!(startup(&executor), Err(Failure::Capacity));
+    release.send(()).unwrap();
+    opening.wait(WAIT).await.unwrap();
+    effects(&executor);
+    assert!(matches!(startup(&executor), Err(Failure::Unsupported(_))));
+    assert_eq!(executor.node_activation().sequence, -1);
+    assert_eq!(
+        executor.replica_upload_status(),
+        ReplicaUploadStatus::AwaitingNodeUpAck
+    );
+    assert!(executor.take_initial_replica_up().unwrap().is_none());
+    finish(&store, &executor).await;
+}
+
+#[tokio::test]
+async fn initial_upload_empty_final_retries_independently_of_node_readiness() {
+    // Test.Unit.Node.PendingReplicaUploadState: zero FTs, retry, duplicate and completion.
+    let store = Store::new(MemoryBackend::new(), StoreSettings::default())
+        .await
+        .unwrap();
+    let clock = TestClock::new();
+    let executor = Executor::new_with_clock(
+        Arc::new(store.clone()),
+        Admission {
+            owner_ready: false,
+            ..admission()
+        },
+        Settings::default(),
+        clock.clone(),
+    )
+    .unwrap();
+    let source = admission().fm_source;
+    executor
+        .process_generation_proposal(&source, &generation_header(10))
+        .unwrap();
+    let mut body = NodeUpAck::default();
+    body.upgrades.0.push(UpgradeDescription::default());
+    let process = |body: &NodeUpAck| {
+        executor.process_node_up_ack(
+            &source,
+            &generation_header(8),
+            body,
+            &FabricVersionInstance::default(),
+        )
+    };
+    assert!(matches!(process(&body), Err(Failure::Unsupported(_))));
+    assert_eq!(
+        executor.replica_upload_status(),
+        ReplicaUploadStatus::AwaitingNodeUpAck
+    );
+    body.upgrades.0.clear();
+    body.activated = false;
+    assert_eq!(process(&body), Ok(Disposition::Applied));
+    assert_eq!(process(&body), Ok(Disposition::IgnoredStale));
+    assert!(!executor.node_activation().activated);
+    assert_eq!(
+        executor.generation_state().proposed,
+        generation_header(10).number
+    );
+    assert_eq!(
+        executor.generation_state().send,
+        generation_header(8).number
+    );
+    let report = executor.take_initial_replica_up().unwrap().unwrap();
+    assert_eq!(
+        report,
+        ReplicaUp {
+            last: true,
+            ..ReplicaUp::default()
+        }
+    );
+    assert_eq!(
+        run(&executor, ack(report.clone(), true)).await,
+        Disposition::IgnoredStale
+    );
+    clock.set(CLOCK_ORIGIN + 150_000_000 - 1);
+    assert!(executor.take_initial_replica_up().unwrap().is_none());
+    clock.set(CLOCK_ORIGIN + 150_000_000);
+    assert_eq!(
+        executor.take_initial_replica_up().unwrap(),
+        Some(report.clone())
+    );
+    let reply = || Command::ReplicaUpReply {
+        body: Box::new(report.clone()),
+        source: source.clone(),
+        generation: generation_header(8),
+    };
+    assert_eq!(run(&executor, reply()).await, Disposition::Applied);
+    assert_eq!(run(&executor, reply()).await, Disposition::IgnoredStale);
+    assert_eq!(
+        executor.replica_upload_status(),
+        ReplicaUploadStatus::Complete
+    );
+    clock.set(CLOCK_ORIGIN + 300_000_000);
+    assert!(executor.take_initial_replica_up().unwrap().is_none());
+    finish(&store, &executor).await;
+}
+
+#[tokio::test]
+async fn initial_upload_batches_cover_pending_set_and_fence_stale_instances() {
+    let store = Store::new(MemoryBackend::new(), StoreSettings::default())
+        .await
+        .unwrap();
+    let clock = TestClock::new();
+    let executor = Executor::new_with_clock(
+        Arc::new(store.clone()),
+        admission(),
+        Settings::default(),
+        clock.clone(),
+    )
+    .unwrap();
+    closed_for_upload(&executor, 1).await;
+    closed_for_upload(&executor, 2).await;
+    run(&executor, remove(body(3), false)).await;
+    effects(&executor);
+    assert!(executor.snapshot([3; 16]).committed.unwrap().local_deleted);
+    executor
+        .config()
+        .set_node(NodeProperty::MaxNumberOfReplicasInMessageToFm, 1);
+    assert_eq!(startup(&executor), Ok(Disposition::Applied));
+    let first = executor.take_initial_replica_up().unwrap().unwrap();
+    assert!(!first.last);
+    assert!(executor.take_initial_replica_up().unwrap().is_none());
+    clock.set(CLOCK_ORIGIN + 200_000);
+    let second = executor.take_initial_replica_up().unwrap().unwrap();
+    assert_ne!(first, second);
+    assert!(!second.last);
+    run(&executor, ack(second, true)).await;
+    let mut stale = first.clone();
+    stale.dropped.0[0].replicas.0[0].description.instance += 1;
+    stale.last = true;
+    assert_eq!(
+        run(&executor, ack(stale, true)).await,
+        Disposition::IgnoredStale
+    );
+    assert_eq!(
+        executor.replica_upload_status(),
+        ReplicaUploadStatus::Pending { replicas: 1 }
+    );
+    assert!(!state(&executor).local_deleted);
+    clock.set(CLOCK_ORIGIN + 300_000_000);
+    let retry = executor.take_initial_replica_up().unwrap().unwrap();
+    assert!(retry.last);
+    assert_eq!(retry.dropped, first.dropped);
+    run(&executor, ack(retry, false)).await;
+    assert_eq!(
+        executor.replica_upload_status(),
+        ReplicaUploadStatus::Complete
+    );
+    assert!(matches!(
+        effects(&executor).as_slice(),
+        [Effect::RemoveReply(_)]
+    ));
+    finish(&store, &executor).await;
+}
+
+#[tokio::test]
+async fn initial_upload_nonfinal_ack_requires_a_separate_empty_final() {
+    let (store, executor, _) = setup(WAIT).await;
+    closed_for_upload(&executor, 1).await;
+    startup(&executor).unwrap();
+    let mut report = executor.take_initial_replica_up().unwrap().unwrap();
+    report.last = false;
+    run(&executor, ack(report, true)).await;
+    assert_eq!(
+        executor.replica_upload_status(),
+        ReplicaUploadStatus::Pending { replicas: 0 }
+    );
+    executor
+        .config()
+        .set_node(NodeProperty::LastReplicaUpTimerIntervalTicks, 1);
+    let final_report = executor.take_initial_replica_up().unwrap().unwrap();
+    assert_eq!(
+        final_report,
+        ReplicaUp {
+            last: true,
+            ..ReplicaUp::default()
+        }
+    );
+    run(&executor, ack(final_report, true)).await;
+    assert_eq!(
+        executor.replica_upload_status(),
+        ReplicaUploadStatus::Complete
+    );
+    finish(&store, &executor).await;
+}
+
+#[tokio::test]
+async fn initial_upload_joins_both_lists_and_retries_only_failed_commits() {
+    for fail in [false, true] {
+        let (store, executor, hooks) = setup(WAIT).await;
+        closed_for_upload(&executor, 1).await;
+        closed_for_upload(&executor, 2).await;
+        startup(&executor).unwrap();
+        let mut report = executor.take_initial_replica_up().unwrap().unwrap();
+        assert!(report.last);
+        report.replicas.0.push(report.dropped.0.pop().unwrap());
+        let mut invalid = report.clone();
+        invalid.dropped.0.push(invalid.replicas.0[0].clone());
+        assert!(matches!(
+            executor.submit(ack(invalid, true)),
+            Err(Failure::Admission(_))
+        ));
+        assert_eq!(executor.statistics().outstanding, 0);
+        let (entered, release) = hooks.pause(fail);
+        let ticket = executor.submit(ack(report.clone(), true)).unwrap();
+        entered.await.unwrap();
+        assert_eq!(ticket.status(), Status::Pending);
+        assert!(matches!(
+            executor.submit(ack(report.clone(), true)),
+            Err(Failure::Capacity)
+        ));
+        assert!(executor.take_initial_replica_up().unwrap().is_none());
+        assert_ne!(
+            executor.replica_upload_status(),
+            ReplicaUploadStatus::Complete
+        );
+        release.send(()).unwrap();
+        if fail {
+            assert!(matches!(ticket.resolve(WAIT).await, Err(Failure::Store(_))));
+            assert_eq!(
+                executor.replica_upload_status(),
+                ReplicaUploadStatus::Pending { replicas: 1 }
+            );
+            run(&executor, ack(report, true)).await;
+        } else {
+            assert_eq!(ticket.resolve(WAIT).await, Ok(Disposition::Applied));
+        }
+        assert_eq!(
+            executor.replica_upload_status(),
+            ReplicaUploadStatus::Complete
+        );
+        assert!(matches!(
+            effects(&executor).as_slice(),
+            [Effect::RemoveReply(_)]
+        ));
+        for id in [1, 2] {
+            let state = executor.snapshot([id; 16]).committed.unwrap();
+            assert!(state.local_deleted);
+            assert_eq!(state.fm_stage, FmStage::None);
+        }
+        finish(&store, &executor).await;
+    }
+}
+
+#[tokio::test]
+async fn initial_upload_unknown_commit_keeps_original_ticket_and_close_suppresses_final() {
+    for closing in [false, true] {
+        let (store, executor, hooks) = setup(Duration::from_millis(50)).await;
+        closed_for_upload(&executor, 1).await;
+        startup(&executor).unwrap();
+        let report = executor.take_initial_replica_up().unwrap().unwrap();
+        let (entered, release) = hooks.pause(false);
+        let ticket = executor.submit(ack(report, true)).unwrap();
+        entered.await.unwrap();
+        assert_eq!(ticket.wait(WAIT).await, Err(Failure::Unknown));
+        assert!(executor.snapshot([1; 16]).fenced);
+        assert_eq!(
+            executor.replica_upload_status(),
+            ReplicaUploadStatus::Pending { replicas: 1 }
+        );
+        if closing {
+            assert!(matches!(
+                executor.close(Duration::ZERO).await,
+                Err(Failure::Unknown)
+            ));
+        }
+        release.send(()).unwrap();
+        assert_eq!(ticket.resolve(WAIT).await, Ok(Disposition::Applied));
+        assert!(state(&executor).local_deleted);
+        assert_eq!(
+            executor.replica_upload_status(),
+            if closing {
+                ReplicaUploadStatus::Pending { replicas: 0 }
+            } else {
+                ReplicaUploadStatus::Complete
+            }
+        );
+        finish(&store, &executor).await;
     }
 }
 
@@ -17600,7 +18897,7 @@ async fn cancellation_does_not_retract_removal_or_release_its_effect_reservation
     store.close().await.unwrap();
 }
 
-#[derive(Debug, serde::Deserialize)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 struct StoredAggregate {
     format: u32,
     body: AddInstance,

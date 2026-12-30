@@ -706,6 +706,22 @@ async fn detached_secondary(
     let joined = primary.change_membership(INITIAL, &[], &[&target]).await;
     write_batch(&primary, &mut receipts, 7..=8).await;
     verify_replicas([&primary, &target], INITIAL, &receipts).await;
+    // Matching tails can precede the idle barrier. Detach only after the
+    // Secondary has applied the barrier advertising the preceding LSN.
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let tail = primary.owner.get_last_committed_sequence_number().unwrap();
+            if primary.owner.get_last_stable_sequence_number().unwrap() == tail
+                && target.owner.get_last_committed_sequence_number().unwrap() == tail
+                && target.owner.get_last_stable_sequence_number().unwrap() == tail - 1
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("replicas did not reach the idle barrier before detaching");
     let reduced = primary.change_membership(joined, &[&target], &[]).await;
     let tail = target.owner.get_last_committed_sequence_number().unwrap();
     drop(target);

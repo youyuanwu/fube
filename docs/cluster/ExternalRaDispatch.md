@@ -75,7 +75,7 @@ struct Offer {
   A write cannot clear the batch. Apply native reply rules to each
   reported lifetime; a stale completion cannot clear a newer report.
   The host cannot split, merge or acknowledge a batch.
-- The initial profile supports the ordinary FM and existing single-entity
+- The live profile supports the ordinary FM and existing single-entity
   reporting. Reject unsupported manager or batch operations explicitly
   before dispatch. Representing these variants does not enable FMM,
   multi-partition reporting or FM-service replica execution.
@@ -151,6 +151,25 @@ Exposing `Executor::take_effects` would bypass local execution. Exposing only
 adapter would lose timers, ACK tracking and retired peer identities.
 
 ## Configured transport profile
+
+Before live dispatch, [RA startup](RustRaPort.md#r1-startup-and-replica-reporting)
+can use `Targets::bootstrap_ra` for an exclusive executor with empty or
+closed volatile inventory. The startup driver alone receives on that FM link.
+It handles batched reports separately from the live single-FT report slot.
+Do not run `bootstrap_fresh` as well, race another receiver, or interpret
+startup completion as serving authority. Existing launchers use only
+`bootstrap_fresh`; neither launcher reloads an RA store.
+
+For [dual-manager startup and generation exchanges](RustRaPort.md#r6d-live-manager-routing),
+construct the executor with `new_with_fmm_session`. Keep the ordinary
+`Role::Node` / `Role::Fm` link and configure `Role::NodeToFmm` / `Role::Fmm`
+with `for_fm_replica = true` on a separate link. Use separate `Targets`
+sets if the managers share a Node ID. Run `bootstrap_ra` once per owner,
+then pass each original incoming frame and link to `Ingress::generation_ra`.
+Poll `Retained` on the same executor and link. Call `LfumUploadState::advance_ra`
+for each link and pass each `receive` result to `complete_ra` on that
+executor. Neither manager can acknowledge or retry the other's upload.
+This opt-in path does not attach a second manager to `ControlledNode`.
 
 [`control::ControlledNode`](../../crates/libs/fube-node/src/control/controlled.rs)
 is Fube's caller-driven API for configured links.

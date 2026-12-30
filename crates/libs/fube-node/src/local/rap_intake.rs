@@ -1,21 +1,30 @@
 use super::{decode, ipc, ra, rap, rap_client::RapClient, Error, Result, Work};
-use fube_ra::protocol::NativeProxyFlags;
 use fube_ra::protocol::{AddInstance, FailoverUnit, Replica, ReportLoad, Service};
+use fube_ra::protocol::{NativeFaultType, NativeProxyFlags};
 use serde::Deserialize;
 use std::sync::Arc;
 
 pub(super) enum Incoming {
     Command(Work),
-    Proxy(ProxyReply),
+    Proxy(ProxyInput),
 }
 
-pub(super) struct ProxyReply {
-    kind: Kind,
-    body: rap::Reply,
+pub(super) enum ProxyInput {
+    Completion { kind: Kind, body: rap::Reply },
+    Fault(Fault),
 }
 
-enum Kind {
+#[derive(Deserialize)]
+pub(super) struct Fault {
+    unit: FailoverUnit,
+    local: Replica,
+    fault: NativeFaultType,
+    _activity: fube_hosting::wire::Activity,
+}
+
+pub(super) enum Kind {
     Status,
+    CancelCatchup,
     Configuration,
     Built,
     Removed,
@@ -35,6 +44,7 @@ impl Incoming {
 
     fn decode_action(action: &str, bytes: &[u8]) -> Result<Self> {
         match action {
+            "RAReportFault" => Ok(Self::Proxy(ProxyInput::Fault(decode(bytes)?))),
             "RAPReportLoad" => {
                 let report: ReportLoad = decode(bytes)?;
                 Ok(Self::Command(Work::Load(Box::new(report))))
@@ -64,6 +74,7 @@ impl Incoming {
             _ => {
                 let kind = match action {
                     "ReplicatorUpdateEpochAndGetStatusReply" => Kind::Status,
+                    "CancelCatchupReplicaSetReply" => Kind::CancelCatchup,
                     "UpdateConfigurationReply" => Kind::Configuration,
                     "ReplicatorBuildIdleReplicaReply" => Kind::Built,
                     "ReplicatorRemoveIdleReplicaReply" => Kind::Removed,
@@ -73,6 +84,7 @@ impl Incoming {
                 };
                 let body: rap::Reply = decode(bytes)?;
                 let valid = match kind {
+                    Kind::CancelCatchup => body.remote.0.is_empty() && body.flags.is_empty(),
                     Kind::Built | Kind::Removed => {
                         body.remote.0.len() == 1 && body.flags.is_empty()
                     }
@@ -97,35 +109,50 @@ impl Incoming {
                 if !valid {
                     return Err(Error::Protocol);
                 }
-                Ok(Self::Proxy(ProxyReply { kind, body }))
+                Ok(Self::Proxy(ProxyInput::Completion { kind, body }))
             }
         }
     }
 }
 
-impl ProxyReply {
+impl ProxyInput {
     pub(super) fn unit(&self) -> &FailoverUnit {
-        &self.body.unit
+        match self {
+            Self::Completion { body, .. } => &body.unit,
+            Self::Fault(body) => &body.unit,
+        }
     }
 
     // Unsupported actions fail only after Node's original state/runtime admission.
-    pub(super) fn into_work(self) -> Result<Work> {
-        let body = self.body;
-        Ok(match self.kind {
-            Kind::Status => Work::ReplicaStatus(ra::ConfigurationCompletion {
-                unit: body.unit,
-                local: body.local,
-                replicas: body.remote,
-                flags: body.flags,
-                error: body.error.error,
-            }),
-            Kind::Configuration => Work::Configured(ra::ConfigurationCompletion {
-                unit: body.unit,
-                local: body.local,
-                replicas: body.remote,
-                flags: body.flags,
-                error: body.error.error,
-            }),
+    pub(super) fn into_work(self, acquisition: u64) -> Result<Work> {
+        let (kind, body) = match self {
+            Self::Completion { kind, body } => (kind, body),
+            Self::Fault(body) => {
+                return Ok(Work::Fault(Box::new(ra::ProxyFault {
+                    unit: body.unit.id,
+                    node: body.local.node,
+                    replica: body.local.id,
+                    instance: body.local.instance,
+                    fault: body.fault,
+                    acquisition,
+                })));
+            }
+        };
+        Ok(match kind {
+            Kind::Status | Kind::CancelCatchup | Kind::Configuration => {
+                let event = ra::ConfigurationCompletion {
+                    unit: body.unit,
+                    local: body.local,
+                    replicas: body.remote,
+                    flags: body.flags,
+                    error: body.error.error,
+                };
+                match kind {
+                    Kind::Status => Work::ReplicaStatus(event),
+                    Kind::CancelCatchup => Work::CancelledCatchup(event, body.error.api.interface),
+                    _ => Work::Configured(event, body.error.api.interface),
+                }
+            }
             Kind::Built | Kind::Removed => {
                 let event = ra::BuildCompletion {
                     unit: body.unit,
@@ -142,7 +169,7 @@ impl ProxyReply {
                         api: body.error.api,
                     },
                 };
-                if matches!(self.kind, Kind::Built) {
+                if matches!(kind, Kind::Built) {
                     Work::Built(event)
                 } else {
                     Work::Removed(event)
@@ -193,6 +220,7 @@ mod tests {
             ("ReplicaOpenReply", 0, 12),
             ("ReplicaCloseReply", 0, 0),
             ("ReplicatorUpdateEpochAndGetStatusReply", 0, 4),
+            ("CancelCatchupReplicaSetReply", 0, 0),
             ("UpdateConfigurationReply", 2, 3),
             ("ReplicatorBuildIdleReplicaReply", 1, 0),
             ("ReplicatorRemoveIdleReplicaReply", 1, 0),
@@ -202,7 +230,7 @@ mod tests {
             else {
                 panic!("expected a runtime-admitted proxy completion");
             };
-            match (action, proxy.into_work().unwrap()) {
+            match (action, proxy.into_work(1).unwrap()) {
                 ("ReplicaOpenReply", Work::Open(event)) => {
                     assert_eq!(event.error, -1);
                     assert_eq!(event.flags.bits(), flags);
@@ -210,7 +238,8 @@ mod tests {
                 }
                 ("ReplicaCloseReply", Work::Closed(event)) => assert_eq!(event.error, -1),
                 ("ReplicatorUpdateEpochAndGetStatusReply", Work::ReplicaStatus(event))
-                | ("UpdateConfigurationReply", Work::Configured(event)) => {
+                | ("CancelCatchupReplicaSetReply", Work::CancelledCatchup(event, _))
+                | ("UpdateConfigurationReply", Work::Configured(event, _)) => {
                     assert_eq!(event.error, -1);
                     assert_eq!(event.flags.bits(), flags);
                     assert_eq!(event.replicas.0.len(), remotes);
@@ -227,6 +256,8 @@ mod tests {
             ("ReplicaOpenReply", 1, 0),
             ("ReplicaCloseReply", 0, 1),
             ("ReplicatorUpdateEpochAndGetStatusReply", 0, 16),
+            ("CancelCatchupReplicaSetReply", 0, 2),
+            ("CancelCatchupReplicaSetReply", 1, 0),
             ("UpdateConfigurationReply", 1, 0),
             (
                 "UpdateConfigurationReply",
@@ -250,6 +281,49 @@ mod tests {
                 ),
                 "{action}: {remotes} remotes, flags {flags}"
             );
+        }
+    }
+
+    #[test]
+    fn fault_requires_its_activity_but_uses_local_registration_not_the_reported_epoch() {
+        use fube_hosting::wire::{Activity, ActivityId, NativeActivityType};
+        #[derive(serde::Serialize)]
+        struct Report {
+            unit: FailoverUnit,
+            local: Replica,
+            fault: NativeFaultType,
+            activity: Activity,
+        }
+        let mut report = Report {
+            unit: FailoverUnit::default(),
+            local: Replica {
+                id: 23,
+                instance: 42,
+                ..Default::default()
+            },
+            fault: NativeFaultType::Transient,
+            activity: Activity {
+                id: ActivityId {
+                    guid: Default::default(),
+                    index: 1,
+                },
+                kind: NativeActivityType::ServiceReportFaultEvent,
+            },
+        };
+        report.unit.id.guid.0 = [3; 16];
+        for epoch in [0, 11] {
+            report.unit.current.configuration = epoch;
+            let bytes = to_vec(&report).unwrap();
+            assert!(Incoming::decode_action("RAReportFault", &bytes[..bytes.len() - 1]).is_err());
+            let Incoming::Proxy(input) = Incoming::decode_action("RAReportFault", &bytes).unwrap()
+            else {
+                panic!("fault must pass runtime admission");
+            };
+            assert_eq!(input.unit().id, report.unit.id);
+            assert!(matches!(input.into_work(19).unwrap(), Work::Fault(event)
+                if event.unit == report.unit.id && event.acquisition == 19
+                    && event.replica == 23 && event.instance == 42
+                    && event.fault == NativeFaultType::Transient));
         }
     }
 
@@ -302,7 +376,7 @@ mod tests {
             panic!("unsupported proxy must still reach domain admission");
         };
         assert_eq!(proxy.unit().id, body.unit.id);
-        assert!(matches!(proxy.into_work(), Err(Error::Unsupported)));
+        assert!(matches!(proxy.into_work(1), Err(Error::Unsupported)));
         assert!(matches!(
             Incoming::decode_action("UnsupportedReply", &[1, 2, 3]),
             Err(Error::Protocol)

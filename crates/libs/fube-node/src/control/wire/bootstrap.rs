@@ -3,8 +3,8 @@ use super::{
     bounded_parts, deadline, err, one_way, outbound_headers, Link, Properties, Result, LIMIT,
 };
 use fube_ra::protocol::{
-    GenerationHeader, GenerationProposalReply, LfumUpload, NodeUp, NodeUpAck, FM_ACTOR,
-    GENERATION_HEADER, RA_ACTOR, RS_ACTOR,
+    GenerationHeader, GenerationProposalReply, LfumUpload, NodeUp, NodeUpAck, Owner, FMM_ACTOR,
+    FM_ACTOR, GENERATION_HEADER, RA_ACTOR, RS_ACTOR,
 };
 use furpc::{
     header, Body, ClientCodecLimits, CodecError, DecodeBuf, Decoder, EncodeBuf, Encoder, Error,
@@ -27,7 +27,15 @@ pub struct LfumUploadRequest(Request<LfumUpload>);
 
 impl LfumUploadRequest {
     pub fn new(body: &LfumUpload) -> Result<Self> {
-        one_way::request(body.clone(), "LFUMUpload", FM_ACTOR, true, None).map(Self)
+        Self::new_for(body, Owner::Fm)
+    }
+
+    pub fn new_for(body: &LfumUpload, owner: Owner) -> Result<Self> {
+        let actor = match owner {
+            Owner::Fm => FM_ACTOR,
+            Owner::Fmm => FMM_ACTOR,
+        };
+        one_way::request(body.clone(), "LFUMUpload", actor, true, None).map(Self)
     }
 }
 
@@ -121,7 +129,7 @@ struct BootstrapDecoder<R> {
     method: Method,
     marker: PhantomData<fn() -> R>,
 }
-struct EmptyEncoder;
+pub(super) struct EmptyEncoder;
 
 impl Encoder for EmptyEncoder {
     type Item = ();
@@ -202,7 +210,7 @@ fn reserve(budget: &mut usize, bytes: usize) -> fubst::Result<()> {
 
 impl Link {
     pub async fn node_up(&self, body: &NodeUp) -> Result<(NodeUpAck, GenerationHeader)> {
-        self.node_up_optional(body)
+        self.node_up_optional(body, deadline())
             .await?
             .ok_or("native request reply timeout".into())
     }
@@ -210,15 +218,20 @@ impl Link {
     pub(super) async fn node_up_optional(
         &self,
         body: &NodeUp,
+        until: tokio::time::Instant,
     ) -> Result<Option<(NodeUpAck, GenerationHeader)>> {
-        self.bootstrap(
-            one_way::request(body, "NodeUp", FM_ACTOR, true, None)?,
-            FubstEncoder::<&NodeUp>::default(),
-            Method::NodeUp,
-        )
-        .await?
-        .map(|(ack, generation)| Ok((ack, generation.ok_or("NodeUpAck missing generation")?)))
-        .transpose()
+        let mut request = one_way::request(
+            body,
+            "NodeUp",
+            self.session.role().manager_actor(),
+            true,
+            None,
+        )?;
+        request.set_deadline(until);
+        self.bootstrap(request, FubstEncoder::<&NodeUp>::default(), Method::NodeUp)
+            .await?
+            .map(|(ack, generation)| Ok((ack, generation.ok_or("NodeUpAck missing generation")?)))
+            .transpose()
     }
 
     pub async fn lfum_upload(
@@ -248,6 +261,9 @@ impl Link {
         &self,
         generation: &GenerationHeader,
     ) -> Result<Option<GenerationProposalReply>> {
+        if generation.for_fm_replica != self.session.role().is_master() {
+            return Err("proposal belongs to another manager".into());
+        }
         Ok(self
             .bootstrap(
                 one_way::request((), "GenerationProposal", RA_ACTOR, true, Some(generation))?,

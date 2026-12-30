@@ -57,11 +57,12 @@ impl RapClient {
                 rap::idle_request(body, replica),
             ),
             ra::Effect::QueryReplicaStatus { body, registration }
+            | ra::Effect::CancelCatchupReplicaSet { body, registration }
             | ra::Effect::AcknowledgeEndpoint { body, registration } => (
-                if matches!(effect, ra::Effect::QueryReplicaStatus { .. }) {
-                    "ReplicatorUpdateEpochAndGetStatus"
-                } else {
-                    "ProxyReplicaEndpointUpdatedReply"
+                match effect {
+                    ra::Effect::QueryReplicaStatus { .. } => "ReplicatorUpdateEpochAndGetStatus",
+                    ra::Effect::CancelCatchupReplicaSet { .. } => "CancelCatchupReplicaSet",
+                    _ => "ProxyReplicaEndpointUpdatedReply",
                 },
                 rap::Request {
                     runtime: registration.runtime.clone(),
@@ -184,6 +185,17 @@ mod tests {
                     registration: registration.clone(),
                 },
                 "ReplicatorUpdateEpochAndGetStatus",
+                "runtime",
+                Service::default(),
+                vec![],
+                0,
+            ),
+            (
+                ra::Effect::CancelCatchupReplicaSet {
+                    body: body.clone(),
+                    registration: registration.clone(),
+                },
+                "CancelCatchupReplicaSet",
                 "runtime",
                 Service::default(),
                 vec![],

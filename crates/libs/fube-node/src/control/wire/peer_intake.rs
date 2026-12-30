@@ -5,7 +5,7 @@ use super::{
 };
 use fube_ra::protocol::{
     Activate, ActivateReply, CreateReplica, CreateReplicaReply, Deactivate, DeactivateReply,
-    DoReconfiguration, GenerationHeader, GetLsn, GetLsnReply,
+    DoReconfiguration, GenerationHeader, GenerationUpdate, GetLsn, GetLsnReply,
 };
 use furpc::{header, CodecError, DecodeBuf, Decoder, Error, HeaderId, Message};
 use serde::{de::DeserializeOwned, Deserialize};
@@ -76,6 +76,16 @@ impl Incoming {
 #[derive(Deserialize)]
 struct Scalar<T> {
     value: T,
+}
+
+impl Payload<GenerationUpdate> {
+    pub(super) fn empty_generation_update(headers: &Headers) -> Self {
+        Self {
+            headers: headers.clone(),
+            action: "GenerationUpdate",
+            body: GenerationUpdate::default(),
+        }
+    }
 }
 
 impl<T: DeserializeOwned> Payload<T> {

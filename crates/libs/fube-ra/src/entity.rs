@@ -37,6 +37,15 @@ pub use config::*;
 #[path = "node_coordination.rs"]
 mod node_coordination;
 pub use node_coordination::NodeActivationInfo;
+#[path = "upgrade.rs"]
+mod upgrade;
+pub use upgrade::*;
+#[path = "operations.rs"]
+mod operations;
+pub use operations::*;
+#[path = "reporting.rs"]
+mod reporting;
+pub use reporting::*;
 #[path = "endpoint_publish.rs"]
 mod endpoint_publish;
 pub use endpoint_publish::EndpointPublishState;
@@ -45,7 +54,16 @@ mod hosting_events;
 pub use hosting_events::*;
 #[path = "generation.rs"]
 mod generation;
-pub use generation::{FmSession, GenerationState, GenerationUpdateOutcome, LfumInventory};
+pub use generation::{
+    FmReplicaCheck, FmSession, GenerationState, GenerationUpdateOutcome, LfumInventory,
+};
+#[path = "replica_upload.rs"]
+mod replica_upload;
+pub use replica_upload::{
+    ActivationWork, InitialDiscovery, MixedDiscovery, ReplicaUploadStatus, StandbyBuildAction,
+    StandbyDelete, StandbyDeleteStage, StandbyDiscovery, StandbyLoad, StandbyPrimaryAction,
+    StandbyRebuildAction, StandbyRegistration,
+};
 #[path = "admission.rs"]
 mod admission;
 pub use admission::{FmAdmission, FmAuthority, FmMessage};
@@ -66,6 +84,8 @@ pub use reconfiguration::{
 pub use swap::{ForcedDeactivation, PrimarySwap, ProgressQuery, SwapStage};
 
 pub type EntityId = [u8; 16];
+const FM_SERVICE_ID: EntityId = 1u128.to_be_bytes();
+const SUBMISSION_OVERHEAD: usize = 256;
 pub type Result<T> = std::result::Result<T, Failure>;
 pub const RA_NOT_READY: i64 = -2_147_017_447;
 pub const SERVICE_TYPE_NOT_REGISTERED: i64 = -2_147_017_448;
@@ -180,6 +200,14 @@ pub struct ConsumerLifetime {
     accepting: Arc<AtomicBool>,
 }
 impl ConsumerLifetime {
+    /// Cloned executor handles share a lifetime; a restarted executor never does.
+    pub fn belongs_to(&self, executor: &Executor) -> bool {
+        Arc::ptr_eq(
+            &self.accepting,
+            &executor.shared.consumer_lifetime.accepting,
+        )
+    }
+
     /// Read-only, lock-free and terminal: this incarnation is never reenabled.
     pub fn is_accepting(&self) -> bool {
         self.accepting.load(Ordering::SeqCst)
@@ -198,6 +226,62 @@ pub struct Admission {
     pub node_activated: bool,
     pub fabric_upgrading: bool,
 }
+
+/// Trusted deployment and surviving ordinary FM. `local` is the initial
+/// incarnation at creation, or the last incarnation known to FM on restart.
+#[derive(Debug, Clone)]
+pub struct RestartBinding {
+    pub deployment: String,
+    pub local: NodeInstance,
+    pub fm: FmSession,
+}
+
+/// Only closed, single-slot volatile inventories can resume live dispatch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestartProfile {
+    Stateless,
+    VolatileSingleton,
+    VolatileSecondary(SecondaryRestart),
+}
+
+/// Session-only successor identity, not a recovered runtime or membership.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SecondaryRestart {
+    pub primary: NodeInstance,
+    pub secondary: NodeInstance,
+    /// Completed removal or promotion, not the failed Node's historical FT.
+    pub survivor_epoch: Epoch,
+    pub replica: i64,
+    pub instance: i64,
+    /// Admission that completed with this destination already down.
+    pub dropped_admission: fubst::serde::Trailing<Epoch>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestartSession {
+    pub profile: RestartProfile,
+    pub id: u128,
+}
+
+impl RestartSession {
+    pub fn stateless(id: u128) -> Self {
+        Self {
+            profile: RestartProfile::Stateless,
+            id,
+        }
+    }
+}
+
+/// Last confirmed FM progress when the supervisor fenced a pre-admission child.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RestartProgress {
+    BeforeNodeUp,
+    AwaitingInventory,
+    AwaitingRemoval,
+    AwaitingProfile,
+    BindingPeers,
+}
+
 #[derive(Debug, Clone)]
 pub struct Settings {
     /// Rust execution-profile capability, not a native dynamic property.
@@ -309,6 +393,7 @@ pub enum Command {
         generation: GenerationHeader,
     },
     CompleteStatus(Box<ConfigurationCompletion>),
+    CompleteCancelCatchup(Box<ConfigurationCompletion>),
     ProxyEndpoint(Box<AddInstance>),
     EndpointReply {
         body: Box<AddInstanceReply>,
@@ -342,6 +427,11 @@ pub enum Command {
         generation: GenerationHeader,
     },
     CompleteConfiguration(Box<ConfigurationCompletion>),
+    CompleteRole {
+        body: Box<ConfigurationCompletion>,
+        cancel: bool,
+        interface: NativeInterfaceName,
+    },
     RetryConfiguration(PartitionId),
     HostingServiceTypeStatus {
         service_type: ServiceType,
@@ -451,6 +541,8 @@ pub enum Command {
     },
     Registered(Box<RegistrationCompletion>),
     CompleteClose(Box<CloseCompletion>),
+    /// One-way RAP report, not the client ReportFault request.
+    ReportFault(Box<ProxyFault>),
     HostDown(Box<HostDown>),
     /// Trusted local lifecycle authorization, not an FM network request.
     CloseLocal {
@@ -487,9 +579,23 @@ pub enum Command {
         generation: GenerationHeader,
     },
 }
+#[derive(Serialize, Deserialize)]
+struct HostingTypeStatus {
+    id: ServiceType,
+    sequence: u64,
+    enabled: bool,
+}
+
 enum Kind {
+    ClientFault(Arc<std::sync::OnceLock<ClientReportFaultReply>>),
+    UpgradeReplica,
+    CheckFmReplica(generation::FmReplicaJob),
     GetLfum {
         upload: u64,
+    },
+    MissingGetLsn {
+        source: NodeInstance,
+        generation: GenerationHeader,
     },
     GetLsn {
         source: NodeInstance,
@@ -500,6 +606,7 @@ enum Kind {
         generation: GenerationHeader,
     },
     CompleteStatus,
+    CompleteCancelCatchup(NativeInterfaceName),
     ProxyEndpoint,
     EndpointReply {
         source: NodeInstance,
@@ -526,7 +633,7 @@ enum Kind {
         source: NodeInstance,
         generation: GenerationHeader,
     },
-    CompleteConfiguration,
+    CompleteConfiguration(NativeInterfaceName),
     RetryConfiguration,
     RemoveReplica {
         source: NodeInstance,
@@ -601,9 +708,11 @@ enum Kind {
     ReplicaUpReply {
         source: NodeInstance,
         generation: GenerationHeader,
+        initial: bool,
     },
     Registered,
     CompleteClose,
+    ReportFault,
     HostDown,
     LocalClose,
     HostingRegistered,
@@ -628,6 +737,7 @@ impl Kind {
         matches!(
             self,
             Self::HostingServiceTypeStatus
+                | Self::MissingGetLsn { .. }
                 | Self::CaptureServiceTypeStatus
                 | Self::CleanupServiceTypeStatus
                 | Self::ServiceTypeStatusReply { .. }
@@ -647,12 +757,13 @@ impl Kind {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(i64)]
 pub enum Phase {
-    Opening,
+    Opening = 0,
     /// Open completed. A local stateful Idle remains native InBuild, not serving Ready.
-    Ready,
-    Closing,
-    Closed,
+    Ready = 1,
+    Closing = 2,
+    Closed = 3,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct EntityState {
@@ -663,6 +774,8 @@ pub struct EntityState {
     /// Original reply responsibility survives async registration/Open and retries.
     /// Session-only: there is no recovery/adoption loader.
     pub fm_primary: bool,
+    /// A closed inventory slot, never a live peer creation or Primary.
+    pub recovered_secondary: Option<SecondaryRestart>,
     /// Native FM Primary deactivation info, including the dropped tombstone sentinel.
     pub primary_deactivation: Option<(Epoch, i64)>,
     /// Session-only original peer responsibility; never restored by metadata.
@@ -683,6 +796,8 @@ pub struct EntityState {
     /// Volatile retry bookkeeping; not a native disk record or durable outbox.
     pub retry_attempts: u64,
     pub open_failures: u64,
+    pub role_failures: u64,
+    pub role_error: Option<i64>,
     /// Separately owned package usage, retained across opening host crashes.
     pub usage: Option<u64>,
     pub last_retry_error: i64,
@@ -711,6 +826,7 @@ pub struct Snapshot {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Effect {
     ChangeConfiguration(Box<Configuration>),
+    DataLossReport(Box<Configuration>),
     PeerContinueSwap {
         target: NodeInstance,
         body: Box<DoReconfiguration>,
@@ -724,6 +840,10 @@ pub enum Effect {
         body: Box<GetLsnReply>,
     },
     QueryReplicaStatus {
+        body: Arc<AddInstance>,
+        registration: RuntimeRegistration,
+    },
+    CancelCatchupReplicaSet {
         body: Arc<AddInstance>,
         registration: RuntimeRegistration,
     },
@@ -904,8 +1024,11 @@ pub struct Statistics {
 }
 #[derive(Default)]
 struct View {
+    upgrades: upgrade::Table,
+    reporting: reporting::Reports,
     peers: Vec<NodeInstance>,
     generations: GenerationState,
+    fmm_generations: GenerationState,
     generations_touched: bool,
     lfum: BTreeMap<u64, generation::LfumSnapshot>,
     lfum_sequence: u64,
@@ -916,13 +1039,30 @@ struct View {
     reserved_effects: usize,
     accepting: bool,
     activation_seeded: bool,
+    uploads: replica_upload::InitialUploads,
     notification: notification::Coordinator,
     node: node_coordination::Coordinator,
 }
+
+fn completed(view: &mut View, disposition: Disposition) -> Result<Ticket> {
+    let id = view
+        .stats
+        .accepted
+        .checked_add(1)
+        .ok_or(Failure::Capacity)?;
+    view.stats.accepted = id;
+    view.stats.succeeded += 1;
+    let (_, receiver) = watch::channel(Status::Complete(Ok(disposition)));
+    Ok(Ticket { id, receiver })
+}
+
 struct Shared {
     local_node: NodeInstance,
+    initially_ready: bool,
     node_open: bool,
+    fabric_upgrading: bool,
     fm_authority: Arc<dyn FmAuthority>,
+    fmm_source: Option<NodeInstance>,
     consumer_lifetime: ConsumerLifetime,
     view: Mutex<View>,
     settings: Settings,
@@ -969,7 +1109,14 @@ impl Executor {
         notification_clock: Arc<dyn NotificationClock>,
     ) -> Result<Self> {
         let fm_authority = Arc::new(admission.fm_source.clone());
-        Self::new_with_extensions(store, admission, settings, notification_clock, fm_authority)
+        Self::new_with_extensions(
+            store,
+            admission,
+            settings,
+            notification_clock,
+            fm_authority,
+            None,
+        )
     }
 
     pub fn new_with_fm_authority(
@@ -984,6 +1131,25 @@ impl Executor {
             settings,
             notification::native_clock(),
             fm_authority,
+            None,
+        )
+    }
+
+    /// Opt in to a fixed FMM generation and startup session, not live FMM control or Hosting.
+    pub fn new_with_fmm_session(
+        store: Arc<dyn KeyValueStore>,
+        admission: Admission,
+        settings: Settings,
+        fmm: FmSession,
+    ) -> Result<Self> {
+        let fm_authority = Arc::new(admission.fm_source.clone());
+        Self::new_with_extensions(
+            store,
+            admission,
+            settings,
+            notification::native_clock(),
+            fm_authority,
+            Some(fmm),
         )
     }
 
@@ -993,6 +1159,7 @@ impl Executor {
         settings: Settings,
         notification_clock: Arc<dyn NotificationClock>,
         fm_authority: Arc<dyn FmAuthority>,
+        fmm: Option<FmSession>,
     ) -> Result<Self> {
         settings.validate()?;
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -1003,15 +1170,22 @@ impl Executor {
         let (done, closed) = watch::channel(None);
         let shared = Arc::new(Shared {
             local_node: admission.local_node.clone(),
+            initially_ready: admission.owner_ready,
             node_open: admission.node_open,
+            fabric_upgrading: admission.fabric_upgrading,
             fm_authority,
+            fmm_source: fmm.as_ref().map(|session| session.source.clone()),
             consumer_lifetime: ConsumerLifetime {
                 accepting: Arc::new(AtomicBool::new(true)),
             },
             config: Arc::new(NativeConfig::new(&settings)),
-            notification_clock,
+            notification_clock: notification_clock.clone(),
             view: Mutex::new(View {
+                reporting: reporting::Reports::new(notification_clock.now_ticks()),
                 generations: GenerationState::seeded(admission.generation.clone()),
+                fmm_generations: fmm.map_or_else(GenerationState::default, |session| {
+                    GenerationState::seeded(session.generation)
+                }),
                 statuses: Some(LocalStatusConsumer::new(
                     settings.max_service_types,
                     settings.max_command_bytes,
@@ -1066,7 +1240,11 @@ impl Executor {
             } => (
                 [0; 16],
                 Kind::HostingServiceTypeStatus,
-                to_vec(&(service_type, sequence, enabled)),
+                to_vec(&HostingTypeStatus {
+                    id: service_type,
+                    sequence,
+                    enabled,
+                }),
             ),
             Command::CaptureServiceTypeStatus => {
                 ([0; 16], Kind::CaptureServiceTypeStatus, to_vec(&0u64))
@@ -1171,6 +1349,11 @@ impl Executor {
             Command::CompleteStatus(body) => {
                 (body.unit.id.guid.0, Kind::CompleteStatus, to_vec(&body))
             }
+            Command::CompleteCancelCatchup(body) => (
+                body.unit.id.guid.0,
+                Kind::CompleteCancelCatchup(NativeInterfaceName::Invalid),
+                to_vec(&body),
+            ),
             Command::ProxyEndpoint(body) => {
                 (body.unit.id.guid.0, Kind::ProxyEndpoint, to_vec(&body))
             }
@@ -1235,7 +1418,20 @@ impl Executor {
             ),
             Command::CompleteConfiguration(body) => (
                 body.unit.id.guid.0,
-                Kind::CompleteConfiguration,
+                Kind::CompleteConfiguration(NativeInterfaceName::Invalid),
+                to_vec(&body),
+            ),
+            Command::CompleteRole {
+                body,
+                cancel,
+                interface,
+            } => (
+                body.unit.id.guid.0,
+                if cancel {
+                    Kind::CompleteCancelCatchup(interface)
+                } else {
+                    Kind::CompleteConfiguration(interface)
+                },
                 to_vec(&body),
             ),
             Command::RetryConfiguration(unit) => {
@@ -1323,9 +1519,20 @@ impl Executor {
                 source,
                 generation,
             } => {
-                if body.last || body.from_fmm || body.replicas.0.len() + body.dropped.0.len() != 1 {
+                let mut view = lock(&self.shared.view);
+                if body.from_fmm != generation.for_fm_replica {
+                    return Err(Failure::Admission("ReplicaUpReply owner mismatch"));
+                }
+                if view
+                    .uploads
+                    .get(generation.owner())
+                    .is_some_and(|upload| upload.handles(&body))
+                {
+                    return self.submit_upload_reply(&mut view, *body, source, generation);
+                }
+                if body.last || body.replicas.0.len() + body.dropped.0.len() != 1 {
                     return Err(Failure::Unsupported(
-                        "only one-FT non-last FM ReplicaUpReply is enabled",
+                        "only one-FT non-last ReplicaUpReply is enabled",
                     ));
                 }
                 let info = body
@@ -1334,16 +1541,48 @@ impl Executor {
                     .first()
                     .or_else(|| body.dropped.0.first())
                     .unwrap();
-                (
+                if body.from_fmm {
+                    if info.unit.id.guid.0 != FM_SERVICE_ID
+                        || view.uploads.get(Owner::Fmm).is_none()
+                    {
+                        return Err(Failure::Admission(
+                            "FMM reply requires the acknowledged FM service owner",
+                        ));
+                    }
+                    if self.shared.admit_reporting(&source, &generation, &view)?
+                        == FmAdmission::Stale
+                        || !view.entities.contains_key(&FM_SERVICE_ID)
+                    {
+                        return completed(&mut view, Disposition::IgnoredStale);
+                    }
+                } else if info.unit.id.guid.0 == FM_SERVICE_ID && self.shared.fmm_source.is_some() {
+                    return Err(Failure::Admission("FM service replica requires FMM"));
+                }
+                return self.enqueue_locked(
                     info.unit.id.guid.0,
-                    Kind::ReplicaUpReply { source, generation },
+                    Kind::ReplicaUpReply {
+                        source,
+                        generation,
+                        initial: false,
+                    },
                     to_vec(&body),
-                )
+                    &mut view,
+                );
             }
-            Command::Registered(body) => (body.unit.guid.0, Kind::Registered, to_vec(&body)),
+            Command::Registered(mut body) => {
+                let mut view = lock(&self.shared.view);
+                view.upgrades.check_registration(&mut body);
+                return self.enqueue_locked(
+                    body.unit.guid.0,
+                    Kind::Registered,
+                    to_vec(&body),
+                    &mut view,
+                );
+            }
             Command::CompleteClose(body) => {
                 (body.unit.id.guid.0, Kind::CompleteClose, to_vec(&body))
             }
+            Command::ReportFault(body) => (body.unit.guid.0, Kind::ReportFault, to_vec(&body)),
             Command::HostDown(body) => (body.unit.guid.0, Kind::HostDown, to_vec(&body)),
             Command::CloseLocal { unit, mode } => (
                 unit.guid.0,
@@ -1403,6 +1642,28 @@ impl Executor {
         bytes: fubst::Result<Vec<u8>>,
         view: &mut View,
     ) -> Result<Ticket> {
+        // A previously deleted Secondary still owes the fresh empty final upload.
+        if matches!(kind, Kind::CreateReplica { .. })
+            && view
+                .entities
+                .get(&entity)
+                .and_then(|s| s.committed.as_ref())
+                .is_some_and(|s| s.recovered_secondary.is_some())
+            && view
+                .uploads
+                .get(Owner::Fm)
+                .is_none_or(|upload| upload.status() != ReplicaUploadStatus::Complete)
+        {
+            return Err(Failure::Admission("Secondary inventory is not reconciled"));
+        }
+        // The lock orders absence against the first Create. Never consume an
+        // entity/worker slot for a query on a cleaned-up FT.
+        let kind = match kind {
+            Kind::GetLsn { source, generation } if !view.entities.contains_key(&entity) => {
+                Kind::MissingGetLsn { source, generation }
+            }
+            other => other,
+        };
         // Add may report a closed replica then return StaleRequest. Lifecycle
         // commands may release, clear warnings, report health, schedule FM work
         // and reply. Bounds are checked again before any persistence/effects.
@@ -1415,13 +1676,16 @@ impl Executor {
             | Kind::CreateReplica { .. }
             | Kind::OpenLocalStateful
             | Kind::OpenLocalPrimary => 2,
-            Kind::Retry | Kind::RetryReport | Kind::RetryServiceDescription => 1,
+            Kind::Retry
+            | Kind::RetryReport
+            | Kind::RetryServiceDescription
+            | Kind::CheckFmReplica(_) => 1,
             Kind::CompleteServiceDescription | Kind::GetLfum { .. } => 0,
             Kind::HostingRegistered | Kind::HostingRuntimeClosed | Kind::HostingHostClosed => 8,
             Kind::NodeDeactivate { .. } => 3,
             Kind::CheckNodeDeactivation => self.shared.settings.max_entities + 1,
             Kind::DoReconfiguration { .. }
-            | Kind::CompleteConfiguration
+            | Kind::CompleteConfiguration(_)
             | Kind::ActivateReply { .. }
             | Kind::DeactivateReply { .. }
             | Kind::CompleteStatus
@@ -1438,20 +1702,39 @@ impl Executor {
         if bytes.len() > settings.max_command_bytes {
             return Err(Failure::Capacity);
         }
-        let charge = bytes.len() + 256;
+        let charge = bytes.len() + SUBMISSION_OVERHEAD;
         if !view.accepting {
             return Err(Failure::Closed);
+        }
+        // Keep the reported closed lifetime stable until its metadata ACK
+        // commits. Unrelated FTs and read-only generation snapshots can run.
+        if !node_work
+            && !matches!(kind, Kind::GetLfum { .. } | Kind::CheckFmReplica(_))
+            && view.uploads.pending(&entity)
+        {
+            return Err(Failure::Capacity);
         }
         let new_entity = !node_work && !view.entities.contains_key(&entity);
         if new_entity
             && matches!(
                 kind,
+                Kind::ReportFault
+                    | Kind::CompleteCancelCatchup(_)
+                    | Kind::GetLsnReply { .. }
+                    | Kind::Activate { .. }
+                    | Kind::ActivateReply { .. }
+                    | Kind::Deactivate { .. }
+                    | Kind::DeactivateReply { .. }
+            )
+        {
+            return completed(view, Disposition::IgnoredStale);
+        }
+        if new_entity
+            && matches!(
+                kind,
                 Kind::AddReplica { .. }
-                    | Kind::GetLsn { .. }
                     | Kind::RemoveReplica { .. }
                     | Kind::DoReconfiguration { .. }
-                    | Kind::Deactivate { .. }
-                    | Kind::Activate { .. }
             )
         {
             return Err(Failure::Admission(
@@ -1502,6 +1785,10 @@ impl Executor {
     pub fn node_activation(&self) -> NodeActivationInfo {
         lock(&self.shared.view).node.activation
     }
+    pub fn fmm_node_activation(&self) -> Option<NodeActivationInfo> {
+        self.shared.fmm_source.as_ref()?;
+        Some(lock(&self.shared.view).node.fmm_activation)
+    }
     pub fn pending_node_deactivation(&self) -> Option<i64> {
         lock(&self.shared.view).node.pending_deactivation()
     }
@@ -1516,6 +1803,7 @@ impl Executor {
         if !view.accepting
             || !view.entities.is_empty()
             || view.activation_seeded
+            || view.uploads.get(Owner::Fmm).is_some()
             || view.generations_touched
             || view.stats.accepted != 0
         {
@@ -1565,12 +1853,7 @@ impl Executor {
     }
     /// Close only this executor, not the caller-owned shared store.
     pub async fn close(&self, budget: Duration) -> Result<Statistics> {
-        self.shared
-            .consumer_lifetime
-            .accepting
-            .store(false, Ordering::SeqCst);
-        lock(&self.shared.view).accepting = false;
-        self.shared.shutdown.notify_one();
+        self.stop_admission();
         let mut receiver = self.closed.clone();
         tokio::time::timeout(budget, async {
             loop {
@@ -1582,6 +1865,15 @@ impl Executor {
         })
         .await
         .map_err(|_| Failure::Unknown)?
+    }
+
+    fn stop_admission(&self) {
+        self.shared
+            .consumer_lifetime
+            .accepting
+            .store(false, Ordering::SeqCst);
+        lock(&self.shared.view).accepting = false;
+        self.shared.shutdown.notify_one();
     }
 }
 
@@ -1608,7 +1900,8 @@ async fn supervise(
                     // This internal channel is bounded by global outstanding count
                     // AND retained-byte admission, held through actual completion.
                     let (sender, receiver) = mpsc::unbounded_channel();
-                    workers.spawn(entity_worker(shared.clone(), receiver, store.clone(), admission.clone()));
+                    let initial = lock(&shared.view).entities[&work.entity].committed.clone();
+                    workers.spawn(entity_worker(shared.clone(), receiver, store.clone(), admission.clone(), initial));
                     sender
                 });
                 if worker.send(work).is_err() { return Err(Failure::Unknown); }
@@ -1635,6 +1928,7 @@ fn finish_node(shared: &Shared, work: Submission, admission: &Admission) {
     let mut admission = admission.clone();
     admission.fm_source = shared.fm_authority.source();
     admission.generation = view.generations.receive.clone();
+    admission.owner_ready |= view.uploads.get(Owner::Fm).is_some();
     let admission = &admission;
     // Work/byte/effect admission is already reserved. A fallible clock/counter/
     // codec preparation never publishes a partially advanced coordinator.
@@ -1657,24 +1951,42 @@ fn finish_node(shared: &Shared, work: Submission, admission: &Admission) {
         Ok(vec![])
     } else {
         match &work.kind {
-            Kind::HostingServiceTypeStatus => from_slice::<(ServiceType, u64, bool)>(&work.bytes)
+            Kind::MissingGetLsn { source, generation } => swap::inactive_get_lsn(
+                &work.bytes,
+                source,
+                generation,
+                None,
+                admission,
+                &view.peers,
+            )
+            .map(|reply| {
+                disposition = reply.disposition;
+                reply.effects
+            }),
+            Kind::HostingServiceTypeStatus => from_slice::<HostingTypeStatus>(&work.bytes)
                 .map_err(|_| Failure::Admission("invalid Hosting type status"))
-                .and_then(|(id, sequence, enabled)| {
-                    let previous = statuses.message_sequence();
-                    let result = statuses.consume(
-                        id,
-                        sequence,
-                        enabled,
-                        admission.owner_ready,
-                        shared.notification_clock.now_ticks(),
-                    )?;
-                    disposition = result;
-                    Ok(if statuses.message_sequence() != previous {
-                        vec![Effect::ServiceTypeStatusWork]
-                    } else {
-                        vec![]
-                    })
-                }),
+                .and_then(
+                    |HostingTypeStatus {
+                         id,
+                         sequence,
+                         enabled,
+                     }| {
+                        let previous = statuses.message_sequence();
+                        let result = statuses.consume(
+                            id,
+                            sequence,
+                            enabled,
+                            admission.owner_ready,
+                            shared.notification_clock.now_ticks(),
+                        )?;
+                        disposition = result;
+                        Ok(if statuses.message_sequence() != previous {
+                            vec![Effect::ServiceTypeStatusWork]
+                        } else {
+                            vec![]
+                        })
+                    },
+                ),
             Kind::CaptureServiceTypeStatus => statuses.capture().map(|body| {
                 body.map_or_else(Vec::new, |(enabled, body)| {
                     vec![Effect::ServiceTypeStatus {
@@ -1852,7 +2164,7 @@ fn finish_node(shared: &Shared, work: Submission, admission: &Admission) {
             for effect in effects {
                 view.effects.push_back(Dispatched {
                     operation: work.id,
-                    entity: [0; 16],
+                    entity: work.entity,
                     effect,
                 });
             }
@@ -1925,20 +2237,46 @@ fn transition(
                 .unit
                 .current,
         ),
-        Kind::Activate { .. } if peer.is_some() => Some(
-            from_slice::<Activate>(&work.bytes)
-                .map_err(decode_error)?
-                .configuration
-                .unit
-                .current,
-        ),
-        Kind::Deactivate { .. } if peer.is_some() => Some(
-            from_slice::<Deactivate>(&work.bytes)
-                .map_err(decode_error)?
-                .configuration
-                .unit
-                .current,
-        ),
+        Kind::Activate { source, generation } | Kind::Deactivate { source, generation } => {
+            peer::admit(source, generation, admission, peer)?;
+            if generation.number.older_than(&admission.generation) {
+                return Ok(Transition::ignored(Disposition::IgnoredStale));
+            }
+            let Some(current) = state else {
+                return Ok(Transition::ignored(Disposition::IgnoredStale));
+            };
+            let activate = matches!(work.kind, Kind::Activate { .. });
+            let body = if activate {
+                from_slice::<Activate>(&work.bytes)
+                    .map_err(decode_error)?
+                    .configuration
+            } else {
+                from_slice::<Deactivate>(&work.bytes)
+                    .map_err(decode_error)?
+                    .configuration
+            };
+            if body.unit.current.older_than(current.body.unit.current) {
+                return Ok(Transition::ignored(Disposition::IgnoredStale));
+            }
+            match current.phase {
+                Phase::Opening | Phase::Closing => {
+                    return Ok(Transition::ignored(Disposition::IgnoredPending));
+                }
+                Phase::Closed => {
+                    return reconfiguration::closed_configuration(
+                        current, source, body, admission, activate,
+                    );
+                }
+                Phase::Ready => {
+                    if body.replicas.0.iter().any(|r| {
+                        r.node == admission.local_node && r.instance < current.body.replica.instance
+                    }) {
+                        return Ok(Transition::ignored(Disposition::IgnoredStale));
+                    }
+                }
+            }
+            None
+        }
         Kind::GetLsn { .. } if peer.is_some() => Some(
             from_slice::<GetLsn>(&work.bytes)
                 .map_err(decode_error)?
@@ -1967,6 +2305,8 @@ fn transition(
         return swap::transition(work, state, admission, config, peers);
     }
     match &work.kind {
+        Kind::ClientFault(reply) => operations::client_fault(work, state, reply),
+        Kind::UpgradeReplica => upgrade::transition(work, state),
         Kind::GetLfum { .. } => Ok(Transition::ignored(Disposition::Applied)),
         #[cfg(feature = "qualification")]
         Kind::QualificationTerminate => panic!("explicit qualification worker termination"),
@@ -1979,7 +2319,7 @@ fn transition(
         | Kind::EndpointReply { .. }
         | Kind::Activate { .. }
         | Kind::ActivateReply { .. }
-        | Kind::CompleteConfiguration
+        | Kind::CompleteConfiguration(_)
         | Kind::RetryConfiguration => {
             reconfiguration::transition(work, state, admission, peers, peer)
         }
@@ -2002,6 +2342,7 @@ fn transition(
         | Kind::OpenLocalStateful
         | Kind::OpenLocalPrimary => {
             let body: AddInstance = from_slice(&work.bytes).map_err(decode_error)?;
+            let mut idle_retry = None;
             let peer_creation = match &work.kind {
                 Kind::CreateReplica {
                     source,
@@ -2015,6 +2356,11 @@ fn transition(
                     if state.is_some_and(|s| body.unit.current.older_than(s.body.unit.current)) {
                         return Ok(Transition::ignored(Disposition::IgnoredStale));
                     }
+                    if state.is_some_and(|s| matches!(s.phase, Phase::Opening | Phase::Closing)) {
+                        return Ok(Transition::ignored(Disposition::IgnoredPending));
+                    }
+                    idle_retry =
+                        state.and_then(|s| peer::idle_epoch_retry(s, &body, source, deactivation));
                     let retired_peer = state.is_some_and(|s| {
                         s.phase == Phase::Closed
                             && s.local_deleted
@@ -2030,15 +2376,19 @@ fn transition(
                         peer::lost_replica_replacement(s, &body, source, deactivation)
                     });
                     let retained_peer = state.is_some_and(|s| {
-                        matches!(s.phase, Phase::Opening | Phase::Ready)
-                            && s.peer_creation.as_ref().is_some_and(|p| {
-                                p.source == *source && p.deactivation == *deactivation
-                            })
-                            && body.unit == s.body.unit
+                        s.peer_creation
+                            .as_ref()
+                            .is_some_and(|p| p.source == *source && p.deactivation == *deactivation)
+                            && peer::same_create_unit(&body.unit, &s.body.unit)
                             && body.service == s.body.service
                             && body.replica.node == s.body.replica.node
-                            && body.replica.id == s.body.replica.id
-                            && body.replica.instance == s.body.replica.instance
+                            && ((s.phase == Phase::Closed
+                                && body.replica.instance <= s.body.replica.instance)
+                                || (body.replica.id == s.body.replica.id
+                                    && body.replica.instance == s.body.replica.instance)
+                                || (s.phase == Phase::Ready
+                                    && body.replica.id > s.body.replica.id
+                                    && body.replica.instance > s.body.replica.instance))
                             && body.replica.current_role == NativeReplicaRole::Idle
                     });
                     let fresh_idle = state.is_none()
@@ -2050,7 +2400,8 @@ fn transition(
                         && !body.unit.current.older_than(deactivation.epoch)
                         && deactivation.epoch.configuration & !0xffff_ffff
                             == body.unit.current.configuration & !0xffff_ffff;
-                    if !retired_peer
+                    if idle_retry.is_none()
+                        && !retired_peer
                         && !lost_primary
                         && !retained_peer
                         && !fresh_idle
@@ -2111,7 +2462,7 @@ fn transition(
             if body.service.stateful != local_stateful
                 || body.service.persisted
                 || body.service.group
-                || body.replica.current_role != role
+                || (body.replica.current_role != role && idle_retry != Some(peer::IdleRetry::Drop))
                 || body.replica.state != NativeReplicaState::InBuild
                 || !body.replica.up
                 || body.replica.id < 0
@@ -2124,8 +2475,13 @@ fn transition(
                     "not the admitted stateless InBuild package profile"
                 }));
             }
+            let rebuilding_secondary = idle_retry == Some(peer::IdleRetry::Drop)
+                && body.replica.current_role == NativeReplicaRole::Secondary
+                && body.replica.previous_role == NativeReplicaRole::Secondary
+                && body.unit.previous != Epoch::default();
             if local_stateful
-                && (body.replica.previous_role != NativeReplicaRole::None
+                && ((body.replica.previous_role != NativeReplicaRole::None
+                    && !rebuilding_secondary)
                     || body.service.partitions != 1
                     || !valid_stateful_sizes(&body.service)
                     || body.service.activation_mode
@@ -2153,50 +2509,61 @@ fn transition(
                     "initial Primary cannot inherit a previous configuration",
                 ));
             }
+            if let Some(origin) = &peer_creation {
+                if admission.fabric_upgrading {
+                    return Ok(Transition::ignored(Disposition::IgnoredNotReady));
+                }
+                if !admission.node_activated {
+                    return Ok(Transition {
+                        update: Update::None,
+                        effects: vec![Effect::PeerCreateReplicaReply {
+                            target: origin.source.clone(),
+                            body: Box::new(CreateReplicaReply {
+                                unit: body.unit.clone(),
+                                replica: body.replica.clone(),
+                                error: RA_NOT_READY,
+                            }),
+                        }],
+                        disposition: Disposition::Applied,
+                    });
+                }
+            }
             // Native locked-entity TCP admission precedes processor prechecks,
             // description updates and identity decisions. No receipt-time latch.
             let mut replacing_peer = false;
             if let Some(current) = state {
-                if peer_creation.is_some() && current.phase == Phase::Closed {
-                    // Native SendReplicaDroppedMessage suppresses a locally deleted replica.
+                if let Some(retry) = idle_retry {
+                    return Ok(match retry {
+                        peer::IdleRetry::Drop => {
+                            lifecycle::close_transition(current, CloseMode::Drop, work.id)
+                        }
+                        peer::IdleRetry::Reply => Transition {
+                            update: Update::None,
+                            effects: vec![peer::creation_reply(current, &current.body, 0)],
+                            disposition: Disposition::Applied,
+                        },
+                    });
+                }
+                if let Some(origin) = peer_creation
+                    .as_ref()
+                    .filter(|_| current.phase == Phase::Closed)
+                {
                     let mut service = body.service.clone();
                     if service.version == current.requested_version {
                         service.version = current.body.service.version.clone();
                     }
-                    if current.local_deleted
-                        && body.replica.id == current.body.replica.id
-                        && body.replica.instance == current.body.replica.instance
-                        && body.unit.current == current.body.unit.current
+                    if body.replica.instance <= current.body.replica.instance
+                        && body.unit.consistency == current.body.unit.consistency
                         && service == current.body.service
                     {
-                        return Ok(Transition::ignored(Disposition::IgnoredStale));
+                        return peer::closed_create_retry(current, &body, &origin.source);
                     }
-                    if current.local_deleted
-                        && body.replica.id < current.body.replica.id
-                        && body.replica.instance < current.body.replica.instance
-                        && body.unit.current == current.body.unit.current
-                        && service == current.body.service
-                    {
-                        let mut reply_body = body.clone();
-                        reply_body.unit = current.body.unit.clone();
-                        return Ok(Transition {
-                            update: Update::None,
-                            effects: vec![peer::creation_reply(
-                                current,
-                                &reply_body,
-                                lifecycle::STALE_REQUEST,
-                            )],
-                            disposition: Disposition::Applied,
-                        });
-                    }
-                    replacing_peer = peer_creation.as_ref().is_some_and(|origin| {
-                        peer::lost_replica_replacement(
-                            current,
-                            &body,
-                            &origin.source,
-                            &origin.deactivation,
-                        )
-                    }) || (current.local_deleted
+                    replacing_peer = peer::lost_replica_replacement(
+                        current,
+                        &body,
+                        &origin.source,
+                        &origin.deactivation,
+                    ) || (current.local_deleted
                         && current.fm_stage == FmStage::None
                         && current.close_token != 0
                         && current.runtime.is_none()
@@ -2262,10 +2629,37 @@ fn transition(
                     if body.replica.instance < current.body.replica.instance {
                         return Ok(Transition::ignored(Disposition::IgnoredStale));
                     }
-                    if peer_creation.is_some() {
+                    if let Some(origin) = &peer_creation {
+                        if current
+                            .reconfiguration
+                            .as_ref()
+                            .is_some_and(Reconfiguration::redirected_activation)
+                        {
+                            return Ok(Transition::ignored(Disposition::IgnoredStale));
+                        }
                         let mut requested_service = body.service.clone();
                         if requested_service.version == current.requested_version {
                             requested_service.version = current.body.service.version.clone();
+                        }
+                        if body.replica.id > current.body.replica.id
+                            && body.replica.instance > current.body.replica.instance
+                            && current.body.replica.current_role == NativeReplicaRole::Idle
+                            && current.reconfiguration.is_none()
+                            && current.swap.is_none()
+                            && peer::same_create_unit(&body.unit, &current.body.unit)
+                            && requested_service == current.body.service
+                            && current
+                                .peer_creation
+                                .as_ref()
+                                .is_some_and(|p| p.deactivation == origin.deactivation)
+                            && current.runtime.is_some()
+                            && current.usage.is_some()
+                        {
+                            return Ok(lifecycle::close_transition(
+                                current,
+                                CloseMode::Drop,
+                                work.id,
+                            ));
                         }
                         if requested_service != current.body.service
                             || body.replica.id != current.body.replica.id
@@ -2291,18 +2685,7 @@ fn transition(
             if !admission.node_activated {
                 return Ok(Transition {
                     update: Update::None,
-                    effects: vec![if let Some(peer) = &peer_creation {
-                        Effect::PeerCreateReplicaReply {
-                            target: peer.source.clone(),
-                            body: Box::new(CreateReplicaReply {
-                                unit: body.unit.clone(),
-                                replica: body.replica.clone(),
-                                error: RA_NOT_READY,
-                            }),
-                        }
-                    } else {
-                        reply(&body, RA_NOT_READY, fm_primary)
-                    }],
+                    effects: vec![reply(&body, RA_NOT_READY, fm_primary)],
                     disposition: Disposition::Applied,
                 });
             }
@@ -2325,6 +2708,7 @@ fn transition(
                     body: body.clone(),
                     requested_version: body.service.version.clone(),
                     fm_primary,
+                    recovered_secondary: None,
                     primary_deactivation: fm_primary.then_some((body.unit.current, 0)),
                     peer_creation,
                     remote_idles: vec![],
@@ -2338,6 +2722,8 @@ fn transition(
                     open_token: work.id,
                     retry_attempts: 0,
                     open_failures: 0,
+                    role_failures: 0,
+                    role_error: None,
                     usage: None,
                     last_retry_error: 0,
                     runtime: None,
@@ -2438,10 +2824,13 @@ fn transition(
     }
 }
 
-#[derive(Serialize)]
-struct Stored<'a> {
+const ENTITY_RECORD_TYPE: &str = "ra/entity/v1";
+const ENTITY_FORMAT: u32 = 2;
+
+#[derive(Serialize, Deserialize)]
+struct Stored<T> {
     format: u32,
-    body: &'a AddInstance,
+    body: T,
     phase: i64,
     open_token: u64,
     deleted: bool,
@@ -2450,6 +2839,16 @@ struct Stored<'a> {
     close_token: u64,
     fm_stage: i64,
 }
+fn entity_key(entity: EntityId) -> RecordId {
+    RecordId::new(
+        ENTITY_RECORD_TYPE,
+        entity
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>(),
+    )
+}
+
 async fn persist(
     store: &dyn KeyValueStore,
     shared: &Shared,
@@ -2458,14 +2857,9 @@ async fn persist(
     insert: bool,
 ) -> Result<()> {
     let value = to_vec(&Stored {
-        format: 2,
-        body: &state.body,
-        phase: match state.phase {
-            Phase::Opening => 0,
-            Phase::Ready => 1,
-            Phase::Closing => 2,
-            Phase::Closed => 3,
-        },
+        format: ENTITY_FORMAT,
+        body: state.body.as_ref(),
+        phase: state.phase as i64,
         open_token: state.open_token,
         deleted: state.local_deleted,
         cleanup_pending: state.cleanup_pending,
@@ -2475,13 +2869,7 @@ async fn persist(
     })
     .map_err(|_| Failure::Capacity)?;
     let record = Record {
-        key: RecordId::new(
-            "ra/entity/v1",
-            work.entity
-                .iter()
-                .map(|b| format!("{b:02x}"))
-                .collect::<String>(),
-        ),
+        key: entity_key(work.entity),
         value,
     };
     // Exactly one submit; uncertainty never resubmits/reopens a conflicting write.
@@ -2595,8 +2983,8 @@ async fn entity_worker(
     mut receiver: mpsc::UnboundedReceiver<Submission>,
     store: Arc<dyn KeyValueStore>,
     admission: Admission,
+    mut committed: Option<Arc<EntityState>>,
 ) {
-    let mut committed: Option<Arc<EntityState>> = None;
     while let Some(work) = receiver.recv().await {
         let binding = match &work.kind {
             Kind::CloseForNodeDeactivation => from_slice::<i64>(&work.bytes)
@@ -2619,12 +3007,21 @@ async fn entity_worker(
             _ => Ok(true),
         };
         let bound = binding == Ok(true);
-        let mut outcome = if bound {
+        let mut outcome = if let Kind::CheckFmReplica(job) = &work.kind {
+            job.process(&shared, &work, committed.as_deref())
+        } else if bound {
             let view = lock(&shared.view);
             let mut effective_admission = admission.clone();
+            effective_admission.fabric_upgrading |= view.upgrades.fabric_closing();
             effective_admission.fm_source = shared.fm_authority.source();
             effective_admission.node_activated = view.node.activation.activated;
+            effective_admission.owner_ready |= view.uploads.get(Owner::Fm).is_some();
             effective_admission.generation = view.generations.receive.clone();
+            if work.entity == FM_SERVICE_ID
+                && matches!(work.kind, Kind::RetryReport | Kind::ReplicaUpReply { .. })
+            {
+                effective_admission.owner_ready = view.uploads.get(Owner::Fmm).is_some();
+            }
             match shared.admit_fm_work(&work.kind, &view) {
                 Err(error) => Err(error),
                 Ok(Some(FmAdmission::Stale)) => Ok(Transition::ignored(Disposition::IgnoredStale)),
@@ -2634,11 +3031,20 @@ async fn entity_worker(
                     &effective_admission,
                     &shared.config,
                     &view.peers,
-                ),
+                )
+                .map(|mut proposal| {
+                    view.upgrades.select_creation_version(&mut proposal);
+                    proposal
+                }),
             }
         } else {
             binding.map(|_| Transition::ignored(Disposition::IgnoredStale))
         };
+        if let Ok(proposal) = &mut outcome {
+            if let Err(error) = reporting::role_transition(&work, proposal, &shared.config) {
+                outcome = Err(error);
+            }
+        }
         let service_changed = matches!(work.kind, Kind::UpdateServiceForNode { .. })
             && outcome
                 .as_ref()
@@ -2728,6 +3134,11 @@ async fn entity_worker(
                             }
                         }
                         assert!(effects.len() <= work.reserved_effects);
+                        view.reporting.publish(
+                            &state,
+                            &effects,
+                            shared.notification_clock.now_ticks(),
+                        );
                         committed = Some(Arc::new(state));
                         view.entities.get_mut(&work.entity).unwrap().committed = committed.clone();
                     }
@@ -2793,6 +3204,23 @@ async fn entity_worker(
         view.stats.queued_bytes -= work.charge;
         view.reserved_effects -= work.reserved_effects;
         view.stats.effects = view.effects.len();
+        if let Kind::ReplicaUpReply {
+            initial: true,
+            generation,
+            ..
+        } = &work.kind
+        {
+            let open = view.accepting;
+            let upload = view
+                .uploads
+                .slot_mut(generation.owner())
+                .as_mut()
+                .expect("accepted upload reply");
+            if let Some(joined) = upload.finish(work.entity, result, open) {
+                work.result.send_replace(Status::Complete(joined));
+            }
+            continue;
+        }
         drop(view);
         work.result.send_replace(Status::Complete(result));
     }

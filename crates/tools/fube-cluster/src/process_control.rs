@@ -11,6 +11,11 @@ pub(crate) const NODE_CONTROL_LIMIT: usize = 256;
 pub(crate) enum NodeControl {
     // Empty struct variants enforce deny_unknown_fields even for fieldless commands.
     Admit {},
+    AdmitSqliteRa {},
+    ResumeSqliteRa {},
+    PrepareRecoveredHosting {},
+    LaunchRecoveredApp {},
+    PublishRecoveredProfile { app_pid: u32, runtime_id: String },
     Stop {},
     DialPeer { slot: usize, address: SocketAddr },
     ReplaceHost { replica: i64, instance: i64 },

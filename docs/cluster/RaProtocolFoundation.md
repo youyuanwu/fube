@@ -139,7 +139,18 @@ keeps proposed state private. Durable creation/Ready/close/tombstone updates com
 under record type `ra/entity/v1` and a lowercase hex native-GUID ID. Format 2
 stores the full selected body, phase, deletion/cleanup, tokens/mode and FM stage;
 registration and retry counters remain volatile. It is an internal envelope,
-not native disk migration, a durable outbox or a restart loader.
+not native disk migration or a durable outbox. The separate
+[R5a loader](RustRaPort.md#r5a-local-store-load-and-fixups) consumes format 2,
+[persisted destination format 3](RustRaPort.md#r7c-persisted-idle-and-secondary-rebuild),
+[persisted Primary format 4](RustRaPort.md#r7e-persisted-primary-idle-build),
+[persisted membership format 5](RustRaPort.md#r7g-persisted-secondary-admission)
+and [unconfirmed peer history format 6](RustRaPort.md#r7k-unequal-deactivation-histories)
+for startup reporting without restoring the running executor. On a
+[bound SQLite restart](RustRaPort.md#r5b-bound-restart-and-node-incarnation)
+the node incarnation commits before FT fixups, not as part of an FT or
+native wire message. The [stateless child handoff](RustRaPort.md#r5d-reserved-stateless-rejoin)
+is the only path that seeds a replacement executor from that snapshot. It
+retains the closed instance and deletion fence, not live runtime authority.
 Accepted RAP Open replies/opening host-down select persistent Update;
 registration retry/adoption (including terminal lookup failure) is memory-only
 as selected by native source. Requested version, usage and the node ledger are

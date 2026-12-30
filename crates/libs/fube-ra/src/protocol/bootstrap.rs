@@ -25,7 +25,8 @@
 //! (`Common/FabricSerializationHelper.h:4516-4545,4877-4919`).
 //!
 //! Factories follow `Reliability/Failover/common/RSMessage.cpp:32-33` and
-//! `RSMessage.h:245-253`: recipient FM=11 for NodeUp, RS=13 (not RA=12) for
+//! `RSMessage.h:245-253`: NodeUp targets FM=11 (rewritten to FMM=10 for
+//! master delivery). The recipient is RS=13 (not RA=12) for
 //! NodeUpAck; both default high priority. FM's correlated reply attaches the
 //! actual GenerationHeader (`Reliability/Failover/fm/FailoverManager.cpp:1150-1153`).
 //! Node incarnation/session and correlation belong to the authenticated
@@ -38,9 +39,9 @@
 //! These are pinned schema codecs, not native execution/interoperability proof.
 
 use super::{
-    codec_error, from_slice, reliability_message, unique, ApplicationId, ApplicationVersion,
-    GenerationHeader, NativeUpgradeType, NativeUriHostType, NativeUriType, PackageId, Rollout,
-    Scalar, VersionInstance, FM_ACTOR, GENERATION_HEADER,
+    codec_error, from_slice, owner_actor, reliability_message, unique, ApplicationId,
+    ApplicationVersion, GenerationHeader, NativeUpgradeType, NativeUriHostType, NativeUriType,
+    Owner, PackageId, Rollout, Scalar, VersionInstance, GENERATION_HEADER,
 };
 use fubst::serde::{from_slice_with_budget, CountedStrings, ObjectArray};
 use furpc::{
@@ -329,7 +330,11 @@ impl NodeUpAck {
 }
 
 pub fn node_up_message(body: &NodeUp) -> Result<Message> {
-    let message = reliability_message(body, "NodeUp", FM_ACTOR, true, None)?;
+    node_up_message_for(body, Owner::Fm)
+}
+
+pub fn node_up_message_for(body: &NodeUp, owner: Owner) -> Result<Message> {
+    let message = reliability_message(body, "NodeUp", owner_actor(owner), true, None)?;
     check_envelope(&message)?;
     Ok(message)
 }
@@ -389,7 +394,11 @@ fn allocation_budget() -> impl FnMut(usize) -> fubst::Result<()> {
 /// Decode with a 64 KiB body / 4 KiB header / 16 header envelope and a 256 KiB
 /// codec allocation budget. Does not perform profile/session admission.
 pub fn decode_node_up(message: &Message) -> Result<NodeUp> {
-    decode_node_up_with_budget(message, &mut allocation_budget())
+    decode_node_up_for(message, Owner::Fm)
+}
+
+pub fn decode_node_up_for(message: &Message, owner: Owner) -> Result<NodeUp> {
+    decode_node_up_for_with_budget(message, owner, &mut allocation_budget())
 }
 
 /// Same envelope bounds; caller owns reservations for all decoded headers/body.
@@ -399,7 +408,15 @@ pub fn decode_node_up_with_budget(
     message: &Message,
     reserve: &mut impl FnMut(usize) -> fubst::Result<()>,
 ) -> Result<NodeUp> {
-    check_bootstrap_factory(message, "NodeUp", FM_ACTOR, reserve)?;
+    decode_node_up_for_with_budget(message, Owner::Fm, reserve)
+}
+
+fn decode_node_up_for_with_budget(
+    message: &Message,
+    owner: Owner,
+    reserve: &mut impl FnMut(usize) -> fubst::Result<()>,
+) -> Result<NodeUp> {
+    check_bootstrap_factory(message, "NodeUp", owner_actor(owner), reserve)?;
     let bytes: Vec<_> = message.body().segments().flatten().copied().collect();
     from_slice_with_budget(&bytes, reserve).map_err(codec_error)
 }

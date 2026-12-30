@@ -110,22 +110,32 @@ impl Sender {
         self.client.get_mut().called
     }
 
-    pub(super) async fn send<T: Serialize + Send>(
+    pub(super) async fn send<T: Serialize + Send>(&mut self, request: Request<T>) -> Result<()> {
+        self.send_with(request, FubstEncoder::<T>::default()).await
+    }
+
+    pub(super) async fn send_with<E: furpc::Encoder + Send>(
         &mut self,
-        mut request: Request<T>,
-    ) -> Result<()> {
+        mut request: Request<E::Item>,
+        encoder: E,
+    ) -> Result<()>
+    where
+        E::Item: Send,
+    {
         self.client.get_mut().called = false;
+        if matches!(self.link.session.role(), Role::Fm | Role::Fmm) {
+            let (generation, duplicate) = super::fm_generation(request.headers())?;
+            if duplicate || generation.for_fm_replica != self.link.session.role().is_master() {
+                return Err("wrong manager generation for typed request".into());
+            }
+        }
         self.link.seal_headers(request.headers_mut())?;
         if !self.link.is_live() {
             return Err(err(Error::Closed));
         }
         outbound_headers(self.link.session.role(), request.headers(), false).map_err(err)?;
         self.client
-            .send(
-                request,
-                FubstEncoder::<T>::default(),
-                self.until.unwrap_or_else(deadline),
-            )
+            .send(request, encoder, self.until.unwrap_or_else(deadline))
             .await
             .map(|_| ())
             .map_err(err)
@@ -191,6 +201,8 @@ pub(super) fn decode_message<T>(message: &Message, decode: Decode<T>) -> Result<
 
 #[derive(Clone)]
 pub(in crate::control) enum Call {
+    Operation(Box<super::operations::Operation>),
+    ManagerReport(Box<super::ManagerReport>),
     Fm(fm_intake::Incoming),
     Report(FmReport),
     Peer(peer_intake::Incoming),
@@ -210,6 +222,13 @@ fn node(headers: &Headers, src: &mut DecodeBuf<'_>) -> std::result::Result<Call,
         .map_err(CodecError::invalid_payload)?
         .action;
     match action.as_str() {
+        "NodeUpgradeRequest"
+        | "CancelApplicationUpgradeRequest"
+        | "NodeFabricUpgradeRequest"
+        | "CancelFabricUpgradeRequest"
+        | "PartitionNotificationReply"
+        | "ServiceBusy" => super::operations::operation(headers, src, &action)
+            .map(|op| Call::Operation(Box::new(op))),
         "GenerationUpdate" => peer_intake::Payload::decode_parts(headers, src, "GenerationUpdate")
             .map(Call::GenerationUpdate),
         "ChangeConfigurationReply" => {
@@ -220,11 +239,43 @@ fn node(headers: &Headers, src: &mut DecodeBuf<'_>) -> std::result::Result<Call,
     }
 }
 
+fn master_node(
+    headers: &Headers,
+    src: &mut DecodeBuf<'_>,
+) -> std::result::Result<Call, CodecError> {
+    let props = Properties::from_headers(headers).map_err(CodecError::invalid_payload)?;
+    if props.action != "GenerationUpdate" {
+        return node(headers, src);
+    }
+    if !src.is_empty() {
+        return Err(CodecError::invalid_payload(
+            "FMM GenerationUpdate must be bodyless",
+        ));
+    }
+    Ok(Call::GenerationUpdate(
+        peer_intake::Payload::empty_generation_update(headers),
+    ))
+}
+
 fn peer(headers: &Headers, src: &mut DecodeBuf<'_>) -> std::result::Result<Call, CodecError> {
     peer_intake::Incoming::decode_parts(headers, src).map(|(_, call)| Call::Peer(call))
 }
 
 fn fm(headers: &Headers, src: &mut DecodeBuf<'_>) -> std::result::Result<Call, CodecError> {
+    let action = Properties::from_headers(headers)
+        .map_err(CodecError::invalid_payload)?
+        .action;
+    if matches!(
+        action.as_str(),
+        "NodeUpgradeReply"
+            | "CancelApplicationUpgradeReply"
+            | "NodeFabricUpgradeReply"
+            | "CancelFabricUpgradeReply"
+            | "PartitionNotification"
+    ) {
+        return super::operations::report(headers, src, &action)
+            .map(|op| Call::ManagerReport(Box::new(op)));
+    }
     FmReport::decode_parts(headers, src).map(Call::Report)
 }
 
@@ -283,8 +334,9 @@ impl OneWaySlot {
             )?;
             let decode = match self.role {
                 Role::Node => node,
+                Role::NodeToFmm => master_node,
                 Role::Peer => peer,
-                Role::Fm => fm,
+                Role::Fm | Role::Fmm => fm,
             };
             let decoder = IntakeDecoder {
                 headers: self.request.headers().clone(),
@@ -348,7 +400,7 @@ pub(super) fn discard(
         | "CreateReplicaReply" => body!(AddInstanceReply),
         "DoReconfiguration" => body!(DoReconfiguration),
         "DoReconfigurationReply" => body!(ConfigurationReply),
-        "ChangeConfiguration" => body!(Configuration),
+        "ChangeConfiguration" | "DatalossReport" => body!(Configuration),
         "ChangeConfigurationReply" => body!(FailoverUnitReply),
         "Activate" => body!(Activate),
         "ActivateReply" => body!(ActivateReply),
@@ -367,6 +419,15 @@ pub(super) fn discard(
         "GenerationUpdateReject" => body!(GenerationNumber),
         "NodeUp" => body!(NodeUp),
         "NodeUpAck" => body!(NodeUpAck),
+        "NodeUpgradeRequest" | "CancelApplicationUpgradeRequest" => body!(UpgradeDescription),
+        "NodeUpgradeReply" | "CancelApplicationUpgradeReply" => body!(NodeUpgradeReply),
+        "NodeFabricUpgradeRequest" | "CancelFabricUpgradeRequest" => {
+            body!(FabricUpgradeSpecification)
+        }
+        "NodeFabricUpgradeReply" | "CancelFabricUpgradeReply" => body!(NodeFabricUpgradeReply),
+        "PartitionNotification" => body!(PartitionNotification),
+        "PartitionNotificationReply" => body!(ServiceTypeUpdateReply),
+        "ServiceBusy" if src.is_empty() => Ok(()),
         "CreateReplica" => body!(CreateReplica),
         "RemoveInstance" | "DeleteReplica" => body!(RemoveInstance),
         "ReplicaUp" | "ReplicaUpReply" => body!(ReplicaUp),

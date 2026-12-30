@@ -6,6 +6,16 @@ pub struct NodeActivationInfo {
     pub activated: bool,
     pub sequence: i64,
 }
+impl NodeActivationInfo {
+    pub(super) fn activate(&mut self, sequence: i64) -> bool {
+        if sequence < self.sequence || (sequence == self.sequence && !self.activated) {
+            return false;
+        }
+        self.activated = true;
+        self.sequence = sequence;
+        true
+    }
+}
 #[derive(Clone)]
 struct Deactivation {
     sequence: i64,
@@ -24,6 +34,7 @@ struct ServiceUpdate {
 #[derive(Clone)]
 pub(super) struct Coordinator {
     pub activation: NodeActivationInfo,
+    pub fmm_activation: NodeActivationInfo,
     deactivation: Option<Deactivation>,
     updates: BTreeMap<u64, ServiceUpdate>,
 }
@@ -34,23 +45,34 @@ impl Default for Coordinator {
 }
 impl Coordinator {
     pub fn new(activated: bool) -> Self {
+        let activation = NodeActivationInfo {
+            activated,
+            sequence: -1,
+        };
         Self {
-            activation: NodeActivationInfo {
-                activated,
-                sequence: -1,
-            },
+            activation,
+            fmm_activation: activation,
             deactivation: None,
             updates: BTreeMap::new(),
         }
     }
+    pub fn node_up_ack(&mut self, owner: Owner, info: NodeActivationInfo) {
+        // An FM activation advances both domains, but never grants FMM readiness.
+        if owner == Owner::Fm {
+            self.activation = info;
+            if info.activated {
+                self.fmm_activation.activate(info.sequence);
+            }
+        } else if info.activated {
+            self.fmm_activation.activate(info.sequence);
+        } else if info.sequence >= self.fmm_activation.sequence {
+            self.fmm_activation = info;
+        }
+    }
+
     pub fn activate(&mut self, request: &NodeActivationRequest) -> Vec<Effect> {
-        if request.sequence > self.activation.sequence
-            || (request.sequence == self.activation.sequence && self.activation.activated)
-        {
-            self.activation = NodeActivationInfo {
-                activated: true,
-                sequence: request.sequence,
-            };
+        self.fmm_activation.activate(request.sequence);
+        if self.activation.activate(request.sequence) {
             self.deactivation = None;
         }
         vec![Effect::NodeActivateReply(NodeActivationReply {

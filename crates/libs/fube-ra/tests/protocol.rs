@@ -17,6 +17,28 @@ fn generation_owner(high: u64, low: u64) -> [u8; 16] {
 }
 
 #[test]
+fn only_closed_get_lsn_success_may_omit_the_deactivation_scope() {
+    let mut reply = GetLsnReply::default();
+    for (error, state) in [
+        (0, NativeReplicaState::Ready),
+        (GET_LSN_NOT_FOUND, NativeReplicaState::Dropped),
+        (0, NativeReplicaState::Dropped),
+    ] {
+        reply.replica.error = error;
+        reply.replica.replica.state = state;
+        let base = to_vec(&reply.replica).unwrap();
+        let wire = to_vec(&reply).unwrap();
+        if error == 0 && state == NativeReplicaState::Dropped {
+            assert_eq!(wire, base);
+        } else {
+            assert_ne!(wire, base);
+            assert!(from_slice::<GetLsnReply>(&base).is_err());
+        }
+        assert_eq!(from_slice::<GetLsnReply>(&wire).unwrap(), reply);
+    }
+}
+
+#[test]
 fn change_configuration_preserves_native_configuration_and_unit_reply_schemas() {
     use fubst::serde::ObjectArray;
     let request = support::rich_request();
@@ -485,6 +507,56 @@ fn peer_creation_rejects_bad_headers_shapes_and_every_proper_prefix() {
         });
         assert!(decode_create_replica(&malformed).is_err());
     }
+}
+
+#[test]
+fn fmm_generation_uses_the_header_for_ra_and_the_actor_for_manager_delivery() {
+    let header = support::rich_generation(true);
+    let mut message = fmm_generation_update_message(&header).unwrap();
+    assert_eq!(message.properties().unwrap().actor, RA_ACTOR);
+    assert!(bytes(&message).is_empty());
+    assert_eq!(decode_fmm_generation_update(&message).unwrap(), header);
+    assert!(decode_generation_update(&message).is_err());
+    edit_body(&mut message, |value| {
+        value.extend(to_vec(&GenerationUpdate::default()).unwrap());
+    });
+    assert!(decode_fmm_generation_update(&message).is_err());
+    let rejected = generation_update_reject_message_for(&header.number, Owner::Fmm).unwrap();
+    assert_eq!(rejected.properties().unwrap().actor, FMM_ACTOR);
+    assert_eq!(
+        decode_generation_update_reject_for(&rejected, Owner::Fmm).unwrap(),
+        header.number
+    );
+    assert!(decode_generation_update_reject(&rejected).is_err());
+    let upload = LfumUpload {
+        generation: header.number.clone(),
+        any_replica_found: true,
+        ..LfumUpload::default()
+    };
+    let request = lfum_upload_message_for(&upload, Owner::Fmm).unwrap();
+    assert_eq!(request.properties().unwrap().actor, FMM_ACTOR);
+    assert_eq!(
+        bytes(&request),
+        bytes(&lfum_upload_message(&upload).unwrap())
+    );
+    assert_eq!(
+        decode_lfum_upload_for(&request, Owner::Fmm).unwrap(),
+        upload
+    );
+    assert!(decode_lfum_upload(&request).is_err());
+    let reply = lfum_upload_reply_message_for(&header, Owner::Fmm).unwrap();
+    assert!(bytes(&reply).is_empty());
+    assert_eq!(
+        decode_lfum_upload_reply_for(&reply, Owner::Fmm).unwrap(),
+        header
+    );
+    assert!(decode_lfum_upload_reply(&reply).is_err());
+    let fm = support::rich_generation(false);
+    assert!(fmm_generation_update_message(&fm).is_err());
+    assert!(lfum_upload_reply_message_for(&fm, Owner::Fmm).is_err());
+    assert!(
+        decode_lfum_upload_reply_for(&lfum_upload_reply_message(&fm).unwrap(), Owner::Fmm).is_err()
+    );
 }
 
 #[test]

@@ -33,8 +33,10 @@ const RETRY: Duration = Duration::from_secs(15);
 
 mod rap_client;
 mod rap_intake;
+mod restart;
 use rap_client::RapClient;
 use rap_intake::Incoming;
+pub use restart::{VolatileStartup, VolatileStartup as StatelessStartup};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -164,6 +166,10 @@ enum Work {
     GetLsn(Arc<GetLsn>, NodeInstance, GenerationHeader),
     GetLsnReply(Arc<GetLsnReply>, NodeInstance, GenerationHeader),
     ReplicaStatus(ra::ConfigurationCompletion),
+    CancelledCatchup(
+        ra::ConfigurationCompletion,
+        fube_ra::protocol::NativeInterfaceName,
+    ),
     Endpoint(Arc<AddInstance>),
     EndpointAck(Arc<AddInstanceReply>, NodeInstance, GenerationHeader),
     Reconfigure(
@@ -176,7 +182,10 @@ enum Work {
     Deactivated(Arc<DeactivateReply>, NodeInstance, GenerationHeader),
     Activate(Arc<Activate>, NodeInstance, GenerationHeader),
     Activated(Arc<ActivateReply>, NodeInstance, GenerationHeader),
-    Configured(ra::ConfigurationCompletion),
+    Configured(
+        ra::ConfigurationCompletion,
+        fube_ra::protocol::NativeInterfaceName,
+    ),
     RetryConfiguration(PartitionId),
     BuildIdle(PartitionId),
     Built(ra::BuildCompletion),
@@ -187,6 +196,7 @@ enum Work {
     PeerReply(Arc<CreateReplicaReply>, NodeInstance, GenerationHeader),
     Status(ServiceType, u64, bool),
     Load(Box<ReportLoad>),
+    Fault(Box<ra::ProxyFault>),
     Description(Box<ra::ServiceDescriptionCompletion>),
     Add(Arc<AddInstance>, NodeInstance, GenerationHeader),
     StatefulOpen(Arc<AddInstance>),
@@ -446,6 +456,7 @@ mod disposal_body {
 }
 struct DisposalWitness {
     proof: InstanceDisposal,
+    close_token: u64,
     applied: bool,
     released: bool,
 }
@@ -527,7 +538,7 @@ impl Node {
     }
 
     pub fn new_with_fm_authority(
-        mut activation: Activation,
+        activation: Activation,
         store: Arc<dyn KeyValueStore>,
         admission: ra::Admission,
         mut settings: ra::Settings,
@@ -542,20 +553,34 @@ impl Node {
         {
             return Err(Error::Unsupported);
         }
+        Self::limit_settings(&mut settings, activation.profile());
+        let ra = ra::Executor::new_with_fm_authority(
+            store,
+            admission.clone(),
+            settings,
+            authority.clone(),
+        )?;
+        Self::from_executor(activation, ra, admission, authority)
+    }
+
+    fn limit_settings(settings: &mut ra::Settings, profile: h::local::Profile) {
         settings.max_entities = 1;
         settings.allow_active_replica_delete = matches!(
-            activation.profile(),
+            profile,
             h::local::Profile::VolatileStatefulExternalFm { .. }
         );
         settings.max_command_bytes = settings.max_command_bytes.min(BODY);
         settings.max_effects = settings.max_effects.min(SLOTS);
         settings.max_registration_lookups = settings.max_registration_lookups.min(SLOTS);
-        let ra = Arc::new(ra::Executor::new_with_fm_authority(
-            store,
-            admission.clone(),
-            settings,
-            authority.clone(),
-        )?);
+    }
+
+    fn from_executor(
+        mut activation: Activation,
+        ra: ra::Executor,
+        admission: ra::Admission,
+        authority: Arc<dyn ra::FmAuthority>,
+    ) -> Result<Self> {
+        let ra = Arc::new(ra);
         let live = Arc::new(AtomicBool::new(true));
         activation.bind_consumer(Arc::new(Gate {
             live: live.clone(),
@@ -1169,6 +1194,7 @@ impl Node {
                             .is_none_or(|process| process.exit_observed)))
                 || (!admitted_retry
                     && ((!lost_host
+                        && !current.accepts_secondary_rebuild(base, source, &body.deactivation)
                         && self.host_predecessors.is_empty()
                         && self.instance_disposal().is_none())
                         || !self.quiescent()
@@ -1283,6 +1309,9 @@ impl Node {
             return Err(Error::Unsupported);
         }
         Ok(self.ra.with_generation_state(apply)?)
+    }
+    pub(crate) fn executor(&self) -> &ra::Executor {
+        &self.ra
     }
     pub fn process_generation_proposal(
         &self,
@@ -1411,12 +1440,21 @@ impl Node {
         let snapshot = self.ra.snapshot(witness.proof.body.unit.id.guid.0);
         let state = snapshot.committed?;
         let old = &witness.proof.body;
+        // A closed peer can commit a newer CC on GetLSN/Deactivate. Keep
+        // the original disposal receipt, never reissue it for the new epoch.
+        let mut expected = old.unit.clone();
+        if old.service.stateful
+            && state.close_token == witness.close_token
+            && !state.body.unit.current.older_than(old.unit.current)
+        {
+            expected.current = state.body.unit.current;
+        }
         if snapshot.fenced
             || state.phase != ra::Phase::Closed
             || (!state.local_deleted
                 && (!self.activation.session_status().ok().flatten()?.connected
                     || self.activation.process_status()?.exit_observed))
-            || state.body.unit != old.unit
+            || state.body.unit != expected
             || state.body.service != old.service
             || state.body.replica.node != old.replica.node
             || state.body.replica.id != old.replica.id
@@ -1716,13 +1754,20 @@ impl Node {
         source: &NodeInstance,
         generation: &GenerationHeader,
     ) -> Result<u64> {
-        if !self.ra.is_peer(source)
+        if !(self.peer_profile() || self.fm_primary_profile())
+            || !self.ra.is_peer(source)
             || generation.for_fm_replica
+            || self
+                .selected
+                .as_ref()
+                .is_some_and(|b| b.unit.id != body.unit.id)
             || self
                 .ra
                 .snapshot(body.unit.id.guid.0)
                 .committed
-                .is_none_or(|s| s.swap.is_none() && s.reconfiguration.is_none())
+                .is_some_and(|s| {
+                    s.phase == ra::Phase::Ready && s.swap.is_none() && s.reconfiguration.is_none()
+                })
         {
             return Err(Error::Unsupported);
         }
@@ -1823,18 +1868,7 @@ impl Node {
         source: &NodeInstance,
         generation: &GenerationHeader,
     ) -> Result<u64> {
-        let swapping = self
-            .ra
-            .snapshot(body.configuration.unit.id.guid.0)
-            .committed
-            .is_some_and(|s| s.swap.is_some());
-        if (!swapping && !self.peer_profile())
-            || !self.ra.is_peer(source)
-            || generation.for_fm_replica
-        {
-            return Err(Error::Unsupported);
-        }
-        self.admit_configuration(&body.configuration)?;
+        self.admit_peer_configuration(&body.configuration, source, generation, &body)?;
         self.enqueue(Work::Activate(
             Arc::new(body),
             source.clone(),
@@ -1847,23 +1881,47 @@ impl Node {
         source: &NodeInstance,
         generation: &GenerationHeader,
     ) -> Result<u64> {
-        if (!self.peer_profile()
-            && !self
-                .ra
-                .snapshot(body.configuration.unit.id.guid.0)
-                .committed
-                .is_some_and(|s| s.swap.is_some()))
-            || !self.ra.is_peer(source)
-            || generation.for_fm_replica
-        {
-            return Err(Error::Unsupported);
-        }
-        self.admit_configuration(&body.configuration)?;
+        self.admit_peer_configuration(&body.configuration, source, generation, &body)?;
         self.enqueue(Work::Deactivate(
             Arc::new(body),
             source.clone(),
             generation.clone(),
         ))
+    }
+    fn admit_peer_configuration(
+        &self,
+        config: &Configuration,
+        source: &NodeInstance,
+        generation: &GenerationHeader,
+        body: &impl Serialize,
+    ) -> Result<()> {
+        let current = self.ra.snapshot(config.unit.id.guid.0).committed;
+        let inactive = current
+            .as_ref()
+            .is_none_or(|s| s.phase == ra::Phase::Closed);
+        if (!self.peer_profile()
+            && !(inactive && self.fm_primary_profile())
+            && !current.as_ref().is_some_and(|s| s.swap.is_some()))
+            || !self.ra.is_peer(source)
+            || generation.for_fm_replica
+        {
+            return Err(Error::Unsupported);
+        }
+        if inactive {
+            if !self.ra.consumer_lifetime().is_accepting()
+                || self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|b| b.unit.id != config.unit.id)
+                || !(1..=ra::MAX_CONFIGURATION_REPLICAS).contains(&config.replicas.0.len())
+                || to_vec(body).map_err(|_| Error::Protocol)?.len() > ADD_BODY
+            {
+                return Err(Error::Unsupported);
+            }
+        } else {
+            self.admit_configuration(config)?;
+        }
+        Ok(())
     }
     pub fn deactivate_reply_from_peer(
         &mut self,
@@ -2269,6 +2327,13 @@ impl Node {
                 generation: generation.clone(),
             },
             Work::ReplicaStatus(body) => ra::Command::CompleteStatus(Box::new(body.clone())),
+            Work::CancelledCatchup(body, interface) | Work::Configured(body, interface) => {
+                ra::Command::CompleteRole {
+                    body: Box::new(body.clone()),
+                    cancel: matches!(work, Work::CancelledCatchup(..)),
+                    interface: *interface,
+                }
+            }
             Work::Endpoint(body) => ra::Command::ProxyEndpoint(Box::new((**body).clone())),
             Work::EndpointAck(body, source, generation) => ra::Command::EndpointReply {
                 body: Box::new((**body).clone()),
@@ -2301,7 +2366,6 @@ impl Node {
                 source: source.clone(),
                 generation: generation.clone(),
             },
-            Work::Configured(body) => ra::Command::CompleteConfiguration(Box::new(body.clone())),
             Work::RetryConfiguration(unit) => ra::Command::RetryConfiguration(unit.clone()),
             Work::BuildIdle(unit) => ra::Command::BuildRemoteIdle(unit.clone()),
             Work::Built(event) => ra::Command::CompleteBuild(Box::new(event.clone())),
@@ -2337,6 +2401,7 @@ impl Node {
                 enabled: *enabled,
             },
             Work::Load(body) => ra::Command::ReportLoad(body.clone()),
+            Work::Fault(body) => ra::Command::ReportFault(body.clone()),
             Work::Description(body) => ra::Command::CompleteServiceDescription(body.clone()),
             Work::StatefulOpen(body) => ra::Command::OpenLocalStateful(Box::new((**body).clone())),
             Work::PrimaryOpen(body) => ra::Command::OpenLocalPrimary(Box::new((**body).clone())),
@@ -2494,7 +2559,7 @@ impl Node {
         match front.ticket.as_ref().unwrap().observation() {
             ra::TicketObservation::OwnerLost => return Err(Error::OwnerLost),
             ra::TicketObservation::Status(ra::Status::Complete(result)) => {
-                // Rejected native control owns no acquired registration offer.
+                // Rejected native control and faults own no registration offer.
                 // Surface failure without stranding unrelated cleanup callbacks.
                 if let Err(error) = &result {
                     if (front.work.native_control()
@@ -2504,7 +2569,8 @@ impl Node {
                         ))
                         || matches!(
                             front.work,
-                            Work::PeerIdle(..)
+                            Work::Fault(..)
+                                | Work::PeerIdle(..)
                                 | Work::PeerCreate(..)
                                 | Work::PeerReply(..)
                                 | Work::BuildIdle(..)
@@ -2772,10 +2838,7 @@ impl Node {
                     let unit = body.unit.id.clone();
                     if matches!(state.phase, ra::Phase::Opening | ra::Phase::Closing) {
                         self.retry(unit)?;
-                    } else if state
-                        .swap
-                        .as_ref()
-                        .is_some_and(|s| s.stage != ra::SwapStage::Complete)
+                    } else if state.swap.as_ref().is_some_and(|s| s.stage.retry_pending())
                         || state.reconfiguration.as_ref().is_some_and(|config| {
                             config.request.unit.current == state.body.unit.current
                                 && config.stage != ra::ConfigurationStage::Complete
@@ -3185,6 +3248,7 @@ impl Node {
             | ra::Effect::BuildIdle { registration, .. }
             | ra::Effect::RemoveIdle { registration, .. }
             | ra::Effect::QueryReplicaStatus { registration, .. }
+            | ra::Effect::CancelCatchupReplicaSet { registration, .. }
             | ra::Effect::AcknowledgeEndpoint { registration, .. } => {
                 let Some(lease) = self.activation.host_lease() else {
                     self.effects.pop_front();
@@ -3276,6 +3340,7 @@ impl Node {
             }
             ra::Effect::Reply(_)
             | ra::Effect::ChangeConfiguration(_)
+            | ra::Effect::DataLossReport(_)
             | ra::Effect::DoReconfigurationReply(_)
             | ra::Effect::PeerActivate { .. }
             | ra::Effect::PeerActivateReply { .. }
@@ -3378,7 +3443,7 @@ impl Node {
         {
             return Err(Error::Protocol);
         }
-        let work = proxy.into_work()?;
+        let work = proxy.into_work(registration.acquisition)?;
         // The original runtime replies only after disposal/final release.
         // Failed Open and successful Close keep separate Applied lineage.
         let closed = matches!(&work, Work::Closed(event) if event.error == 0
@@ -3414,6 +3479,7 @@ impl Node {
                     .find(|use_| use_.lookup == lookup && use_.paired)
                     .and_then(|use_| use_.owner.as_ref())
                     .map(|owner| DisposalWitness {
+                        close_token: state.close_token,
                         proof: InstanceDisposal {
                             body: (*state.body).clone(),
                             host: registration.host.clone(),
@@ -4196,18 +4262,19 @@ mod ingress_tests {
     }
 
     #[tokio::test]
-    async fn adapter_suppresses_obsolete_change_configuration_without_losing_next_reply() {
+    async fn adapter_suppresses_obsolete_configuration_reports_without_losing_next_reply() {
         let (sender, fm) = links(false).await;
         let (mut node, store) = control_node(sender.generation().number).await;
         let mut adapter = Adapter::default();
         node.receipts.extend([
             local_response(1, ra::Effect::ChangeConfiguration(Box::default())),
+            local_response(2, ra::Effect::DataLossReport(Box::default())),
             local_response(
-                2,
+                3,
                 ra::Effect::NodeActivateReply(NodeActivationReply { sequence: 4 }),
             ),
         ]);
-        for _ in 0..2 {
+        for _ in 0..3 {
             adapter.advance(&mut node, Some(&sender)).await.unwrap();
         }
         let incoming = fm
@@ -4219,6 +4286,486 @@ mod ingress_tests {
         assert!(adapter.replies().is_empty());
         sender.close().await.unwrap();
         fm.close().await.unwrap();
+        close_control_node(node, store).await;
+    }
+
+    async fn submit_control(node: &Node, command: ra::Command) -> Vec<ra::Dispatched> {
+        node.ra
+            .submit(command)
+            .unwrap()
+            .wait(Duration::from_secs(3))
+            .await
+            .unwrap();
+        node.ra.take_effects()
+    }
+
+    async fn pending_secondary(
+        node: &Node,
+        header: &GenerationHeader,
+        new: &NodeInstance,
+    ) -> Configuration {
+        let old = NodeInstance {
+            id: [3; 16],
+            instance: 30,
+        };
+        node.bind_peers(vec![old.clone(), new.clone()]).unwrap();
+        let submit = |command| submit_control(node, command);
+        let mut idle = AddInstance::default();
+        idle.unit.id.guid.0 = [1; 16];
+        idle.unit.consistency.id = idle.unit.id.clone();
+        idle.unit.target = 3;
+        idle.unit.minimum = 2;
+        idle.unit.current.configuration = 0x1_0000_0001;
+        idle.service.stateful = true;
+        idle.service.partitions = 1;
+        idle.service.target = 3;
+        idle.service.minimum = 2;
+        idle.replica.id = 10;
+        idle.replica.instance = 20;
+        idle.replica.version = idle.service.version.clone();
+        idle.replica.current_role = NativeReplicaRole::Idle;
+        idle.replica.state = NativeReplicaState::InBuild;
+        let history = ReplicaDeactivationInfo {
+            epoch: idle.unit.current,
+            catchup_lsn: 0,
+        };
+        let opened = submit(ra::Command::CreateReplica {
+            source: old.clone(),
+            generation: header.clone(),
+            body: Box::new(CreateReplica::new(idle.clone(), history.clone())),
+        })
+        .await;
+        let ra::Effect::Open { token, lookup, .. } = opened[0].effect else {
+            panic!()
+        };
+        submit(ra::Command::Registered(Box::new(
+            ra::RegistrationCompletion {
+                unit: idle.unit.id.clone(),
+                token,
+                lookup,
+                registration: ra::RuntimeRegistration {
+                    acquisition: lookup,
+                    host: "host".into(),
+                    runtime: "runtime".into(),
+                    code_package: "Code".into(),
+                    service_type: idle.service.service_type.clone(),
+                },
+                usage_acquired: true,
+                ..Default::default()
+            },
+        )))
+        .await;
+        idle.replica.replication_endpoint = "localhost:5010".into();
+        submit(ra::Command::CompleteOpen(Box::new(ra::OpenCompletion {
+            unit: idle.unit.clone(),
+            replica: idle.replica.clone(),
+            error: 0,
+            flags: NativeProxyFlags::NONE,
+            detail: Default::default(),
+        })))
+        .await;
+        let member = |node, id, previous_role, current_role| Replica {
+            node,
+            id,
+            instance: id + 10,
+            previous_role,
+            current_role,
+            version: VersionInstance::default(),
+            replication_endpoint: format!("localhost:50{id}"),
+            ..Default::default()
+        };
+        use NativeReplicaRole::{Idle, Primary, Secondary};
+        let mut config = Configuration {
+            unit: idle.unit,
+            service: idle.service,
+            replicas: ObjectArray(vec![
+                member(old.clone(), 11, Primary, Primary),
+                member(idle.replica.node, 10, Idle, Secondary),
+                member(new.clone(), 12, Secondary, Secondary),
+            ]),
+        };
+        config.unit.previous = config.unit.current;
+        config.unit.current.configuration += 1;
+        submit(ra::Command::Activate {
+            source: old,
+            generation: header.clone(),
+            body: Box::new(Activate {
+                configuration: config.clone(),
+                deactivation: history,
+            }),
+        })
+        .await;
+        config
+    }
+
+    async fn failover_intent(
+        node: &Node,
+        header: &GenerationHeader,
+        target: &NodeInstance,
+    ) -> Configuration {
+        let mut config = pending_secondary(node, header, target).await;
+        submit_control(
+            node,
+            ra::Command::CompleteConfiguration(Box::new(ra::ConfigurationCompletion {
+                unit: config.unit.clone(),
+                local: config.replicas.0[1].clone(),
+                replicas: config.replicas.clone(),
+                flags: NativeProxyFlags::NONE,
+                error: 0,
+            })),
+        )
+        .await;
+        config.unit.previous = config.unit.current;
+        config.unit.current.configuration += 0x1_0000_0001;
+        for r in &mut config.replicas.0 {
+            r.previous_role = r.current_role;
+        }
+        config.replicas.0[0].up = false;
+        config.replicas.0[0].state = NativeReplicaState::Dropped;
+        config.replicas.0[0].current_role = NativeReplicaRole::None;
+        config.replicas.0[1].current_role = NativeReplicaRole::Primary;
+        config
+    }
+
+    fn failover_request(header: &GenerationHeader, configuration: Configuration) -> ra::Command {
+        ra::Command::DoReconfiguration {
+            source: NodeInstance::default(),
+            generation: header.clone(),
+            origin: ra::ReconfigurationOrigin::Fm,
+            body: Box::new(DoReconfiguration {
+                configuration,
+                phase0_duration: i64::MAX,
+            }),
+        }
+    }
+
+    #[tokio::test]
+    async fn same_epoch_secondary_loss_retires_queued_get_lsn_before_peer_send() {
+        let (sender, peer) = links(true).await;
+        let header = sender.generation();
+        let target = sender.remote().clone();
+        let (mut node, store) = control_node(header.number.clone()).await;
+        let mut config = failover_intent(&node, &header, &target).await;
+        let actions = submit_control(&node, failover_request(&header, config.clone())).await;
+        assert!(
+            matches!(&actions[1].effect, ra::Effect::PeerGetLsn { target: t, .. } if *t == target)
+        );
+        let mut adapter = Adapter::default();
+        node.receipts
+            .push_back(local_response(1, actions[1].effect.clone()));
+        node.receipts.push_back(local_response(
+            2,
+            ra::Effect::PeerCreateReplicaReply {
+                target: target.clone(),
+                body: Box::new(CreateReplicaReply {
+                    error: -1,
+                    ..Default::default()
+                }),
+            },
+        ));
+        adapter.capture(&mut node);
+        config.replicas.0[2].up = false;
+        let refreshed = submit_control(&node, failover_request(&header, config)).await;
+        assert!(matches!(
+            refreshed.as_slice(),
+            [ra::Dispatched {
+                effect: ra::Effect::QueryReplicaStatus { .. },
+                ..
+            }]
+        ));
+        for _ in 0..2 {
+            adapter
+                .advance_with_peer(&mut node, None, Some(&sender), Some(&target))
+                .await
+                .unwrap();
+        }
+        let frame = peer
+            .receive(crate::control::wire::deadline())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.action().unwrap(), "CreateReplicaReply");
+        assert!(adapter.peer_replies().is_empty());
+        sender.close().await.unwrap();
+        peer.close().await.unwrap();
+        close_control_node(node, store).await;
+    }
+
+    #[tokio::test]
+    async fn data_loss_report_retries_over_the_link_but_a_new_version_retires_queued_work() {
+        let (sender, fm) = links(false).await;
+        let header = sender.generation();
+        let (mut node, store) = control_node(header.number.clone()).await;
+        let mut config = failover_intent(
+            &node,
+            &header,
+            &NodeInstance {
+                id: [7; 16],
+                instance: 70,
+            },
+        )
+        .await;
+        config.replicas.0[2].up = false;
+        config.replicas.0[2].current_role = NativeReplicaRole::None;
+        config.replicas.0[2].state = NativeReplicaState::Dropped;
+        let actions = submit_control(&node, failover_request(&header, config.clone())).await;
+        let ra::Effect::QueryReplicaStatus { body, .. } = &actions[0].effect else {
+            panic!("expected phase 1")
+        };
+        let mut local = body.replica.clone();
+        local.first_lsn = 1;
+        local.last_lsn = 8;
+        let mut command = ra::Command::CompleteStatus(Box::new(ra::ConfigurationCompletion {
+            unit: config.unit.clone(),
+            local,
+            replicas: ObjectArray(vec![]),
+            flags: NativeProxyFlags::NONE,
+            error: 0,
+        }));
+        let mut adapter = Adapter::default();
+        for attempt in 0..3 {
+            let [dispatch]: [ra::Dispatched; 1] =
+                submit_control(&node, command).await.try_into().unwrap();
+            assert!(matches!(dispatch.effect, ra::Effect::DataLossReport(_)));
+            node.receipts.push_back(EffectReceipt {
+                dispatch,
+                disposition: LocalDisposition::LocalResponse,
+            });
+            adapter.capture(&mut node);
+            if attempt == 2 {
+                config.unit.current.data_loss += 1;
+                let resumed =
+                    submit_control(&node, failover_request(&header, config.clone())).await;
+                assert!(matches!(
+                    resumed[0].effect,
+                    ra::Effect::QueryReplicaStatus { .. }
+                ));
+            }
+            adapter.advance(&mut node, Some(&sender)).await.unwrap();
+            assert!(adapter.replies().is_empty());
+            if attempt < 2 {
+                let frame = fm
+                    .receive(crate::control::wire::deadline())
+                    .await
+                    .unwrap()
+                    .unwrap();
+                let (report, owner) = decode_data_loss_report(&frame.message).unwrap();
+                assert_eq!(owner, Owner::Fm);
+                assert_eq!(report.unit, config.unit);
+                assert_eq!(report.replicas.0.len(), 1);
+                assert_eq!(report.replicas.0[0].last_lsn, 8);
+            }
+            command = ra::Command::RetryConfiguration(config.unit.id.clone());
+        }
+        node.receipts.push_back(local_response(
+            10,
+            ra::Effect::NodeActivateReply(NodeActivationReply { sequence: 9 }),
+        ));
+        adapter.advance(&mut node, Some(&sender)).await.unwrap();
+        let frame = fm
+            .receive(crate::control::wire::deadline())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(frame.action().unwrap(), "NodeActivateReply");
+        sender.close().await.unwrap();
+        fm.close().await.unwrap();
+        close_control_node(node, store).await;
+    }
+
+    #[tokio::test]
+    async fn redirected_activation_only_sends_the_committed_coordinators_reply() {
+        use NativeReplicaRole::{Primary, Secondary};
+        let (sender, peer) = links(true).await;
+        let header = sender.generation();
+        let (mut node, store) = control_node(header.number.clone()).await;
+        let new = sender.remote().clone();
+        let mut config = pending_secondary(&node, &header, &new).await;
+        let old = config.replicas.0[0].node.clone();
+        let submit = |command| submit_control(&node, command);
+        let activate = |source, configuration, deactivation| ra::Command::Activate {
+            source,
+            generation: header.clone(),
+            body: Box::new(Activate {
+                configuration,
+                deactivation,
+            }),
+        };
+        config.unit.current.configuration += 0x1_0000_0001;
+        submit(ra::Command::GetLsn {
+            source: new.clone(),
+            generation: header.clone(),
+            body: Box::new(GetLsn {
+                unit: config.unit.clone(),
+                service: config.service.clone(),
+                replica: config.replicas.0[1].clone(),
+            }),
+        })
+        .await;
+        config.replicas.0[0].current_role = Secondary;
+        config.replicas.0[2].current_role = Primary;
+        let epoch = config.unit.current;
+        let update = submit(activate(
+            new.clone(),
+            config,
+            ReplicaDeactivationInfo {
+                epoch,
+                catchup_lsn: 8,
+            },
+        ))
+        .await;
+        let ra::Effect::UpdateConfiguration {
+            body, local, flags, ..
+        } = &update[0].effect
+        else {
+            panic!("missing RAP retry")
+        };
+        let reply = submit(ra::Command::CompleteConfiguration(Box::new(
+            ra::ConfigurationCompletion {
+                unit: body.unit.clone(),
+                local: *local.clone(),
+                replicas: body.replicas.clone(),
+                flags: *flags,
+                error: 0,
+            },
+        )))
+        .await;
+        let ra::Effect::PeerActivateReply { target, body } = &reply[0].effect else {
+            panic!("missing activation reply")
+        };
+        assert_eq!(target, &new);
+        node.receipts.push_back(local_response(
+            1,
+            ra::Effect::PeerActivateReply {
+                target: old,
+                body: body.clone(),
+            },
+        ));
+        node.receipts
+            .push_back(local_response(2, reply[0].effect.clone()));
+        let mut adapter = Adapter::default();
+        for _ in 0..2 {
+            adapter
+                .advance_with_peer(&mut node, None, Some(&sender), Some(&new))
+                .await
+                .unwrap();
+        }
+        assert!(adapter.peer_replies().is_empty());
+        let frame = peer
+            .receive(crate::control::wire::deadline())
+            .await
+            .unwrap()
+            .unwrap();
+        let (ack, generation) = decode_activate_reply(&frame.message).unwrap();
+        assert_eq!(generation, header);
+        assert_eq!(ack.unit.current, epoch);
+        assert_eq!(ack.replica.current_role, Secondary);
+        sender.close().await.unwrap();
+        peer.close().await.unwrap();
+        close_control_node(node, store).await;
+    }
+
+    #[tokio::test]
+    async fn closed_peer_configuration_replies_revalidate_epoch_but_echo_the_requested_instance() {
+        let (sender, peer) = links(true).await;
+        let header = sender.generation();
+        let (mut node, store) = control_node(header.number.clone()).await;
+        node.bind_peer(sender.remote().clone()).unwrap();
+        let mut old = AddInstance::default();
+        old.unit.id.guid.0 = [1; 16];
+        old.unit.consistency.id = old.unit.id.clone();
+        old.service.stateful = true;
+        old.service.partitions = 1;
+        old.service.target = 1;
+        old.service.minimum = 1;
+        old.replica.id = 10;
+        old.replica.instance = 20;
+        let wait = Duration::from_secs(3);
+        node.ra
+            .submit(ra::Command::DeleteReplica {
+                body: Box::new(DeleteReplica::new(old.clone(), false)),
+                source: NodeInstance::default(),
+                generation: header.clone(),
+            })
+            .unwrap()
+            .wait(wait)
+            .await
+            .unwrap();
+        node.ra.take_effects();
+        let mut adapter = Adapter::default();
+        old.unit.target = 1;
+        old.unit.minimum = 1;
+        old.replica.instance -= 1;
+        for (epoch, activate) in [(11, true), (11, false), (12, true), (12, false)] {
+            old.unit.current.configuration = epoch;
+            let configuration = Configuration {
+                unit: old.unit.clone(),
+                service: old.service.clone(),
+                replicas: ObjectArray(vec![
+                    Replica {
+                        node: sender.remote().clone(),
+                        id: 30,
+                        instance: 40,
+                        current_role: NativeReplicaRole::Primary,
+                        ..Default::default()
+                    },
+                    old.replica.clone(),
+                ]),
+            };
+            let command = if activate {
+                ra::Command::Activate {
+                    source: sender.remote().clone(),
+                    generation: header.clone(),
+                    body: Box::new(Activate {
+                        configuration,
+                        deactivation: Default::default(),
+                    }),
+                }
+            } else {
+                ra::Command::Deactivate {
+                    source: sender.remote().clone(),
+                    generation: header.clone(),
+                    body: Box::new(Deactivate {
+                        configuration,
+                        force: false,
+                        deactivation: Default::default(),
+                    }),
+                }
+            };
+            node.ra.submit(command).unwrap().wait(wait).await.unwrap();
+            node.drive().unwrap();
+        }
+        adapter.capture(&mut node);
+        assert_eq!(adapter.peer_replies().len(), 4);
+        for _ in 0..4 {
+            adapter
+                .advance_with_peer(&mut node, None, Some(&sender), Some(sender.remote()))
+                .await
+                .unwrap();
+        }
+        assert!(adapter.peer_replies().is_empty());
+        for decode in [decode_activate_reply, decode_deactivate_reply] {
+            let frame = peer
+                .receive(crate::control::wire::deadline())
+                .await
+                .unwrap()
+                .unwrap();
+            let (reply, generation) = decode(&frame.message).unwrap();
+            assert_eq!(generation, header);
+            assert_eq!(reply.unit.current.configuration, 12);
+            assert_eq!(reply.replica, old.replica);
+        }
+        assert_eq!(
+            node.snapshot([1; 16])
+                .committed
+                .unwrap()
+                .body
+                .replica
+                .instance,
+            20
+        );
+        sender.close().await.unwrap();
+        peer.close().await.unwrap();
         close_control_node(node, store).await;
     }
 

@@ -238,6 +238,218 @@ owner loss still prevents a clean handoff. The
 external termination, stateless recreation, Primary/Secondary data rebuild,
 repeated explicit restart, unchanged survivors and stale evidence.
 
+**SQLite RA restart (library only).** With an embedded FM and either
+`ServiceProfile::Stateless` or `ServiceProfile::StatefulSingleton`,
+use `Cluster::start_with_ra_store()` instead of `start()` to give each
+original RA a private SQLite store. After explicit stop or kill and
+`node_down(node)`, `prepare_ra_restart(node)` rechecks both process groups
+and the FM's committed receipt before reserving a fresh incarnation and
+loading the [startup model](../../../docs/cluster/RustRaPort.md#r5c-supervisor-fenced-startup-preparation).
+This is not a dry run: it writes the reservation and FT fixups. Repeating
+the call observes the same operation. The returned model is read-only;
+no NodeUp is sent, and the old Node stays Down. Before transfer, use
+`abandon_ra_restart(node, &reserved)` with the exact `local_node()` value
+to discard the preparation. The next reservation will be newer.
+
+After preparation, call `restart_node_infrastructure(node)` or submit the
+library `restart-node` command with a new operation ID. A new child claims
+the reserved incarnation and the original database once. It must reconcile
+the [exact initial inventory](../../../docs/cluster/RustRaPort.md#r5d-reserved-stateless-rejoin)
+before starting Hosting. Both profiles refuse the fresh-empty shortcut
+and the combined `restart_node` operation. For stateless services, use a
+separate `rebuild_replica` request to create a replacement instance.
+
+For a [volatile singleton](../../../docs/cluster/RustRaPort.md#r5i-volatile-singleton-inventory),
+the database contains replica metadata, **not application data**. After
+losing the sole Primary, the Node can rejoin but its replica stays absent.
+Neither `create_partition` nor `rebuild_replica` can restore that service
+without a surviving copy.
+
+**Configured replica restart.** For exactly three embedded
+`ServiceProfile::Stateful { target: 3, minimum: 2 }` Nodes, `start_with_ra_store()`
+also supports rejoining a failed [Secondary](../../../docs/cluster/RustRaPort.md#r5k-configured-secondary-rejoin-and-rebuild)
+or [Primary](../../../docs/cluster/RustRaPort.md#r5m-configured-primary-loss). Both survivors must remain live.
+
+1. After `node_down`, save the exact `node_failures[].predecessor`, call
+   `reconfigure_partition` with it and wait for completion. If the Primary
+   failed, this must promote a surviving Secondary before preparation.
+2. Call `prepare_ra_restart` and then `restart_node_infrastructure` on
+   the failed placement. The new Node reconciles the historical drop and
+   connects to both survivors. Its replica is still **absent**.
+3. Submit `rebuild_replica` with the saved predecessor and the rejoined
+   placement. Wait for completion before treating it as a voting Secondary.
+
+The promoted Primary stays in charge. Rebuilding the former Primary does
+not transfer the writer back. The combined `restart_node` shortcut and
+spare destinations are not supported by this SQLite path.
+
+If [a survivor app exits after preparation](../../../docs/cluster/RustRaPort.md#r5ai-survivor-loss-before-restart-handoff),
+its live Node session is not enough to permit handoff. Before transfer
+admission, `abandon_ra_restart` can retire the exact unpublished reservation.
+After admission, a failed command stays `unknown` and the reservation
+cannot be reused, even if the replacement never launched.
+
+If [a survivor exits during recovered startup](../../../docs/cluster/RustRaPort.md#r5aj-survivor-loss-before-recovered-hosting-release),
+the supervisor checks both survivors before preparing Hosting, launching
+the replacement app and [publishing its profile](../../../docs/cluster/RustRaPort.md#r5ak-survivor-loss-before-recovered-profile-publication).
+It checks again [before FM admits the published profile](../../../docs/cluster/RustRaPort.md#r5al-survivor-loss-before-recovered-profile-admission).
+A failed check stops the replacement Node. `profile.json` can remain on
+disk even though no peer routes changed and rebuild is blocked. After
+launch, the supervisor must have observed the live replacement app and
+both process groups must stop before `refence_ra_restart` can fence that
+attempt. Re-fencing does not replace the missing survivor or authorize
+another restart.
+
+After profile admission the supervisor checks both survivor apps
+[before each peer update](../../../docs/cluster/RustRaPort.md#r5am-survivor-loss-before-peer-updates),
+[before accepting its receipt](../../../docs/cluster/RustRaPort.md#r5an-survivor-loss-before-peer-receipt-acceptance)
+and [while confirming the connection](../../../docs/cluster/RustRaPort.md#r5ao-survivor-loss-during-peer-connection-confirmation).
+If either app has exited, the replacement stops. An update can remain
+pending even when the survivor has installed its listener. After
+`DialPeer`, even two connection receipts do not prove a successful rejoin.
+Do not resend an update or start a rebuild. The restart stays `unknown`: neither
+`node_down` nor `refence_ra_restart` can complete this interrupted rejoin
+with a missing survivor.
+
+If [a survivor app exits after rejoin](../../../docs/cluster/RustRaPort.md#r5ap-survivor-loss-before-explicit-rebuild),
+the completed restart stays `complete`, but `rebuild_replica` is refused
+even if FM still shows both survivors as `Running`. The rejoined Node
+stays live without a replica. No build was admitted, so there is no
+operation to cancel or restart attempt to re-fence.
+
+If a survivor app exits [during Idle copy](../../../docs/cluster/RustRaPort.md#r5aq-survivor-loss-during-idle-copy),
+[before FM accepts the build reply](../../../docs/cluster/RustRaPort.md#r5ar-survivor-loss-before-build-reply-acceptance)
+or [after acceptance but before membership admission](../../../docs/cluster/RustRaPort.md#r5as-survivor-loss-after-ready-idle-acceptance),
+the admitted rebuild becomes `unknown` when the loss is observed. The
+completed restart stays `complete`. FM retains an already accepted Ready
+Idle and its replication endpoint, but the Idle is not a voter. Do not
+report the destination down or cancel the build on the basis of a
+survivor loss.
+
+If a survivor app exits [after FM commits admission but before it sends
+`DoReconfiguration`](../../../docs/cluster/RustRaPort.md#r5at-survivor-loss-before-admission-send),
+FM keeps the committed epoch but withholds the queued request. Both the
+configuration and rebuild are `unknown`. The catalog's proposed Secondary
+role is not proof that the destination left its Ready Idle role.
+
+After the Primary receives `DoReconfiguration`, both original survivor
+apps must remain live through [catch-up](../../../docs/cluster/RustRaPort.md#r5au-survivor-loss-during-admission-catch-up),
+[deactivation](../../../docs/cluster/RustRaPort.md#r5av-survivor-loss-during-admission-deactivation),
+[activation](../../../docs/cluster/RustRaPort.md#r5aw-survivor-loss-during-admission-activation),
+the [final runtime update](../../../docs/cluster/RustRaPort.md#r5ax-survivor-loss-during-the-final-runtime-update)
+and [FM reply acceptance](../../../docs/cluster/RustRaPort.md#r5ay-survivor-loss-before-admission-reply-acceptance).
+If either exits, the rebuild and configuration become `unknown` without
+rolling back the epoch or cancelling work already running on the Nodes.
+The destination may show local `Complete` while FM still records a Ready
+Idle. Even a successful late reply cannot admit it. Do not use the
+destination-down retry path: it requires both original survivors.
+
+If the [rejoined Node exits before rebuild](../../../docs/cluster/RustRaPort.md#r5o-loss-after-rejoin-before-rebuild),
+call `node_down` for that incarnation, then repeat step 2 with a new
+operation ID. Do not repeat `reconfigure_partition` or use
+`refence_ra_restart` for a completed rejoin. Step 3 still needs the
+original failed replica, not a replica ID reserved by an absent Node.
+
+If the rejoined Node dies in step 3 **before membership admission starts**,
+call `node_down` and save **this Idle's** predecessor. This covers loss
+[during copy](../../../docs/cluster/RustRaPort.md#r5s-node-loss-during-idle-copy),
+[with the build reply in flight](../../../docs/cluster/RustRaPort.md#r5t-node-loss-before-build-reply-acceptance)
+and [after FM accepts the Ready Idle](../../../docs/cluster/RustRaPort.md#r5u-ready-idle-loss-before-admission). Submit
+`cancel_rebuild("cancel-copy", "build")`, where `"build"` is the pending
+rebuild operation ID. Wait for `"cancel-copy"` to complete. Then repeat
+steps 2 and 3 with new operation IDs and the Idle's predecessor. There
+is no new membership removal or `delete_cancelled_repair` on the dead
+Node. This requires both survivors and a known pending rebuild. A Ready
+Idle does not vote. Once FM starts `DoReconfiguration`, this cancellation
+path no longer applies.
+
+If the destination dies [after FM starts admission but before first delivery](../../../docs/cluster/RustRaPort.md#r5aa-destination-loss-before-first-admission-delivery),
+[during catch-up](../../../docs/cluster/RustRaPort.md#r5y-destination-loss-during-admission-catch-up),
+[during deactivation](../../../docs/cluster/RustRaPort.md#r5z-destination-loss-during-deactivation),
+[before committing Activate](../../../docs/cluster/RustRaPort.md#r5x-destination-loss-before-activate-commits),
+[while applying Activate](../../../docs/cluster/RustRaPort.md#r5w-destination-loss-during-activation)
+or [after activation during step 3](../../../docs/cluster/RustRaPort.md#r5v-destination-loss-after-activation),
+call `node_down` and save that incarnation's predecessor. Keep calling
+`drive()` until `configuration.reply` contains the Primary's successful
+reply for the pending admission epoch. The retry marks only the failed
+destination down. If it arrives first or [during catch-up installation](../../../docs/cluster/RustRaPort.md#r5ab-destination-loss-before-catch-up-installation),
+the Primary also requests cleanup of any unadopted Idle session.
+[Cleanup can still be pending after survivor activation](../../../docs/cluster/RustRaPort.md#r5ac-idle-cleanup-after-survivor-activation).
+For a [failed cleanup](../../../docs/cluster/RustRaPort.md#r5ad-failed-idle-cleanup-after-survivor-activation),
+check the matching `retained_work.remote_idles[].removal` on the Primary.
+A nonzero `result` is the last failed attempt; keep driving the same admission.
+If cleanup succeeded but the [final update failed](../../../docs/cluster/RustRaPort.md#r5ae-failed-final-update-after-idle-cleanup),
+`retained_work.local_replica.configuration` stays in `End` with a nonzero
+`error`. The Primary retries only that update.
+If the [final reply is lost](../../../docs/cluster/RustRaPort.md#r5af-lost-final-down-admission-reply),
+keep driving the pending admission. The Primary replays its committed
+reply without repeating cleanup. Wait for FM to accept it before removal.
+During catch-up, both quorums still require both survivors.
+The surviving Secondary must still acknowledge deactivation and activation,
+and the Primary must finish its runtime update. The original rebuild stays
+`unknown`: the reply confirms membership history, not a live replica.
+Use the saved predecessor to explicitly remove the down Secondary with
+`reconfigure_partition`, wait for completion, then repeat steps 2 and 3.
+If the [removal reply is lost](../../../docs/cluster/RustRaPort.md#r5ag-lost-explicit-removal-reply),
+keep driving the same removal operation. Two current members do not prove
+completion. Wait for FM to accept the replay before preparing restart.
+If [a survivor drops during removal](../../../docs/cluster/RustRaPort.md#r5ah-survivor-loss-during-explicit-removal),
+the operation becomes `unknown`. A delayed success reply cannot authorize
+rejoin, even if the survivor's Node is still connected.
+If SQLite still holds the earlier Idle epoch, keep that record intact.
+The supervisor verifies the intervening admission and removal before
+allowing the next rejoin.
+
+If the [rebuilt Secondary fails after step 3 completes](../../../docs/cluster/RustRaPort.md#r5p-loss-of-a-rebuilt-secondary),
+call `node_down` and repeat all three steps with new operation IDs. Save
+the **new** predecessor for this failure. The previous replica no longer
+identifies the member to remove or rebuild.
+
+If the [Primary fails after step 3 completes](../../../docs/cluster/RustRaPort.md#r5q-primary-loss-after-rebuild),
+the rebuilt Secondary can be promoted or remain the other voter. Use
+the failed Primary's predecessor for all three steps. Both survivors
+must match the latest completed membership and stay available.
+
+For [another Primary loss after restoration](../../../docs/cluster/RustRaPort.md#r5r-repeated-primary-loss),
+wait for the first rebuild to complete, then start a new cycle with
+the current writer's `node_down` and fresh operation IDs. The former
+writer is eligible for promotion as a rebuilt Secondary, not by virtue
+of having been Primary.
+
+If a wait is interrupted, repeat the **same** command or drive the original
+operation using `wait_operation` or `drive`. For the direct API, repeat
+the same infrastructure call. The supervisor retains one transfer and
+reports a frozen snapshot with `ra_restart` while other controls are fenced.
+An `unknown` outcome after transfer admission does not authorize another
+launch. Use `shutdown()` to drain owners. See [interrupted handoff](../../../docs/cluster/RustRaPort.md#r5e-interrupted-stateless-handoff).
+
+For a replacement child that exited **before FM profile admission** or
+[during configured Secondary peer rebinding](../../../docs/cluster/RustRaPort.md#r5l-interrupted-secondary-peer-rebinding), retain the
+`NodeInstance` from `cluster.prepare_ra_restart(node).await?.local_node().clone()` and call
+`cluster.refence_ra_restart(node, &failed).await` under the same supervisor.
+This [explicit fence](../../../docs/cluster/RustRaPort.md#r5f-re-fencing-a-failed-replacement-child)
+does not kill the child or restart it. Only after it succeeds can you
+prepare a higher incarnation, submit a new restart operation, then explicitly
+rebuild using the original replica predecessor.
+
+For an [interrupted former-Primary rejoin](../../../docs/cluster/RustRaPort.md#r5n-interrupted-former-primary-rejoin),
+keep the promoted writer and the original `node_failures[].predecessor`.
+Do not repeat promotion. If the child committed deletion but its reply
+was lost, the next Node completes an empty upload before peer rebinding.
+Neither an empty upload nor rejoining recreates the replica.
+
+During rebinding the two survivors may have accepted different Node
+incarnations. The supervisor checks each route separately. A missing
+acknowledgement for an issued peer update blocks re-fencing; if the
+original receipt arrives later, repeat the fence, not the launch.
+
+[Hosting preparation and app launch](../../../docs/cluster/RustRaPort.md#r5h-loss-before-live-app-observation)
+are separate. The supervisor can re-fence a child that was still waiting
+for app launch permission. Once it attempts to send permission, it must
+have observed the registered app live and must verify that both process
+groups have stopped. A crash in between blocks replacement, even if the
+app left metadata on disk.
+
 The [transient quorum regression](src/tests/quorum.rs) pauses both Secondary
 application processes in a 3/2 replica set, verifies that an admitted write cannot
 commit, then resumes the original processes and checks request completion and

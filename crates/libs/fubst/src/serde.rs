@@ -15,7 +15,7 @@
 //! are not borrowed from the UTF-16/native input.
 //!
 //! Native pointers, tags, scopes and versioned suffixes use explicit adapters:
-//! [`Pointer`], [`Typed`]/[`NativeType`], [`Inline`], [`Derived`] and [`Trailing`].
+//! [`Pointer`], [`Typed`]/[`NativeType`], [`Inline`], [`Derived`], [`OptionalDerived`] and [`Trailing`].
 //! [`CountedStrings`] handles UInt32-counted string sequences.
 //! [`FixedTag`] and [`Untagged`] automatically validate struct tags.
 //! [`RawTagged`] retains bounded raw type information for caller validation;
@@ -76,7 +76,8 @@ use std::fmt;
 mod adapters;
 pub use adapters::{
     guid, CountedStrings, CountedValues, Derived, EmptyObjectArray, FixedTag, Inline, NativeEnum,
-    NativeType, NumericEnum, Pointer, RawTagged, Trailing, Typed, UInt32Array, Untagged,
+    NativeType, NumericEnum, OptionalDerived, Pointer, RawTagged, Trailing, Typed, UInt32Array,
+    Untagged,
 };
 
 const GUID_ADAPTER: &str = "$fabric::Guid";
@@ -85,6 +86,7 @@ const POINTER_ADAPTER: &str = "$fabric::Pointer";
 const TYPED_ADAPTER: &str = "$fabric::Typed";
 const INLINE_ADAPTER: &str = "$fabric::Inline";
 const DERIVED_ADAPTER: &str = "$fabric::Derived";
+const OPTIONAL_DERIVED_ADAPTER: &str = "$fabric::OptionalDerived";
 const TRAILING_ADAPTER: &str = "$fabric::Trailing";
 const STRINGS_ADAPTER: &str = "$fabric::CountedStrings";
 const VALUES_ADAPTER: &str = "$fabric::CountedValues";
@@ -326,6 +328,7 @@ enum Mode {
     TypeInfo,
     Contents,
     Trailing,
+    OptionalDerived,
     Strings,
     Values,
     UInt32Array,
@@ -549,7 +552,7 @@ impl<'a> ::serde::Serializer for Serializer<'a> {
     fn serialize_none(self) -> Result<()> {
         match self.mode {
             Mode::Pointer => self.encoder.pointer(None, |_| unreachable!()),
-            Mode::Trailing => Ok(()),
+            Mode::Trailing | Mode::OptionalDerived => Ok(()),
             _ => Err(encode_error()),
         }
     }
@@ -557,6 +560,10 @@ impl<'a> ::serde::Serializer for Serializer<'a> {
         let mode = match self.mode {
             Mode::Pointer => Mode::Pointer,
             Mode::Trailing => Mode::Value,
+            Mode::OptionalDerived => {
+                self.encoder.next_scope()?;
+                Mode::Fields
+            }
             _ => return Err(encode_error()),
         };
         value.serialize(Self {
@@ -580,6 +587,9 @@ impl<'a> ::serde::Serializer for Serializer<'a> {
             (Mode::Pointer, ENUM_ADAPTER) => Mode::EnumPointer,
             (Mode::Value, NUMERIC_ENUM_ADAPTER) => Mode::NumericEnum,
             (Mode::Value, TRAILING_ADAPTER) if !self.encoder.objects.is_empty() => Mode::Trailing,
+            (Mode::Value, OPTIONAL_DERIVED_ADAPTER) if !self.encoder.objects.is_empty() => {
+                Mode::OptionalDerived
+            }
             (Mode::Value, INLINE_ADAPTER | DERIVED_ADAPTER) if !self.encoder.objects.is_empty() => {
                 if name == DERIVED_ADAPTER {
                     self.encoder.next_scope()?;
@@ -591,9 +601,19 @@ impl<'a> ::serde::Serializer for Serializer<'a> {
             (Mode::Value, U32_ARRAY_ADAPTER) => Mode::UInt32Array,
             (
                 _,
-                GUID_ADAPTER | ARRAY_ADAPTER | POINTER_ADAPTER | TYPED_ADAPTER | TRAILING_ADAPTER
-                | INLINE_ADAPTER | DERIVED_ADAPTER | STRINGS_ADAPTER | ENUM_ADAPTER
-                | NUMERIC_ENUM_ADAPTER | VALUES_ADAPTER | U32_ARRAY_ADAPTER,
+                GUID_ADAPTER
+                | ARRAY_ADAPTER
+                | POINTER_ADAPTER
+                | TYPED_ADAPTER
+                | TRAILING_ADAPTER
+                | INLINE_ADAPTER
+                | DERIVED_ADAPTER
+                | OPTIONAL_DERIVED_ADAPTER
+                | STRINGS_ADAPTER
+                | ENUM_ADAPTER
+                | NUMERIC_ENUM_ADAPTER
+                | VALUES_ADAPTER
+                | U32_ARRAY_ADAPTER,
             ) => return Err(encode_error()),
             _ => self.mode,
         };
@@ -969,6 +989,19 @@ impl<'de> ::serde::Deserializer<'de> for Deserializer<'_, 'de> {
                     None => visitor.ok_or_else(decode_error)?.visit_none(),
                 }
             }
+            Mode::OptionalDerived => {
+                self.decoder.finish_scope()?;
+                if self.decoder.peek()? == super::OBJECT_END {
+                    // The enclosing object reader still consumes the last scope end.
+                    self.decoder.position -= 1;
+                    return visitor.visit_none();
+                }
+                self.decoder.expect(super::SCOPE_BEGIN)?;
+                visitor.visit_some(Self {
+                    mode: Mode::Fields,
+                    ..self
+                })
+            }
             Mode::Trailing if self.decoder.is_scope_end()? => visitor.visit_none(),
             Mode::Trailing => visitor.visit_some(Self {
                 decoder: self.decoder,
@@ -1053,6 +1086,9 @@ impl<'de> ::serde::Deserializer<'de> for Deserializer<'_, 'de> {
             (Mode::Value, POINTER_ADAPTER) => Mode::Pointer,
             (Mode::Value, NUMERIC_ENUM_ADAPTER) => Mode::NumericEnum,
             (Mode::Value, TRAILING_ADAPTER) if self.decoder.depth > 0 => Mode::Trailing,
+            (Mode::Value, OPTIONAL_DERIVED_ADAPTER) if self.decoder.depth > 0 => {
+                Mode::OptionalDerived
+            }
             (Mode::Value, INLINE_ADAPTER | DERIVED_ADAPTER) if self.decoder.depth > 0 => {
                 if name == DERIVED_ADAPTER {
                     self.decoder.next_scope()?;
@@ -1064,8 +1100,16 @@ impl<'de> ::serde::Deserializer<'de> for Deserializer<'_, 'de> {
             (Mode::Value, U32_ARRAY_ADAPTER) => Mode::UInt32Array,
             (
                 _,
-                GUID_ADAPTER | ARRAY_ADAPTER | POINTER_ADAPTER | TRAILING_ADAPTER | INLINE_ADAPTER
-                | DERIVED_ADAPTER | STRINGS_ADAPTER | NUMERIC_ENUM_ADAPTER | VALUES_ADAPTER
+                GUID_ADAPTER
+                | ARRAY_ADAPTER
+                | POINTER_ADAPTER
+                | TRAILING_ADAPTER
+                | INLINE_ADAPTER
+                | DERIVED_ADAPTER
+                | OPTIONAL_DERIVED_ADAPTER
+                | STRINGS_ADAPTER
+                | NUMERIC_ENUM_ADAPTER
+                | VALUES_ADAPTER
                 | U32_ARRAY_ADAPTER,
             ) => return Err(decode_error()),
             _ => self.mode,

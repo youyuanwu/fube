@@ -16,7 +16,9 @@ this does not form a multi-replica set. Stateless remains default.
 The [launcher guide](../../crates/tools/fube-cluster/README.md) defines invocation,
 bounded JSON commands, independent application contact and cleanup receipts.
 It uses the production local Node/RA/Hosting/runtime, RA memory store and common
-transport engine, not simulated application activation.
+transport engine, not simulated application activation. The separate
+[embedded SQLite RA profile](RustRaPort.md#r5d-reserved-stateless-rejoin)
+supports explicit stateless rejoin through the library, not the CLI.
 
 The CLI now separates FM from process supervision. `fube-cluster` owns the FM
 and Node process capabilities; `fube-fm` owns the extracted ledger, local FM store and
@@ -143,8 +145,10 @@ Federation failure detector.
 an unavailable connection from a terminated Node/application process group.
 The [FM lifecycle](../../crates/tools/fube-cluster/src/fm/node_lifecycle.rs) records
 the exact incarnation Down, then uses ordinary survivor-driven reconfiguration.
-Returning Nodes have fresh Node/runtime/replica instances, empty inventory and
+By default returning Nodes have fresh Node/runtime/replica instances, empty inventory and
 explicitly admitted [peer replacements](../../crates/tools/fube-cluster/src/node/peers.rs).
+The opt-in stateless SQLite path instead requires a fenced reservation and
+reconciles its closed FT, if any, before allowing new Hosting registration.
 RA's [peer binding and replacement admission](../../crates/libs/fube-ra/src/peer.rs)
 does not reuse old reply authority or change committed membership behind the
 reconfiguration protocol.
@@ -167,7 +171,10 @@ advances the epoch through ordinary DoReconfiguration, real GetLSN and RAP
 `OnDataLoss`. Changed-state completion uses native
 `RAProxyStateChangedOnDataLoss` (`0x80071d28`) as an internal RA/RAP result only
 in that declared-data-loss Catchup stage; it is not an FM approval or a
-pre-declaration DatalossReport.
+pre-declaration `DatalossReport`. The scenario manager receives
+[RA reports](RustRaPort.md#r4b-phase-1-data-loss-reporting) without replying
+or starting recovery. [Multi-survivor recovery after a report](RustRaPort.md#r4d-multiple-survivors-after-declared-loss)
+is qualified separately in the RA model, not enabled by this control.
 
 Successful callback/reconciliation is distinct from restored write quorum.
 Minimums above one still deny writes with only the survivor. Explicit Node
@@ -406,7 +413,7 @@ repairs after redirection and fails over to the rebuilt replica; it remains
 routing/repair evidence, not live differing-history selection qualification.
 
 This reuses existing wire contracts and adds no schema/action. The maintained
-native-stream gate remains 179 cases/55 native truncation rejections, not full
+native-stream gate covers 213 cases/65 native truncation rejections, not full
 native C++ handler/Federation interoperability. Sixty-four is a model/resource
 bound, not 64-process qualification. Multi-loss or interrupted transition recovery,
 node/FM restart, data-loss exchange and persisted
@@ -480,8 +487,8 @@ and verifies continuing acknowledged writes and independently joined cleanup.
 Separate 4/4 minimum, 4/2 and 5/3 quorum-loss, and further-loss-during-removal
 cases reject unsafe progress without weakening write quorum.
 
-No new native schema/action is introduced: the source-stream gate remains
-179 cases/55 native truncation rejections. This is source-derived model/process
+No new native schema/action is introduced: the source-stream gate covers
+213 cases/65 native truncation rejections. This is source-derived model/process
 and native-stream/schema-adapter evidence, not full original C++ handler or
 Federation interoperability. Multi-loss repair, automatic
 restart, broader interrupted-transition recovery, resize and FM restart are
@@ -696,7 +703,7 @@ continued writes, then fail over to a rebuilt replica and repair that later
 Primary loss. The 4/3 cases also acknowledge a write while the fresh Idle's
 build reply is held, then recopy that continued data into the old Primary's
 fresh replacement. Shutdown independently joins cleanup.
-Native-stream qualification remains 179 cases; this is not
+Native-stream qualification covers 213 cases; this is not
 native C++ handler/Federation interoperability, generic interrupted-copy recovery,
 automatic restart, resize or durable/node/FM recovery.
 
@@ -1159,8 +1166,8 @@ profile's original process acceptance used both survivors' initialized,
 matching tails and compatible original history. Missing progress, a changed
 data-loss epoch or catch-up progress inconsistent with phase 1 cannot grant
 promotion. The configured-failover extension above subsequently generalizes RA
-history selection and ChangeConfiguration; broader history repair and
-DatalossReport remain gated.
+history selection and ChangeConfiguration. Broader history repair and
+automatic data-loss declaration remain gated.
 
 Real promotion/catch-up retains separate PC/CC quorum obligations. Because PC
 and CC differ, phase 3 cannot use the equal-membership skip optimization:
@@ -2263,7 +2270,9 @@ epochs, replies, deletion and reports cannot complete or retire the successor.
 Model/store tests cover separate PC/CC descriptions, failed RAP catch-up/Close,
 exact identity/endpoints, duplicate/stale messages, commit veto/uncertainty and
 Close/final-reply commit barriers. HostDown during retirement retains native
-down reporting without a DeactivateReply or disposal claim.
+down reporting without a DeactivateReply or disposal claim. A subsequent
+[closed Deactivate](RustRaPort.md#r3b-closed-deactivate-and-replacement)
+can independently acknowledge metadata, never physical disposal.
 Original-process acceptance exercises lost
 retirement completion, explicit deletion/proof gating, singleton writes after
 safe retirement, successor nonempty copy, reactivation and new application ACKs

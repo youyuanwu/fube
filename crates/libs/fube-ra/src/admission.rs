@@ -79,7 +79,35 @@ impl Executor {
 }
 
 impl Shared {
-    fn admit_fm(
+    pub(super) fn fm_ready(&self, view: &View) -> bool {
+        self.node_open && (self.initially_ready || view.uploads.get(Owner::Fm).is_some())
+    }
+
+    pub(super) fn ready(&self, view: &View) -> bool {
+        self.fm_ready(view) && (self.fmm_source.is_none() || view.uploads.get(Owner::Fmm).is_some())
+    }
+
+    pub(super) fn admit_reporting(
+        &self,
+        source: &NodeInstance,
+        header: &GenerationHeader,
+        view: &View,
+    ) -> Result<FmAdmission> {
+        if !header.for_fm_replica {
+            return self.admit_fm(source, header, &view.generations);
+        }
+        self.fmm_source
+            .as_ref()
+            .ok_or(Failure::Unsupported("FMM reporting is gated"))?
+            .admit(source, header, FmMessage::Control, &view.fmm_generations)?;
+        Ok(if header.number.older_than(&view.fmm_generations.receive) {
+            FmAdmission::Stale
+        } else {
+            FmAdmission::Admitted
+        })
+    }
+
+    pub(super) fn admit_fm(
         &self,
         source: &NodeInstance,
         header: &GenerationHeader,
@@ -102,6 +130,11 @@ impl Shared {
 
     pub(super) fn admit_fm_work(&self, kind: &Kind, view: &View) -> Result<Option<FmAdmission>> {
         let (source, generation) = match kind {
+            Kind::ReplicaUpReply {
+                source, generation, ..
+            } => {
+                return self.admit_reporting(source, generation, view).map(Some);
+            }
             Kind::DoReconfiguration {
                 origin: ReconfigurationOrigin::Fm,
                 source,
@@ -113,7 +146,6 @@ impl Shared {
             | Kind::RemoveReplica { source, generation }
             | Kind::Remove { source, generation }
             | Kind::DeleteReplica { source, generation }
-            | Kind::ReplicaUpReply { source, generation }
             | Kind::EndpointReply { source, generation }
             | Kind::ServiceTypeStatusReply {
                 source, generation, ..

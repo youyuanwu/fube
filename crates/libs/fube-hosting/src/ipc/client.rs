@@ -56,18 +56,20 @@ pub(super) enum Method {
     BuildIdleReplica,
     RemoveIdleReplica,
     UpdateConfiguration,
+    CancelCatchupReplicaSet,
     UpdateEpochAndGetStatus,
     EndpointUpdatedReply,
 }
 
 impl Method {
-    const ALL: [Self; 8] = [
+    const ALL: [Self; 9] = [
         Self::Open,
         Self::Close,
         Self::UpdateService,
         Self::BuildIdleReplica,
         Self::RemoveIdleReplica,
         Self::UpdateConfiguration,
+        Self::CancelCatchupReplicaSet,
         Self::UpdateEpochAndGetStatus,
         Self::EndpointUpdatedReply,
     ];
@@ -86,6 +88,7 @@ impl Method {
             Self::BuildIdleReplica => "ReplicatorBuildIdleReplica",
             Self::RemoveIdleReplica => "ReplicatorRemoveIdleReplica",
             Self::UpdateConfiguration => "UpdateConfiguration",
+            Self::CancelCatchupReplicaSet => "CancelCatchupReplicaSet",
             Self::UpdateEpochAndGetStatus => "ReplicatorUpdateEpochAndGetStatus",
             Self::EndpointUpdatedReply => "ProxyReplicaEndpointUpdatedReply",
         }

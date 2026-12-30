@@ -91,18 +91,35 @@ REPLICA_CASES = {
 }
 CASES |= REPLICA_CASES
 CONFIGURATION_FACTORIES = {
-    action: {"actor": 11 if action in {"DoReconfigurationReply", "ChangeConfiguration"} else 12, "high_priority": True}
-    for action in ["DoReconfiguration", "DoReconfigurationReply", "Activate", "ActivateReply", "Deactivate", "DeactivateReply", "GetLSN", "GetLSNReply", "ChangeConfiguration", "ChangeConfigurationReply"]
+    action: {"actor": 11 if action in {"DoReconfigurationReply", "ChangeConfiguration", "DatalossReport"} else 12, "high_priority": True}
+    for action in ["DoReconfiguration", "DoReconfigurationReply", "Activate", "ActivateReply", "Deactivate", "DeactivateReply", "GetLSN", "GetLSNReply", "ChangeConfiguration", "ChangeConfigurationReply", "DatalossReport"]
 }
 CONFIGURATION_CASES = {
     f"{profile}-{root}" for profile in ["default", "rich"]
     for root in ["do-reconfiguration", "do-reconfiguration-reply", "activate", "activate-reply", "deactivate", "deactivate-reply", "get-lsn", "get-lsn-reply", "change-configuration", "change-configuration-reply"]
 } | {f"action-{action}" for action in CONFIGURATION_FACTORIES} | {
     "three-do-reconfiguration", "three-do-reconfiguration-reply", "three-activate", "three-deactivate",
+    "closed-get-lsn-reply", "missing-get-lsn-reply",
 }
 CASES |= CONFIGURATION_CASES
-SCHEMA_TYPES = 85
-SCHEMA_FIELDS = 257
+OPERATION_FACTORIES = {
+    action: {"actor": actor, "high_priority": priority}
+    for actor, priority, actions in [
+        (12, False, ["NodeUpgradeRequest", "CancelApplicationUpgradeRequest", "PartitionNotificationReply"]),
+        (11, False, ["NodeUpgradeReply", "CancelApplicationUpgradeReply", "PartitionNotification"]),
+        (12, True, ["NodeFabricUpgradeRequest", "CancelFabricUpgradeRequest", "ServiceBusy", "ClientReportFaultRequest"]),
+        (11, True, ["NodeFabricUpgradeReply", "CancelFabricUpgradeReply"]),
+        (13, True, ["ClientReportFaultReply"]),
+    ] for action in actions
+}
+OPERATION_CASES = {
+    f"{profile}-{root}" for profile in ["default", "rich"]
+    for root in ["application-upgrade", "application-upgrade-reply", "fabric-upgrade",
+                 "fabric-upgrade-reply", "partitions", "partitions-reply", "client-fault", "client-fault-reply"]
+} | {f"action-{action}" for action in OPERATION_FACTORIES} | {"empty-service-busy", "empty-fmm-update"}
+CASES |= OPERATION_CASES
+SCHEMA_TYPES = 93
+SCHEMA_FIELDS = 280
 
 
 def validate(bundle, expected_head, expected_source):
@@ -129,6 +146,7 @@ def validate(bundle, expected_head, expected_source):
             or manifest.get("peer_factories") != PEER_FACTORIES
             or manifest.get("replica_factories") != REPLICA_FACTORIES
             or manifest.get("configuration_factories") != CONFIGURATION_FACTORIES
+            or manifest.get("operation_factories") != OPERATION_FACTORIES
             or not manifest.get("native_sources")):
         raise ValueError("source/schema manifest mismatch")
     expected_files = {"schema.h", "native-oracle", "ra-conformance"} | {

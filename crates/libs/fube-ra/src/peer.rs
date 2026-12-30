@@ -7,6 +7,9 @@ pub(super) fn lost_replica_replacement(
     source: &NodeInstance,
     history: &ReplicaDeactivationInfo,
 ) -> bool {
+    if old.recovered_secondary.is_some() {
+        return old.accepts_secondary_rebuild(body, source, history);
+    }
     let completed = reconfiguration::completed_configuration(old);
     let active = old
         .reconfiguration
@@ -15,6 +18,15 @@ pub(super) fn lost_replica_replacement(
         .map(|c| &c.request)
         .filter(|c| completed.is_none_or(|latest| !c.unit.current.older_than(latest.unit.current)))
         .or(completed);
+    // Closed GetLSN/Deactivate can advance the tombstone's staleness floor
+    // without installing a new configuration or transferring ownership.
+    let Some(membership) = active else {
+        return false;
+    };
+    let previous = membership.unit.current;
+    if body.unit.current.older_than(old.body.unit.current) {
+        return false;
+    }
     let secondary = (old.peer_creation.as_ref().is_some_and(|p| {
         p.host_down
             && p.delete_operation != 0
@@ -23,31 +35,27 @@ pub(super) fn lost_replica_replacement(
     }) || (old.fm_primary
         && completed_primary_change(old)
         && old.primary_deactivation == Some((Epoch::default(), -2))
-        && active.is_some_and(|c| c.unit.current == history.epoch)))
-        && active.is_some_and(|c| {
-            c.replicas
-                .0
-                .iter()
-                .any(|r| r.node == *source && r.current_role == NativeReplicaRole::Primary)
-                && c.replicas.0.iter().any(|r| {
-                    r.node == old.body.replica.node
-                        && r.current_role == NativeReplicaRole::Secondary
-                })
+        && previous == history.epoch))
+        && membership
+            .replicas
+            .0
+            .iter()
+            .any(|r| r.node == *source && r.current_role == NativeReplicaRole::Primary)
+        && membership.replicas.0.iter().any(|r| {
+            r.node == old.body.replica.node && r.current_role == NativeReplicaRole::Secondary
         });
     let promoted = reconfiguration::replica_replacement_metadata(old)
-        && active.is_some_and(|c| {
-            c.replicas
-                .0
-                .iter()
-                .any(|r| r.node == *source && r.current_role == NativeReplicaRole::Secondary)
-        })
-        && old.body.unit.current.older_than(history.epoch)
-        && old.body.unit.current.data_loss == history.epoch.data_loss
+        && membership
+            .replicas
+            .0
+            .iter()
+            .any(|r| r.node == *source && r.current_role == NativeReplicaRole::Secondary)
+        && previous.older_than(history.epoch)
+        && previous.data_loss == history.epoch.data_loss
         && history.epoch.configuration & !0xffff_ffff
             == body.unit.current.configuration & !0xffff_ffff
         && !body.unit.current.older_than(history.epoch)
-        && old.body.unit.current.configuration & !0xffff_ffff
-            < history.epoch.configuration & !0xffff_ffff;
+        && previous.configuration & !0xffff_ffff < history.epoch.configuration & !0xffff_ffff;
     (old.fm_primary
         || secondary
         || (promoted
@@ -71,17 +79,15 @@ pub(super) fn lost_replica_replacement(
             .as_ref()
             .is_none_or(|s| s.stage == SwapStage::Complete)
         && reconfiguration::replica_replacement_metadata(old)
-        && active.is_some_and(|c| {
-            c.unit.target >= 2
-                && c.replicas.0.iter().any(|r| {
-                    r.node == *source
-                        && r.current_role
-                            == if secondary {
-                                NativeReplicaRole::Primary
-                            } else {
-                                NativeReplicaRole::Secondary
-                            }
-                })
+        && membership.unit.target >= 2
+        && membership.replicas.0.iter().any(|r| {
+            r.node == *source
+                && r.current_role
+                    == if secondary {
+                        NativeReplicaRole::Primary
+                    } else {
+                        NativeReplicaRole::Secondary
+                    }
         })
         && body.service == old.body.service
         && body.replica.node == old.body.replica.node
@@ -93,11 +99,12 @@ pub(super) fn lost_replica_replacement(
         && body.unit.minimum == old.body.unit.minimum
         && body.unit.previous == Epoch::default()
         && body.unit.current.data_loss == old.body.unit.current.data_loss
+        && body.unit.current.data_loss == previous.data_loss
         && body
             .unit
             .current
             .configuration
-            .checked_sub(old.body.unit.current.configuration)
+            .checked_sub(previous.configuration)
             .is_some_and(|delta| {
                 if promoted {
                     delta > 0
@@ -154,6 +161,44 @@ pub struct PeerCreation {
 }
 
 impl EntityState {
+    /// The old Node was fenced before handoff. Only the new Idle named by
+    /// that handoff can replace the historical drop at the survivors' epoch.
+    pub fn accepts_secondary_rebuild(
+        &self,
+        body: &AddInstance,
+        source: &NodeInstance,
+        history: &ReplicaDeactivationInfo,
+    ) -> bool {
+        let Some(owner) = &self.recovered_secondary else {
+            return false;
+        };
+        let mut unit = self.body.unit.clone();
+        unit.previous = Epoch::default();
+        unit.current = owner.survivor_epoch;
+        self.phase == Phase::Closed
+            && self.local_deleted
+            && self.cleanup_pending
+            && self.fm_stage == FmStage::None
+            && self.runtime.is_none()
+            && self.usage.is_none()
+            && self.registration_lookups.is_empty()
+            && !self.fm_primary
+            && self.peer_creation.is_none()
+            && owner.primary == *source
+            && body.unit == unit
+            && body.service == self.body.service
+            && body.replica.node == self.body.replica.node
+            && body.replica.id == owner.replica
+            && body.replica.instance == owner.instance
+            && body.replica.current_role == NativeReplicaRole::Idle
+            && body.replica.previous_role == NativeReplicaRole::None
+            && body.replica.state == NativeReplicaState::InBuild
+            && body.replica.up
+            && history.catchup_lsn >= 0
+            && history.epoch.primary() == unit.current.primary()
+            && !unit.current.older_than(history.epoch)
+    }
+
     fn update_remote_configuration(&mut self, replica: Replica) {
         let configuration = self.configuration.get_or_insert_with(|| Configuration {
             unit: self.body.unit.clone(),
@@ -489,6 +534,118 @@ pub(super) fn creation_reply(state: &EntityState, body: &AddInstance, error: i64
     } else {
         reply(body, error, state.fm_primary)
     }
+}
+
+pub(super) fn same_create_unit(request: &FailoverUnit, stored: &FailoverUnit) -> bool {
+    // Initial creation fills unset sizes from the service description.
+    request == stored
+        || (request.target == 0
+            && request.minimum == 0
+            && request.id == stored.id
+            && request.consistency == stored.consistency
+            && request.current == stored.current
+            && request.previous == stored.previous)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum IdleRetry {
+    Reply,
+    Drop,
+}
+
+/// A newer Primary can retire the current volatile lifetime, not adopt it.
+pub(super) fn idle_epoch_retry(
+    current: &EntityState,
+    request: &AddInstance,
+    source: &NodeInstance,
+    history: &ReplicaDeactivationInfo,
+) -> Option<IdleRetry> {
+    let stored = &current.body;
+    let origin = current.peer_creation.as_ref()?;
+    if current.phase != Phase::Ready
+        || !current.peer_opened_lifetime()
+        || current.reconfiguration.is_some()
+        || current.swap.is_some()
+        || stored.replica.current_role != NativeReplicaRole::Idle
+        || request.replica.node != stored.replica.node
+        || request.replica.id != stored.replica.id
+        || request.replica.instance != stored.replica.instance
+        || !matches!(
+            request.replica.current_role,
+            NativeReplicaRole::Idle | NativeReplicaRole::Secondary
+        )
+    {
+        return None;
+    }
+    let mut unit = request.unit.clone();
+    unit.current = stored.unit.current;
+    if request.replica.current_role == NativeReplicaRole::Secondary
+        && unit.previous == stored.unit.current
+    {
+        unit.previous = stored.unit.previous;
+    }
+    let mut service = request.service.clone();
+    if service.version == current.requested_version {
+        service.version = stored.service.version.clone();
+    }
+    if !same_create_unit(&unit, &stored.unit) || service != stored.service {
+        return None;
+    }
+    let epoch = request.unit.current;
+    let baseline = if stored.unit.previous == Epoch::default() {
+        stored.unit.current
+    } else {
+        stored.unit.previous
+    };
+    if baseline.primary().older_than(epoch.primary())
+        && (history == &origin.deactivation
+            || (history.catchup_lsn >= 0
+                && history.epoch.primary() == epoch.primary()
+                && !epoch.older_than(history.epoch)))
+    {
+        return Some(IdleRetry::Drop);
+    }
+    (epoch.primary() == baseline.primary()
+        && request.replica.current_role == NativeReplicaRole::Idle
+        && source == &origin.source
+        && history.epoch.primary() == origin.deactivation.epoch.primary()
+        && !epoch.older_than(history.epoch)
+        && history.catchup_lsn == origin.deactivation.catchup_lsn)
+        .then_some(IdleRetry::Reply)
+}
+
+/// SendReplicaDroppedMessage describes the tombstone. StaleRequest instead
+/// echoes the incoming replica and goes to this request's sender.
+pub(super) fn closed_create_retry(
+    current: &EntityState,
+    request: &AddInstance,
+    source: &NodeInstance,
+) -> Result<Transition> {
+    let mut effects = Vec::new();
+    if !current.local_deleted {
+        if current.fm_stage == FmStage::None {
+            return Err(Failure::Unsupported("unqualified closed replica report"));
+        }
+        effects.push(Effect::ReplicaUp(Box::new(lifecycle::report(current))));
+    }
+    if request.replica.instance < current.body.replica.instance {
+        effects.push(Effect::PeerCreateReplicaReply {
+            target: source.clone(),
+            body: Box::new(CreateReplicaReply {
+                unit: current.body.unit.clone(),
+                replica: request.replica.clone(),
+                error: lifecycle::STALE_REQUEST,
+            }),
+        });
+    }
+    if effects.is_empty() {
+        return Ok(Transition::ignored(Disposition::IgnoredStale));
+    }
+    Ok(Transition {
+        update: Update::None,
+        effects,
+        disposition: Disposition::Applied,
+    })
 }
 
 pub(super) fn start_remote(
@@ -1254,6 +1411,22 @@ pub(super) fn complete_removal(
         .expect("checked removal");
     removal.result = Some(event.error);
     removal.detail = event.detail;
+    if reconfiguration::pending_admission_removal(current)
+        .is_some_and(|r| r.replica == event.remote)
+    {
+        // RAP has retired the Idle session, not the down member of CC.
+        let effects = if event.error == 0
+            && state
+                .reconfiguration
+                .as_ref()
+                .is_some_and(|c| c.stage == ConfigurationStage::End)
+        {
+            reconfiguration::pending_effects(&state)
+        } else {
+            vec![]
+        };
+        return Ok(lifecycle::changed(state, effects, false));
+    }
     if event.error == 0 {
         state.remove_remote_configuration(&event.remote.node);
     }
@@ -1266,7 +1439,7 @@ pub(super) fn complete_removal(
     Ok(lifecycle::changed(state, effects, false))
 }
 
-fn matches_local(body: &AddInstance, event: &BuildCompletion) -> bool {
+pub(super) fn matches_local(body: &AddInstance, event: &BuildCompletion) -> bool {
     let mut local = event.local.clone();
     // RAP may refresh progress while retaining this exact invocation identity.
     local.first_lsn = body.replica.first_lsn;

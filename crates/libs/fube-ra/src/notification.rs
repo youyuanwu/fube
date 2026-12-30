@@ -36,16 +36,21 @@ pub fn compare_service_types(left: &ServiceType, right: &ServiceType) -> Orderin
     let b = &right.package.application;
     let empty = |a: &ApplicationId| a.number == 0 && a.type_name.is_empty();
     if !empty(a) || !empty(b) {
-        let result = a
-            .number
-            .cmp(&b.number)
-            .then_with(|| compare_names(&a.type_name, &b.type_name))
-            .then_with(|| compare_names(&left.package.name, &right.package.name));
+        let result = compare_packages(&left.package, &right.package);
         if result != Ordering::Equal {
             return result;
         }
     }
     compare_names(&left.name, &right.name)
+}
+
+pub(super) fn compare_packages(left: &PackageId, right: &PackageId) -> Ordering {
+    let a = &left.application;
+    let b = &right.application;
+    a.number
+        .cmp(&b.number)
+        .then_with(|| compare_names(&a.type_name, &b.type_name))
+        .then_with(|| compare_names(&left.name, &right.name))
 }
 
 impl ServiceTypeInfo {

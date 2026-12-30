@@ -1183,6 +1183,213 @@ async fn stateful_real_data_lease_loss_fences_opening_and_idle_without_disposal_
 }
 
 #[tokio::test]
+async fn newer_primary_drops_the_open_idle_without_reopening_or_transferring_ownership() {
+    let fixture = Fixture::stateful();
+    let (mut node, store) = fixture.node("").await;
+    let old = NodeInstance {
+        id: [6; 16],
+        instance: 40,
+    };
+    let new = NodeInstance {
+        id: [7; 16],
+        instance: 41,
+    };
+    node.bind_peers(vec![old.clone(), new.clone()]).unwrap();
+    until(&mut node, |n| n.package_registration().registered).await;
+    let generation = GenerationHeader {
+        number: admission().generation,
+        for_fm_replica: false,
+    };
+    let mut request = body(&node);
+    request.unit.target = 1;
+    request.unit.minimum = 1;
+    let id = request.unit.id.guid.0;
+    let create = |request: AddInstance| {
+        let epoch = request.unit.current;
+        CreateReplica::new(
+            request,
+            ReplicaDeactivationInfo {
+                epoch,
+                catchup_lsn: 0,
+            },
+        )
+    };
+    node.create_replica_from_peer(create(request.clone()), &old, &generation)
+        .unwrap();
+    until(&mut node, |n| {
+        n.snapshot(id)
+            .committed
+            .is_some_and(|s| s.phase == ra::Phase::Ready)
+    })
+    .await;
+    let opened = node.snapshot(id).committed.unwrap();
+    request.unit.current.configuration += 0x1_0000_0001;
+    request.replica.current_role = NativeReplicaRole::Secondary;
+    node.create_replica_from_peer(create(request), &new, &generation)
+        .unwrap();
+    let receipts = until(&mut node, |n| n.instance_disposal().is_some()).await;
+    assert!(receipts.iter().any(|r| matches!(&r.dispatch.effect,
+        ra::Effect::Close { body, flags: NativeProxyFlags::DROP, .. } if body.unit == opened.body.unit)));
+    assert!(!receipts.iter().any(|r| matches!(
+        &r.dispatch.effect,
+        ra::Effect::Open { .. } | ra::Effect::PeerCreateReplicaReply { .. }
+    )));
+    let closed = node.snapshot(id).committed.unwrap();
+    assert_eq!(closed.fm_stage, ra::FmStage::ReplicaDropped);
+    assert_eq!(closed.peer_creation.as_ref().unwrap().source, old);
+    assert_eq!(
+        node.instance_disposal().unwrap().body.unit,
+        opened.body.unit
+    );
+    assert_eq!(node.retained_usage(), 0);
+    assert_eq!(count(&node, "LOCAL_CALLBACK create_replica"), 1);
+    assert_eq!(count(&node, "LOCAL_DISPOSE complete"), 1);
+    cleanup(&mut node, &store).await;
+}
+
+#[tokio::test]
+async fn closed_peer_deactivate_preserves_original_disposal_across_epoch_and_replacement() {
+    let fixture = Fixture::stateful();
+    let (mut node, store) = fixture.node("").await;
+    let primary = NodeInstance {
+        id: [6; 16],
+        instance: 40,
+    };
+    node.bind_peer(primary.clone()).unwrap();
+    until(&mut node, |n| n.package_registration().registered).await;
+    let generation = GenerationHeader {
+        number: admission().generation,
+        for_fm_replica: false,
+    };
+    let mut original = body(&node);
+    original.unit.target = 1;
+    original.unit.minimum = 1;
+    let id = original.unit.id.guid.0;
+    let create = |body: AddInstance| {
+        let epoch = body.unit.current;
+        CreateReplica::new(
+            body,
+            ReplicaDeactivationInfo {
+                epoch,
+                catchup_lsn: 0,
+            },
+        )
+    };
+    node.create_replica_from_peer(create(original.clone()), &primary, &generation)
+        .unwrap();
+    until(&mut node, |n| {
+        n.snapshot(id)
+            .committed
+            .is_some_and(|s| s.phase == ra::Phase::Ready)
+    })
+    .await;
+    node.fm_work(fube_node::local::FmWork::DeleteReplica(
+        Box::new(DeleteReplica::new(original.clone(), false)),
+        admission().fm_source,
+        generation.clone(),
+    ))
+    .unwrap();
+    until(&mut node, |n| n.instance_disposal().is_some()).await;
+    let proof = node.instance_disposal().unwrap();
+    let mut config = Configuration {
+        unit: original.unit.clone(),
+        service: original.service.clone(),
+        ..Default::default()
+    };
+    config.unit.previous = config.unit.current;
+    config.unit.current.configuration += 1;
+    config.replicas.0.push(Replica {
+        node: primary.clone(),
+        id: 90,
+        instance: 91,
+        current_role: NativeReplicaRole::Primary,
+        ..Default::default()
+    });
+    let mut requested = original.replica.clone();
+    requested.instance -= 1;
+    config.replicas.0.push(requested.clone());
+    let deactivate = Deactivate {
+        configuration: config,
+        force: false,
+        deactivation: Default::default(),
+    };
+    let activate = Activate {
+        configuration: deactivate.configuration.clone(),
+        deactivation: Default::default(),
+    };
+    node.activate_replica_from_peer(activate.clone(), &primary, &generation)
+        .unwrap();
+    let replies = until(&mut node, |n| n.instance_disposal().is_some()).await;
+    assert!(
+        matches!(replies.as_slice(), [r] if matches!(&r.dispatch.effect,
+        ra::Effect::PeerActivateReply { target, body } if target == &primary
+            && body.replica.instance == requested.instance && body.replica.up
+            && body.replica.current_role == NativeReplicaRole::None))
+    );
+    node.deactivate_replica_from_peer(deactivate.clone(), &primary, &generation)
+        .unwrap();
+    let replies = until(&mut node, |n| n.instance_disposal().is_some()).await;
+    assert!(replies.iter().any(|r| matches!(&r.dispatch.effect,
+        ra::Effect::PeerDeactivateReply { target, body } if target == &primary
+            && body.replica.instance == requested.instance && body.replica.up
+            && body.replica.state == NativeReplicaState::Ready)));
+    let retained = node.instance_disposal().unwrap();
+    assert_eq!(retained.body, proof.body);
+    assert_eq!(retained.ra_operation, proof.ra_operation);
+    assert_eq!(retained.acquisition, proof.acquisition);
+    assert_eq!(count(&node, "LOCAL_DISPOSE complete"), 1);
+    let mut next = original;
+    next.unit.current = deactivate.configuration.unit.current;
+    next.replica.id += 1;
+    next.replica.instance += 1;
+    node.create_replica_from_peer(create(next.clone()), &primary, &generation)
+        .unwrap();
+    until(&mut node, |n| {
+        n.snapshot(id)
+            .committed
+            .is_some_and(|s| s.phase == ra::Phase::Ready)
+    })
+    .await;
+    assert!(node.instance_disposal().is_none());
+    node.activate_replica_from_peer(activate, &primary, &generation)
+        .unwrap();
+    node.deactivate_replica_from_peer(deactivate, &primary, &generation)
+        .unwrap();
+    let late = until(&mut node, Node::execution_quiescent).await;
+    assert!(!late.iter().any(|r| matches!(
+        &r.dispatch.effect,
+        ra::Effect::Close { .. }
+            | ra::Effect::PeerDeactivateReply { .. }
+            | ra::Effect::PeerActivateReply { .. }
+            | ra::Effect::UpdateConfiguration { .. }
+    )));
+    assert_eq!(
+        node.snapshot(id).committed.unwrap().body.replica.id,
+        next.replica.id
+    );
+    assert_eq!(node.retained_usage(), 1);
+    let mut successor = next.clone();
+    successor.replica.id += 1;
+    successor.replica.instance += 1;
+    node.create_replica_from_peer(create(successor.clone()), &primary, &generation)
+        .unwrap();
+    let dropped = until(&mut node, |n| n.instance_disposal().is_some()).await;
+    assert!(dropped.iter().any(|r| matches!(&r.dispatch.effect,
+        ra::Effect::Close { body, flags: NativeProxyFlags::DROP, .. } if body.replica.id == next.replica.id)));
+    assert_eq!(
+        node.snapshot(id).committed.unwrap().fm_stage,
+        ra::FmStage::ReplicaDropped
+    );
+    assert!(matches!(
+        node.create_replica_from_peer(create(successor), &primary, &generation),
+        Err(fube_node::local::Error::Busy)
+    ));
+    assert_eq!(count(&node, "LOCAL_CALLBACK create_replica"), 2);
+    assert_eq!(count(&node, "LOCAL_DISPOSE complete"), 2);
+    cleanup(&mut node, &store).await;
+}
+
+#[tokio::test]
 async fn stateful_idle_open_close_replay_and_actual_disposal_preserve_nonprimary_authority() {
     for error in [false, true] {
         let fixture = Fixture::stateful();
@@ -2318,6 +2525,140 @@ async fn production_reply_adapter_rejects_malformed_and_foreign_session_without_
         .await;
         cleanup(&mut node, &store).await;
         cleanup(&mut other, &other_store).await;
+    }
+}
+
+#[tokio::test]
+async fn actual_primary_report_fault_retires_the_volatile_replica_without_host_loss() {
+    for (fault, flags, callback) in [
+        ("transient", NativeProxyFlags::DROP, "LOCAL_CALLBACK close"),
+        ("permanent", NativeProxyFlags::ABORT, "LOCAL_CALLBACK abort"),
+    ] {
+        let fixture = Fixture::fm_primary();
+        let (mut node, store) = fixture.node(&format!("--report-fault {fault}")).await;
+        until(&mut node, |n| n.package_registration().registered).await;
+        let mut request = body(&node);
+        request.unit.current.configuration = (1 << 32) + 5;
+        node.add_primary_from_fm(
+            request.clone(),
+            &admission().fm_source,
+            &GenerationHeader {
+                number: admission().generation,
+                for_fm_replica: false,
+            },
+        )
+        .unwrap();
+        let id = request.unit.id.guid.0;
+        until(&mut node, |n| {
+            n.snapshot(id)
+                .committed
+                .is_some_and(|s| s.phase == ra::Phase::Ready)
+        })
+        .await;
+        let address = primary_endpoint(&node);
+        primary_ready(&mut node, &address).await;
+        assert_eq!(
+            primary_request(&address, "fault\n").await,
+            "OK fault sent\n"
+        );
+        assert_eq!(node.snapshot(id).committed.unwrap().phase, ra::Phase::Ready);
+        let effects = until(&mut node, |n| {
+            n.instance_disposal().is_some() && count(n, "LOCAL_DISPOSE complete") == 1
+        })
+        .await;
+        assert!(effects.iter().any(|r| matches!(&r.dispatch.effect,
+            ra::Effect::Close { flags: sent, .. } if *sent == flags)));
+        assert_eq!(count(&node, callback), 1);
+        let closed = node.snapshot(id).committed.unwrap();
+        assert_eq!(closed.phase, ra::Phase::Closed);
+        assert_eq!(closed.fm_stage, ra::FmStage::ReplicaDropped);
+        assert!(!closed.local_deleted);
+        assert_eq!(node.retained_usage(), 0);
+        assert!(!resource(&node)
+            .with_file_name("local-provider.resource")
+            .exists());
+        assert!(
+            node.activation()
+                .session_status()
+                .unwrap()
+                .unwrap()
+                .connected
+        );
+        cleanup(&mut node, &store).await;
+    }
+}
+
+#[tokio::test]
+async fn actual_partition_report_fault_closes_only_the_instance_and_reports_dropped() {
+    for (fault, flags, callback) in [
+        ("transient", NativeProxyFlags::DROP, "LOCAL_CALLBACK close"),
+        ("permanent", NativeProxyFlags::ABORT, "LOCAL_CALLBACK abort"),
+    ] {
+        let fixture = Fixture::new();
+        let (mut node, store) = fixture.node(&format!("--report-fault {fault}")).await;
+        until(&mut node, |n| n.package_registration().registered).await;
+        let b = body(&node);
+        node.qualification_hold_replies(true);
+        node.add(b.clone()).unwrap();
+        until(&mut node, |n| count(n, "LOCAL_CALLBACK fault sent") == 1).await;
+        // Let the real runtime finish Open before sending Close. Deliver the
+        // original fault first while RA still has Open pending.
+        let lease = node.activation().host_lease().unwrap();
+        let mut inputs = vec![];
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while inputs.len() < 2 {
+                if let Some(input) = lease.take_lifecycle_reply() {
+                    inputs.push(input);
+                } else {
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+            }
+        })
+        .await
+        .unwrap();
+        assert_eq!(inputs[0].action().unwrap(), "RAReportFault");
+        assert_eq!(inputs[1].action().unwrap(), "ReplicaOpenReply");
+        for input in inputs {
+            node.qualification_ingress(input).unwrap();
+            node.drive().unwrap();
+        }
+        node.qualification_hold_replies(false);
+        let effects = until(&mut node, |n| {
+            n.instance_disposal().is_some() && count(n, "LOCAL_DISPOSE complete") == 1
+        })
+        .await;
+        assert!(effects.iter().any(|r| matches!(&r.dispatch.effect,
+            ra::Effect::Close { flags: sent, .. } if *sent == flags)));
+        assert!(!effects
+            .iter()
+            .any(|r| matches!(r.dispatch.effect, ra::Effect::Reply(_))));
+        assert_eq!(count(&node, callback), 1);
+        assert_eq!(
+            count(&node, "LOCAL_CALLBACK abort") + count(&node, "LOCAL_CALLBACK close"),
+            1
+        );
+        assert_eq!(node.retained_usage(), 0);
+        assert!(!resource(&node).exists());
+        assert!(
+            node.activation()
+                .session_status()
+                .unwrap()
+                .unwrap()
+                .connected
+        );
+        let state = node.snapshot(b.unit.id.guid.0).committed.unwrap();
+        assert_eq!(state.phase, ra::Phase::Closed);
+        assert_eq!(state.fm_stage, ra::FmStage::ReplicaDropped);
+        node.fm_work(fube_node::local::FmWork::RetryReport(b.unit.id.clone()))
+            .unwrap();
+        until(&mut node, |n| {
+            n.external_pending().iter().any(|d| {
+                matches!(&d.effect, ra::Effect::ReplicaUp(report)
+                if report.dropped.0.len() == 1 && report.dropped.0[0].unit.id == b.unit.id)
+            })
+        })
+        .await;
+        cleanup(&mut node, &store).await;
     }
 }
 

@@ -9,7 +9,7 @@ use fube_runtime::{
     extensions::{
         EpochDomains, NativeIntegrationProvider, NativeRuntimeIntegration, ReplicaLifecycle,
     },
-    ApiFuture, Cancellation, Epoch, Error, IPrimaryReplicator, IReplicator,
+    ApiFuture, Cancellation, Epoch, Error, FaultType, IPrimaryReplicator, IReplicator,
     IStatefulServiceFactory, IStatefulServicePartition, IStatefulServiceReplica,
     IStatelessServiceFactory, IStatelessServiceInstance, IStatelessServicePartition, LoadMetric,
     OpenMode, ReplicaInformation, ReplicaRole, ReplicaSetConfig, ReplicaSetQuorumMode, Result,
@@ -31,7 +31,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
         "delay_ms", "crash_after_ms", "shutdown_after_ms", "no_register",
         "exit_before_attach", "stateful_register", "block_dispose",
         "close_error_block_dispose", "block_provider_dispose", "open_delay_ms",
-        "block_registration",
+        "block_registration", "report_fault",
     ])),
     group(clap::ArgGroup::new("data").args(["stateful_primary", "data_replicator"]).multiple(true)))]
 struct Arguments {
@@ -65,6 +65,8 @@ struct Arguments {
     block_provider_dispose: bool,
     #[arg(long)]
     open_delay_ms: Option<u64>,
+    #[arg(long, value_parser = parse_fault, conflicts_with = "stateful_lifecycle")]
+    report_fault: Option<FaultType>,
     #[arg(
         long,
         requires = "stateful_lifecycle",
@@ -77,6 +79,14 @@ struct Arguments {
     fail_open: bool,
 }
 
+fn parse_fault(value: &str) -> std::result::Result<FaultType, &'static str> {
+    match value {
+        "transient" => Ok(FaultType::Transient),
+        "permanent" => Ok(FaultType::Permanent),
+        _ => Err("expected transient or permanent"),
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct Mode {
     primary: bool,
@@ -84,6 +94,7 @@ struct Mode {
     block_provider_dispose: bool,
     close_error: bool,
     open_delay: u64,
+    report_fault: Option<FaultType>,
     block_open: bool,
     fail_open: bool,
     replication_listen: Option<SocketAddr>,
@@ -124,6 +135,7 @@ struct SecondaryPump {
     thread: Option<JoinHandle<()>>,
 }
 struct PrimaryState {
+    report_fault: Option<FaultType>,
     native: NativeRuntimeIntegration,
     partition: Arc<dyn IStatefulServicePartition>,
     data: Arc<RuntimeReplicator>,
@@ -243,6 +255,7 @@ impl IStatefulServiceReplica for StatefulReplica {
                 if self.resource.mode.primary {
                     let service = PrimaryService::start(
                         PrimaryState {
+                            report_fault: self.resource.mode.report_fault,
                             native: native.clone(),
                             partition,
                             data: control.clone(),
@@ -346,6 +359,7 @@ impl IStatefulServiceReplica for StatefulReplica {
                 if self.primary.lock().unwrap().is_none() {
                     let service = PrimaryService::start(
                         PrimaryState {
+                            report_fault: self.resource.mode.report_fault,
                             native: self
                                 .native
                                 .as_ref()
@@ -546,6 +560,62 @@ impl IReplicator for ObservedReplicator {
         self.inner.abort();
     }
 }
+impl ObservedReplicator {
+    fn voters(set: &ReplicaSetConfig) -> (u32, Vec<i64>) {
+        (
+            set.write_quorum,
+            set.replicas.iter().map(|r| r.id).collect(),
+        )
+    }
+
+    fn configuration_barrier(&self, name: &str, message: impl FnOnce() -> String) -> Result<bool> {
+        if !self
+            .resource
+            .with_file_name(format!("{name}.block"))
+            .exists()
+        {
+            return Ok(false);
+        }
+        let release = self.resource.with_file_name(format!("{name}.release"));
+        std::fs::write(
+            self.resource.with_file_name(format!("{name}.held")),
+            message(),
+        )?;
+        let deadline = std::time::Instant::now() + Duration::from_secs(30);
+        while !release.exists() {
+            if std::time::Instant::now() >= deadline {
+                return Err(Error::Protocol(
+                    "bounded fixture configuration barrier timed out",
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        Ok(true)
+    }
+
+    fn retryable_barrier(
+        &self,
+        name: &str,
+        message: impl Fn() -> String,
+        failure: &str,
+    ) -> Result<()> {
+        if self.configuration_barrier(name, &message)? {
+            if self
+                .resource
+                .with_file_name(format!("{name}.fail"))
+                .exists()
+            {
+                return Err(Error::Remote {
+                    code: 0x80004005u32 as i32 as i64,
+                    message: failure.into(),
+                });
+            }
+        } else {
+            self.configuration_barrier(&format!("{name}-retry"), message)?;
+        }
+        Ok(())
+    }
+}
 impl IPrimaryReplicator for ObservedReplicator {
     fn on_data_loss(&self, cancel: Cancellation) -> ApiFuture<'_, bool> {
         self.inner.on_data_loss(cancel)
@@ -555,33 +625,49 @@ impl IPrimaryReplicator for ObservedReplicator {
         current: ReplicaSetConfig,
         previous: ReplicaSetConfig,
     ) -> Result<()> {
+        let held =
+            self.configuration_barrier("local-catchup-install", || "before installation".into())?;
+        if held
+            && self
+                .resource
+                .with_file_name("local-catchup-install.fail")
+                .exists()
+        {
+            return Err(Error::Remote {
+                code: 0x80004005u32 as i32 as i64,
+                message: "fixture catch-up configuration not installed".into(),
+            });
+        }
+        let refresh = self
+            .resource
+            .with_file_name("local-catchup.held")
+            .exists()
+            .then(|| {
+                serde_json::json!({"current": Self::voters(&current), "previous": Self::voters(&previous)})
+            });
         self.inner
-            .update_catch_up_replica_set_configuration(current, previous)
+            .update_catch_up_replica_set_configuration(current, previous)?;
+        if held {
+            std::fs::write(
+                self.resource
+                    .with_file_name("local-catchup-install.installed"),
+                b"installed",
+            )?;
+        }
+        if let Some(refresh) = refresh {
+            std::fs::write(
+                self.resource.with_file_name("local-catchup.refreshed"),
+                refresh.to_string(),
+            )?;
+        }
+        Ok(())
     }
     fn update_current_replica_set_configuration(&self, current: ReplicaSetConfig) -> Result<()> {
-        if self
-            .resource
-            .with_file_name("local-current-configuration.block")
-            .exists()
-        {
-            let release = self
-                .resource
-                .with_file_name("local-current-configuration.release");
-            std::fs::write(
-                release.with_file_name("local-current-configuration.held"),
-                b"original current configuration",
-            )
-            .expect("publish fixture configuration barrier");
-            let deadline = std::time::Instant::now() + Duration::from_secs(30);
-            while !release.exists() {
-                if std::time::Instant::now() >= deadline {
-                    return Err(Error::Protocol(
-                        "bounded fixture configuration barrier timed out",
-                    ));
-                }
-                std::thread::sleep(Duration::from_millis(2));
-            }
-        }
+        self.retryable_barrier(
+            "local-current-configuration",
+            || serde_json::json!(Self::voters(&current)).to_string(),
+            "fixture current configuration failed",
+        )?;
         self.inner.update_current_replica_set_configuration(current)
     }
     fn wait_for_catch_up_quorum(
@@ -589,7 +675,24 @@ impl IPrimaryReplicator for ObservedReplicator {
         mode: ReplicaSetQuorumMode,
         cancel: Cancellation,
     ) -> ApiFuture<'_, ()> {
-        self.inner.wait_for_catch_up_quorum(mode, cancel)
+        Box::pin(async move {
+            if self.resource.with_file_name("local-catchup.block").exists() {
+                let release = self.resource.with_file_name("local-catchup.release");
+                std::fs::write(
+                    self.resource.with_file_name("local-catchup.held"),
+                    b"wait quorum",
+                )?;
+                tokio::time::timeout(Duration::from_secs(30), async {
+                    while !release.exists() && !cancel.is_cancelled() {
+                        tokio::time::sleep(Duration::from_millis(2)).await;
+                    }
+                })
+                .await
+                .map_err(|_| Error::Protocol("bounded fixture catch-up barrier timed out"))?;
+                std::fs::remove_file(self.resource.with_file_name("local-catchup.held"))?;
+            }
+            self.inner.wait_for_catch_up_quorum(mode, cancel).await
+        })
     }
     fn build_replica(
         &self,
@@ -600,7 +703,23 @@ impl IPrimaryReplicator for ObservedReplicator {
         self.inner.build_replica(replica, cancel)
     }
     fn remove_replica(&self, replica: i64) -> Result<()> {
-        self.inner.remove_replica(replica)
+        self.retryable_barrier(
+            "local-idle-removal",
+            || replica.to_string(),
+            "fixture Idle removal failed",
+        )?;
+        self.inner.remove_replica(replica)?;
+        if self
+            .resource
+            .with_file_name("local-catchup.track-removal")
+            .exists()
+        {
+            std::fs::write(
+                self.resource.with_file_name("local-catchup.removed"),
+                replica.to_string(),
+            )?;
+        }
+        Ok(())
     }
 }
 impl IStateProvider for ObservedProvider {
@@ -861,6 +980,17 @@ impl PrimaryState {
                         "provider":self.memory.snapshot(), "peers":self.data.snapshot().peers,
                     })
                 ));
+            }
+            b"fault\n" if self.report_fault.is_some() => {
+                self.authority(false)?;
+                let partition = self.partition.clone();
+                let fault = self.report_fault.unwrap();
+                self.native
+                    .execution()
+                    .try_reserve()?
+                    .run_owned(move || partition.report_fault(fault))
+                    .await?;
+                return Ok("OK fault sent\n".into());
             }
             b"load\n" => {
                 self.authority(false)?;
@@ -1246,12 +1376,16 @@ impl IStatelessServiceFactory for Factory {
 impl IStatelessServiceInstance for Instance {
     fn open(
         &self,
-        _: Arc<dyn IStatelessServicePartition>,
+        partition: Arc<dyn IStatelessServicePartition>,
         _: Cancellation,
     ) -> ApiFuture<'_, String> {
-        Box::pin(async {
+        Box::pin(async move {
             marker("LOCAL_CALLBACK open");
             tokio::time::sleep(Duration::from_millis(self.mode.open_delay)).await;
+            if let Some(fault) = self.mode.report_fault {
+                partition.report_fault(fault)?;
+                marker("LOCAL_CALLBACK fault sent");
+            }
             Ok(String::new())
         })
     }
@@ -1323,6 +1457,7 @@ async fn main() {
         block_provider_dispose: args.block_provider_dispose,
         close_error: args.close_error_block_dispose,
         open_delay: args.open_delay_ms.unwrap_or(0),
+        report_fault: args.report_fault,
         block_open: args.block_open,
         fail_open: args.fail_open,
         replication_listen: args.replication_listen,

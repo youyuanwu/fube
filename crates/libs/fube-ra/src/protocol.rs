@@ -4,11 +4,11 @@
 //! Scalar enums and ErrorCode values are LONG64; unknown values are retained.
 //! ErrorCode diagnostic strings are not serialized. No Federation routing.
 pub use fube_core::protocol::{
-    NativeApi, NativeApiDescription, NativeApiName, NativeInterfaceName, NativeMoveCost,
-    NativePartitionKind, NativePlacementPolicyType, NativeProxyFlags, NativeReplicaRole,
-    NativeReplicaState, NativeReplicatorOperation, NativeServiceCorrelationScheme,
-    NativeServiceLoadMetricWeight, NativeServiceOperation, NativeServicePackageActivationMode,
-    NativeUpgradeType, NativeUriHostType, NativeUriType,
+    NativeActivityType, NativeApi, NativeApiDescription, NativeApiName, NativeFaultType,
+    NativeInterfaceName, NativeMoveCost, NativePartitionKind, NativePlacementPolicyType,
+    NativeProxyFlags, NativeReplicaRole, NativeReplicaState, NativeReplicatorOperation,
+    NativeServiceCorrelationScheme, NativeServiceLoadMetricWeight, NativeServiceOperation,
+    NativeServicePackageActivationMode, NativeUpgradeType, NativeUriHostType, NativeUriType,
 };
 use fubst::serde::{ByteArray, Derived, Guid, Inline, NativeEnum, ObjectArray, Pointer};
 use furpc::{
@@ -61,7 +61,10 @@ pub mod generation;
 pub use generation::*;
 pub mod node_control;
 pub use node_control::*;
+pub mod operations;
+pub use operations::*;
 pub mod peer;
+pub mod query;
 pub use peer::*;
 pub mod configuration;
 pub use configuration::*;
@@ -125,6 +128,13 @@ pub struct Epoch {
 impl Epoch {
     pub fn older_than(self, other: Self) -> bool {
         (self.data_loss, self.configuration) < (other.data_loss, other.configuration)
+    }
+
+    pub(crate) fn primary(self) -> Self {
+        Self {
+            configuration: self.configuration & !0xffff_ffff,
+            ..self
+        }
     }
 }
 
@@ -473,6 +483,14 @@ pub enum Owner {
 }
 
 impl GenerationHeader {
+    pub fn owner(&self) -> Owner {
+        if self.for_fm_replica {
+            Owner::Fmm
+        } else {
+            Owner::Fm
+        }
+    }
+
     pub fn header(&self) -> Result<HeaderRecord> {
         HeaderRecord::native(HeaderId::new(GENERATION_HEADER)?, self)
     }

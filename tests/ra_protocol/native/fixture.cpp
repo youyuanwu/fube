@@ -371,6 +371,27 @@ int main(int argc,char** argv) {
         c=0; rich(lsn_reply,c);
         run(mode,dir,"rich-get-lsn-reply",lsn_reply);
         reject_truncated(lsn_reply);
+        ReplicaReplyMessageBody closed_lsn;
+        closed_lsn.replica_.replicaId_=41;
+        closed_lsn.replica_.instanceId_=7;
+        closed_lsn.replica_.state_=Enum(3);
+        run(mode,dir,"closed-get-lsn-reply",closed_lsn);
+        reject_truncated(closed_lsn);
+        // The closed sender uses the base type, but the receiving RA always
+        // reads GetLSNReplyMessageBody. Verify the missing scope's defaults.
+        auto closed_bytes=read_file(dir/"closed-get-lsn-reply.bin");
+        GetLSNReplyMessageBody received_lsn;
+        // Object header padding is not canonical; check extent and decoded fields.
+        if(closed_bytes.size()!=encode(closed_lsn).size() || !decode(closed_bytes,received_lsn) ||
+           !(static_cast<const ReplicaReplyMessageBody&>(received_lsn)==closed_lsn) ||
+           !(received_lsn.deactivationInfo_==ReplicaDeactivationInfo{}))
+            throw std::runtime_error("closed GetLSNReply base/derived mismatch");
+        GetLSNReplyMessageBody missing_lsn;
+        missing_lsn.replica_.replicaId_=42;
+        missing_lsn.replica_.instanceId_=8;
+        missing_lsn.errorCode_.value_=Enum(static_cast<LONG>(0x80071cf0U));
+        run(mode,dir,"missing-get-lsn-reply",missing_lsn);
+        reject_truncated(missing_lsn);
         ConfigurationMessageBody change;
         run(mode,dir,"default-change-configuration",change);
         c=0; rich(change,c);
@@ -384,11 +405,12 @@ int main(int argc,char** argv) {
         if(DoReconfigurationActor!=12 || DoReconfigurationReplyActor!=11 ||
            ActivateActor!=12 || ActivateReplyActor!=12 || DeactivateActor!=12 || DeactivateReplyActor!=12 || GetLSNActor!=12 || GetLSNReplyActor!=12 ||
            ChangeConfigurationActor!=11 || ChangeConfigurationReplyActor!=12 ||
+           DatalossReportActor!=11 || !DatalossReportPriority ||
            !DoReconfigurationPriority || !DoReconfigurationReplyPriority ||
            !ChangeConfigurationPriority || !ChangeConfigurationReplyPriority ||
            !ActivatePriority || !ActivateReplyPriority || !DeactivatePriority || !DeactivateReplyPriority || !GetLSNPriority || !GetLSNReplyPriority)
             throw std::runtime_error("native configuration factory metadata mismatch");
-        for(auto name:{u"DoReconfiguration",u"DoReconfigurationReply",u"Activate",u"ActivateReply",u"Deactivate",u"DeactivateReply",u"GetLSN",u"GetLSNReply",u"ChangeConfiguration",u"ChangeConfigurationReply"}) {
+        for(auto name:{u"DoReconfiguration",u"DoReconfigurationReply",u"Activate",u"ActivateReply",u"Deactivate",u"DeactivateReply",u"GetLSN",u"GetLSNReply",u"ChangeConfiguration",u"ChangeConfigurationReply",u"DatalossReport"}) {
             action.action_=text(name);
             std::string ascii; for(const auto ch:std::u16string(name)) ascii.push_back(char(ch));
             run(mode,dir,"action-"+ascii,action);
@@ -587,6 +609,31 @@ int main(int argc,char** argv) {
             std::string ascii; for(const auto ch:std::u16string(name)) ascii.push_back(char(ch));
             run(mode,dir,"action-"+ascii,action);
         }
+        auto operation = [&](const std::string& root, auto value) {
+            run(mode,dir,"default-"+root,value);
+            int counter = 0;
+            rich(value,counter);
+            run(mode,dir,"rich-"+root,value);
+            reject_truncated(value);
+        };
+        operation("application-upgrade", UpgradeDescription{});
+        operation("application-upgrade-reply", NodeUpgradeReplyMessageBody{});
+        operation("fabric-upgrade", FabricUpgradeSpecification{});
+        operation("fabric-upgrade-reply", NodeFabricUpgradeReplyMessageBody{});
+        operation("partitions", PartitionNotificationMessageBody{});
+        operation("partitions-reply", ServiceTypeUpdateReplyMessageBody{});
+        operation("client-fault", ReportFaultRequestMessageBody{});
+        operation("client-fault-reply", ReportFaultReplyMessageBody{});
+        bodyless(mode,dir,"empty-service-busy");
+        bodyless(mode,dir,"empty-fmm-update");
+        for(auto name:{u"NodeUpgradeRequest",u"NodeUpgradeReply",u"CancelApplicationUpgradeRequest",
+                      u"CancelApplicationUpgradeReply",u"NodeFabricUpgradeRequest",u"NodeFabricUpgradeReply",
+                      u"CancelFabricUpgradeRequest",u"CancelFabricUpgradeReply",u"PartitionNotification",
+                      u"PartitionNotificationReply",u"ServiceBusy",u"ClientReportFaultRequest",u"ClientReportFaultReply"}) {
+            action.action_=text(name);
+            std::string ascii; for(const auto ch:std::u16string(name)) ascii.push_back(char(ch));
+            run(mode,dir,"action-"+ascii,action);
+        }
         // Native rejection is executed, not inferred from Rust behavior.
         auto bad=encode(request); bad.resize(bad.size()/2);
         ReplicaMessageBody rejected_request;
@@ -632,7 +679,7 @@ int main(int argc,char** argv) {
         PToPHeader rejected_ptop;
         if(decode(bad,rejected_ptop)) throw std::runtime_error("native accepted truncated PToP");
         ++native_truncation_rejections;
-        if(native_truncation_rejections!=55)
+        if(native_truncation_rejections!=65)
             throw std::runtime_error("native truncation coverage mismatch");
         std::cout << "native rejects " << native_truncation_rejections << " truncations OK\n";
         return 0;

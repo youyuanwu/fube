@@ -50,6 +50,17 @@ pub struct CloseCompletion {
     pub replica: Replica,
     pub error: i64,
 }
+/// Normalized RAReportFault. The local adapter supplies the runtime acquisition,
+/// never the sender. Native IPC staleness deliberately ignores the FT epoch.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ProxyFault {
+    pub unit: PartitionId,
+    pub node: NodeInstance,
+    pub replica: i64,
+    pub instance: i64,
+    pub fault: NativeFaultType,
+    pub acquisition: u64,
+}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HostDown {
     pub unit: PartitionId,
@@ -100,7 +111,7 @@ impl LocalCloseRequest {
     }
 }
 impl CloseMode {
-    fn from_code(code: i64) -> Result<Self> {
+    pub(super) fn from_code(code: i64) -> Result<Self> {
         match code {
             1 => Ok(Self::Delete),
             2 => Ok(Self::Obliterate),
@@ -190,26 +201,72 @@ fn mark_deleted(state: &mut EntityState) {
         state.cleanup_pending = true;
     }
 }
+pub(super) fn closed_state(body: AddInstance, deleted: bool) -> EntityState {
+    EntityState {
+        requested_version: body.service.version.clone(),
+        fm_primary: body.service.stateful,
+        recovered_secondary: None,
+        primary_deactivation: body.service.stateful.then_some((Epoch::default(), -2)),
+        body: Arc::new(body),
+        peer_creation: None,
+        remote_idles: vec![],
+        reconfiguration: None,
+        swap: None,
+        progress_query: None,
+        forced_deactivation: None,
+        configuration: None,
+        intermediate_configuration: None,
+        phase: Phase::Closed,
+        open_token: 0,
+        retry_attempts: 0,
+        open_failures: 0,
+        role_failures: 0,
+        role_error: None,
+        usage: None,
+        last_retry_error: 0,
+        runtime: None,
+        close_mode: None,
+        close_token: 0,
+        local_deleted: deleted,
+        cleanup_pending: deleted,
+        close_failures: 0,
+        registration_failures: 0,
+        close_warning: false,
+        registration_warning: false,
+        fm_stage: FmStage::None,
+        report_sequence: 0,
+        service_description_pending: false,
+        registration_lookups: BTreeMap::new(),
+    }
+}
 pub(super) fn dropped_description(state: &EntityState) -> Replica {
+    dropped_replica(&state.body.replica)
+}
+pub(super) fn dropped_replica(local: &Replica) -> Replica {
     // Native CreateDroppedReplicaDescription resets roles, package, LSNs and endpoints.
     Replica {
-        node: state.body.replica.node.clone(),
-        id: state.body.replica.id,
-        instance: state.body.replica.instance,
+        node: local.node.clone(),
+        id: local.id,
+        instance: local.instance,
         up: false,
         state: NativeReplicaState::Dropped,
         ..Replica::default()
     }
 }
-fn report(state: &EntityState) -> ReplicaUp {
+pub(super) fn report(state: &EntityState) -> ReplicaUp {
+    let mut report = dropped_report(&state.body);
+    report.from_fmm = state.body.unit.id.guid.0 == FM_SERVICE_ID;
+    report
+}
+pub(super) fn dropped_report(body: &AddInstance) -> ReplicaUp {
     ReplicaUp {
         dropped: ObjectArray(vec![FailoverUnitInfo {
-            service: state.body.service.clone(),
-            unit: state.body.unit.clone(),
+            service: body.service.clone(),
+            unit: body.unit.clone(),
             intermediate: Epoch::default(), // native Epoch::InvalidEpoch() == (0,0)
             report_from_primary: false,
             replicas: ObjectArray(vec![ReplicaInfo {
-                description: dropped_description(state),
+                description: dropped_replica(&body.replica),
                 intermediate_role: NativeReplicaRole::None,
             }]),
             // Native TryGetConfigurationInternal deliberately uses false here.
@@ -246,6 +303,8 @@ fn finish_close(state: &mut EntityState, effects: &mut Vec<Effect>) {
     state.close_mode = None;
     state.close_failures = 0;
     state.open_failures = 0;
+    state.role_failures = 0;
+    state.role_error = None;
     state.registration_failures = 0;
     state.close_warning = false;
     state.registration_warning = false;
@@ -591,6 +650,15 @@ pub(super) fn primary_existing(
     add_existing(work, current, body)
 }
 
+pub(super) fn close_transition(current: &EntityState, mode: CloseMode, token: u64) -> Transition {
+    let mut state = current.clone();
+    let mut effects = Vec::new();
+    if !start_close(&mut state, mode, token, &mut effects) {
+        return Transition::ignored(Disposition::IgnoredPending);
+    }
+    changed(state, effects, true)
+}
+
 pub(super) fn transition(
     work: &Submission,
     current: Option<&EntityState>,
@@ -599,6 +667,43 @@ pub(super) fn transition(
 ) -> Result<Transition> {
     let invalid = |_| Failure::Admission("invalid native lifecycle payload");
     match &work.kind {
+        Kind::ReportFault => {
+            let event: ProxyFault = from_slice(&work.bytes).map_err(invalid)?;
+            if !admission.owner_ready || !admission.node_open {
+                return Ok(Transition::ignored(Disposition::IgnoredNotReady));
+            }
+            let Some(current) = current else {
+                return Ok(Transition::ignored(Disposition::IgnoredStale));
+            };
+            let local = &current.body.replica;
+            if current.phase == Phase::Closed
+                || !local.up
+                || event.unit != current.body.unit.id
+                || event.node != local.node
+                || event.replica != local.id
+                || event.instance != local.instance
+                || current
+                    .runtime
+                    .as_ref()
+                    .is_none_or(|r| r.acquisition != event.acquisition)
+            {
+                return Ok(Transition::ignored(Disposition::IgnoredStale));
+            }
+            if current.phase == Phase::Closing {
+                return Ok(Transition::ignored(Disposition::IgnoredPending));
+            }
+            let mode = match event.fault {
+                NativeFaultType::Permanent => CloseMode::Abort,
+                NativeFaultType::Transient if current.body.service.persisted => {
+                    return Err(Failure::Unsupported(
+                        "persisted ReportFault requires Restart",
+                    ));
+                }
+                NativeFaultType::Transient => CloseMode::Drop,
+                _ => return Ok(Transition::ignored(Disposition::IgnoredStale)),
+            };
+            Ok(close_transition(current, mode, work.id))
+        }
         Kind::LocalClose => {
             let request = LocalCloseRequest::decode(&work.bytes)?;
             let mode = match request.mode {
@@ -619,12 +724,7 @@ pub(super) fn transition(
                     "local-only or unopened peer Abort is gated",
                 ));
             }
-            let mut state = current.clone();
-            let mut effects = Vec::new();
-            if !start_close(&mut state, mode, work.id, &mut effects) {
-                return Ok(Transition::ignored(Disposition::IgnoredPending));
-            }
-            Ok(changed(state, effects, true))
+            Ok(close_transition(current, mode, work.id))
         }
         Kind::Remove { source, generation } | Kind::DeleteReplica { source, generation } => {
             admit(source, generation, admission)?;
@@ -661,6 +761,19 @@ pub(super) fn transition(
                         && state.body.replica.id == body.replica.id
                         && body.replica.instance <= state.body.replica.instance
                 });
+                // FM can retry DeleteReplica after a terminal report even
+                // when host loss interrupted the configuration before END.
+                let reported_delete = !request.deletion.0.force
+                    && current.is_some_and(|state| {
+                        state.phase == Phase::Closed
+                            && state.report_sequence != 0
+                            && (state.fm_primary || state.peer_host_loss())
+                            && state.reconfiguration.is_some()
+                            && state.body.unit == body.unit
+                            && state.body.service == body.service
+                            && state.body.replica.id == body.replica.id
+                            && state.body.replica.instance == body.replica.instance
+                    });
                 if current.is_some_and(|s| {
                     s.peer_creation.is_some()
                         && body.unit.current.older_than(s.body.unit.current)
@@ -677,6 +790,7 @@ pub(super) fn transition(
                     || ((body.service.target != 1 || body.service.minimum != 1)
                         && !active_delete
                         && !idle_delete
+                        && !reported_delete
                         && current.is_none_or(|s| {
                             s.phase != Phase::Closed
                                 || s.reconfiguration
@@ -704,6 +818,7 @@ pub(super) fn transition(
                 if let Some(original) = current.filter(|state| state.peer_creation.is_some()) {
                     if original.body.replica.current_role != NativeReplicaRole::Idle
                         && !active_delete
+                        && !reported_delete
                         && !(original.phase == Phase::Closed
                             && original.reconfiguration.as_ref().is_some_and(|c| {
                                 c.stage == ConfigurationStage::Retiring
@@ -739,51 +854,24 @@ pub(super) fn transition(
                     ));
                 }
             }
-            let mut state = current.cloned().unwrap_or_else(|| EntityState {
-                requested_version: body.service.version.clone(),
-                fm_primary: stateful,
-                primary_deactivation: stateful.then_some((Epoch::default(), -2)),
-                peer_creation: None,
-                remote_idles: vec![],
-                reconfiguration: None,
-                swap: None,
-                progress_query: None,
-                forced_deactivation: None,
-                configuration: None,
-                intermediate_configuration: None,
+            let mut state = current.cloned().unwrap_or_else(|| {
                 // TryCreateFailoverUnit constructs from ID, consistency and
                 // service, NOT the incoming previous epoch/target/minimum.
-                body: Arc::new(AddInstance {
-                    unit: FailoverUnit {
-                        id: body.unit.id.clone(),
-                        consistency: body.unit.consistency.clone(),
-                        ..FailoverUnit::default()
+                closed_state(
+                    AddInstance {
+                        unit: FailoverUnit {
+                            id: body.unit.id.clone(),
+                            consistency: body.unit.consistency.clone(),
+                            ..FailoverUnit::default()
+                        },
+                        replica: Replica {
+                            node: admission.local_node.clone(),
+                            ..Replica::default()
+                        },
+                        service: body.service.clone(),
                     },
-                    replica: Replica {
-                        node: admission.local_node.clone(),
-                        ..Replica::default()
-                    },
-                    service: body.service.clone(),
-                }),
-                phase: Phase::Closed,
-                open_token: 0,
-                retry_attempts: 0,
-                open_failures: 0,
-                usage: None,
-                last_retry_error: 0,
-                runtime: None,
-                close_mode: None,
-                close_token: 0,
-                local_deleted: false,
-                cleanup_pending: false,
-                close_failures: 0,
-                registration_failures: 0,
-                close_warning: false,
-                registration_warning: false,
-                fm_stage: FmStage::None,
-                report_sequence: 0,
-                service_description_pending: false,
-                registration_lookups: BTreeMap::new(),
+                    false,
+                )
             });
             let mut durable = current.is_none();
             // UpdateInstanceForClosedReplica executes BEFORE epoch/ID guards.
@@ -1080,11 +1168,8 @@ pub(super) fn transition(
             let effects = vec![Effect::ReplicaUp(Box::new(report(&state)))];
             Ok(changed(state, effects, false))
         }
-        Kind::ReplicaUpReply { source, generation } => {
-            admit(source, generation, admission)?;
-            if generation.number.older_than(&admission.generation) {
-                return Ok(Transition::ignored(Disposition::IgnoredStale));
-            }
+        Kind::ReplicaUpReply { initial, .. } => {
+            // The worker rechecks the sender and its receive generation under the view lock.
             if !admission.owner_ready {
                 return Ok(Transition::ignored(Disposition::IgnoredNotReady));
             }
@@ -1099,6 +1184,15 @@ pub(super) fn transition(
             let Some(current) = current else {
                 return Ok(Transition::ignored(Disposition::IgnoredStale));
             };
+            if body.from_fmm
+                && !initial
+                && (current.phase != Phase::Closed
+                    || current.fm_stage != FmStage::ReplicaDropped
+                    || current.report_sequence == 0
+                    || report(current).dropped.0.first() != Some(info))
+            {
+                return Ok(Transition::ignored(Disposition::IgnoredStale));
+            }
             if info.replicas.0.len() != 1 {
                 return Err(Failure::Unsupported("one local replica per FT is enabled"));
             }
@@ -1107,16 +1201,23 @@ pub(super) fn transition(
                 return Ok(Transition::ignored(Disposition::IgnoredStale));
             }
             if current.body.service.stateful {
-                if !current.fm_primary && !current.peer_terminal_report() {
+                if !current.fm_primary
+                    && !current.peer_terminal_report()
+                    && !(*initial && current.recovered_secondary.is_some())
+                {
                     return Err(Failure::Unsupported(
                         "local stateful terminal-report ACK is gated",
                     ));
                 }
+                // Initial discovery tracks the sent FT in PendingUpload, not
+                // in the live report sequence of a newly loaded tombstone.
                 if current.phase != Phase::Closed
-                    || (!matches!(
-                        current.fm_stage,
-                        FmStage::ReplicaDown | FmStage::ReplicaDropped
-                    ) && current.report_sequence == 0)
+                    || (!*initial
+                        && !matches!(
+                            current.fm_stage,
+                            FmStage::ReplicaDown | FmStage::ReplicaDropped
+                        )
+                        && current.report_sequence == 0)
                     || info.unit != current.body.unit
                     || replica.node != current.body.replica.node
                     || replica.instance != current.body.replica.instance

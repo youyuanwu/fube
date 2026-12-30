@@ -851,6 +851,8 @@ pub(super) fn launches() -> [Launch; 2] {
         replica: i64::from(placement),
         incarnation: 800 + i64::from(placement),
         peers: vec![],
+        survivor_epoch: None,
+        dropped_admission: None,
     })
 }
 fn profile(launch: &Launch) -> ActualProfile {
@@ -3643,14 +3645,26 @@ async fn hold_peer_loss_frame(
     action: &str,
     budget: Duration,
 ) -> Result<furpc::Message> {
+    Ok(hold_peer_loss_incoming(cluster, node, action, budget).await?.message)
+}
+
+async fn hold_peer_loss_incoming(
+    cluster: &mut Cluster,
+    node: usize,
+    action: &str,
+    budget: Duration,
+) -> Result<wire::Incoming> {
     let end = Instant::now() + budget;
     loop {
         for index in 0..cluster.children.len() {
+            if cluster.ledger.placements[index].node_down.is_some() {
+                continue;
+            }
             if let Some(incoming) = cluster.children[index].link.as_ref().unwrap()
                 .receive(Instant::now() + Duration::from_millis(2)).await?
             {
                 if index == node && wire::action(&incoming.message)? == action {
-                    return Ok(incoming.message);
+                    return Ok(incoming);
                 }
                 cluster.receive_message(index, incoming).await?;
             }
@@ -5686,6 +5700,9 @@ async fn capture_removal_round(
     retained: &mut Vec<(usize, wire::Incoming)>,
 ) -> Result<Vec<LfumUpload>> {
     let uploads = begin_removal_lfum_round(cluster, retained).await?;
+    // Supersede each held upload once, not across several independent
+    // process barriers that can outlive its original RPC response slot.
+    reply_older_removal_uploads(cluster, retained).await?;
     let frozen = uploads.iter().map(|u| decode_lfum_upload(&u.message))
         .collect::<std::result::Result<Vec<_>, _>>().map_err(err)?;
     for (index, incoming) in uploads.into_iter().enumerate() {
@@ -5782,7 +5799,7 @@ async fn removal_supersession_lfum(
         }
         None
     };
-    let removing = capture_removal_round(cluster, &held, &mut retained).await?;
+    let removing = capture_removal_round(cluster, &[target - 1], &mut retained).await?;
     if checkpoint == 1 {
         assert_eq!(removing[target - 1].units.0[0].intermediate, removal.configuration.unit.current);
     }
@@ -5824,7 +5841,7 @@ async fn removal_supersession_lfum(
         .map(|n| n["retained_work"]["generations"]["send"].clone()).collect();
     for (index, incoming) in &retained {
         let body = decode_lfum_upload(&incoming.message).map_err(err)?;
-        if body.generation == frozen[*index].generation { assert_eq!(body, frozen[*index]); }
+        if body.generation == removing[*index].generation { assert_eq!(body, removing[*index]); }
     }
     reply_older_removal_uploads(cluster, &mut retained).await?;
     observe_without_fm_scan(cluster, |c| c.status()["nodes"].as_array().unwrap().iter().all(|n|
@@ -8879,6 +8896,7 @@ async fn primary_repair_lfum(cycles: usize, deactivate: bool) {
                 assert!(secondary_work.join(resource).exists(), "LFUM ACK cannot dispose {resource}");
             }
             assert!(data_contact(&promoted, b"write-more\n").contains("committed=2 value=continued"));
+            assert!(!primary_work.join("local-current-configuration.held").exists());
             fs::write(&releases[release_start], b"finish original role so native Close can drain").map_err(err)?;
             let reply = hold_peer_loss_frame(&mut cluster, destination, "NodeDeactivateReply", Duration::from_secs(40)).await?;
             let (reply, owner) = decode_node_deactivate_reply(&reply).map_err(err)?;
@@ -8892,7 +8910,10 @@ async fn primary_repair_lfum(cycles: usize, deactivate: bool) {
             }
             assert_eq!(cluster.ledger.repair_status()["ready"], false);
             assert!(cluster.wait_operation(&rebuild, Duration::ZERO).await.is_err());
-            assert!(!primary_work.join("local-current-configuration.held").exists());
+            // A closed FT can ACK a retried Activate. Even then, END is
+            // blocked at RAP and the FM must not have a completion.
+            assert!(!releases[release_start + 1].exists());
+            assert!(cluster.ledger.repair.as_ref().unwrap().configuration.as_ref().unwrap().reply.is_none());
             assert_eq!(cluster.ledger.placements[destination].profile.as_ref(), Some(&fresh));
             assert!(fresh.runtime_root.exists(), "replica Close is not app-host retirement");
             for index in [primary, survivor] {

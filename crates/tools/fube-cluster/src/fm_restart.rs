@@ -79,6 +79,9 @@ impl Restart {
 
 impl Cluster {
     pub(crate) fn check_fm_restart(&self) -> Result<()> {
+        if self.ra_restart.is_some() {
+            return Err("RA restart owns progress; lifecycle controls are fenced until reconciliation completes".into());
+        }
         if self.fm_restart.is_some() {
             return Err("FM restart owns progress; lifecycle controls are fenced until reconciliation completes".into());
         }

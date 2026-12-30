@@ -76,6 +76,7 @@ pub enum ActionKind {
     RemoveInstanceReply,
     DeleteReplicaReply,
     ChangeConfiguration,
+    DataLossReport,
     DoReconfigurationReply,
     ReplicaEndpointUpdated,
     ReplicaUp,
@@ -147,6 +148,7 @@ impl PendingAction {
             E::RemoveReply(body) => (K::RemoveInstanceReply, unit(&body.unit)),
             E::DeleteReplicaReply(body) => (K::DeleteReplicaReply, unit(&body.unit)),
             E::ChangeConfiguration(body) => (K::ChangeConfiguration, unit(&body.unit)),
+            E::DataLossReport(body) => (K::DataLossReport, unit(&body.unit)),
             E::DoReconfigurationReply(body) => (K::DoReconfigurationReply, unit(&body.unit)),
             E::ReplicaEndpointUpdated(body) => (K::ReplicaEndpointUpdated, unit(&body.unit)),
             E::ServiceTypeStatus { enabled, .. } => (
