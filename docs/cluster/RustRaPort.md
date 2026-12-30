@@ -1858,7 +1858,8 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R5. Survivor loss during rejoin | [R5ah](#r5ah-survivor-loss-during-explicit-removal) rejects removal after survivor loss or replacement. [R5ai](#r5ai-survivor-loss-before-restart-handoff) checks live survivor apps before handoff. [R5aj](#r5aj-survivor-loss-before-recovered-hosting-release) rechecks survivors before Hosting preparation and app launch. [R5ak](#r5ak-survivor-loss-before-recovered-profile-publication) withholds profile publication after app launch. [R5al](#r5al-survivor-loss-before-recovered-profile-admission) blocks admission of an already published profile. [R5am](#r5am-survivor-loss-before-peer-updates) checks both survivors before each peer update. [R5an](#r5an-survivor-loss-before-peer-receipt-acceptance) keeps sent updates pending on survivor loss. [R5ao](#r5ao-survivor-loss-during-peer-connection-confirmation) blocks connection confirmation after survivor loss. | Both survivors must remain live through peer binding. |
 | R5. Survivor loss during rebuild | [R5ap](#r5ap-survivor-loss-before-explicit-rebuild) rejects a new rebuild without undoing rejoin. [R5aq](#r5aq-survivor-loss-during-idle-copy) stops build retries and rejects late copy success. [R5ar](#r5ar-survivor-loss-before-build-reply-acceptance) rechecks both apps before accepting the Ready Idle. [R5as](#r5as-survivor-loss-after-ready-idle-acceptance) preserves the Ready Idle without starting membership admission. [R5at](#r5at-survivor-loss-before-admission-send) withholds the queued send without rolling back the committed epoch. [R5au](#r5au-survivor-loss-during-admission-catch-up) and [R5av](#r5av-survivor-loss-during-admission-deactivation) cover catch-up and deactivation. [R5aw](#r5aw-survivor-loss-during-admission-activation) and [R5ax](#r5ax-survivor-loss-during-the-final-runtime-update) cover activation and the final runtime update. [R5ay](#r5ay-survivor-loss-before-admission-reply-acceptance) checks live owners at FM reply acceptance. | Complete for the embedded volatile profile. Both survivors must remain live through FM acceptance. |
 | R6. Remaining RA dependencies | [R6a](#r6a-independent-fm-and-fmm-generations) separates generations and LFUM uploads. [R6b](#r6b-independent-node-registration-and-initial-uploads) separates startup readiness. [R6c](#r6c-remote-fm-service-epoch-check) checks remote FM epochs. [R6d](#r6d-live-manager-routing) binds live manager links. [R6e](#r6e-application-and-fabric-upgrades) covers upgrades and cancellation, [R6f](#r6f-partition-notifications-and-servicebusy) partition status, [R6g](#r6g-client-queries-and-faults) client operations and [R6h](#r6h-health-and-resource-reporting) reporting. | Complete for the bounded RA endpoints. Deployment adapters, persisted service execution and native handler/interoperability qualification are separate gates. |
-| R7. Persisted lifecycle | [R7a restart](#r7a-persisted-singleton-restart) and [R7b StandBy promotion](#r7b-persisted-standby-primary-promotion) extend the singleton store model. [R7c rebuild](#r7c-persisted-idle-and-secondary-rebuild) and [R7d activation](#r7d-persisted-secondary-activation) cover a 2/1 destination. [R7e build](#r7e-persisted-primary-idle-build) and [R7f removal](#r7f-persisted-primary-idle-removal) cover its Primary. [R7g admission](#r7g-persisted-secondary-admission) joins them. [R7h recovery](#r7h-persisted-pair-recovery) reconfigures a reopened stable pair. [R7i redirect](#r7i-persisted-candidate-redirect) can promote the recovered Secondary. [R7j](#r7j-interrupted-pair-recovery) and [R7k](#r7k-unequal-deactivation-histories) restart selected interrupted rounds. | Interrupted redirected builds, further redirects and live Hosting/RAP execution remain separate. |
+| R7. Persisted lifecycle | [R7a restart](#r7a-persisted-singleton-restart) and [R7b StandBy promotion](#r7b-persisted-standby-primary-promotion) extend the singleton store model. [R7c rebuild](#r7c-persisted-idle-and-secondary-rebuild) and [R7d activation](#r7d-persisted-secondary-activation) cover a 2/1 destination. [R7e build](#r7e-persisted-primary-idle-build) and [R7f removal](#r7f-persisted-primary-idle-removal) cover its Primary. [R7g admission](#r7g-persisted-secondary-admission) joins them. [R7h recovery](#r7h-persisted-pair-recovery) and [R7i redirect](#r7i-persisted-candidate-redirect) reconfigure a reopened pair. [R7j](#r7j-interrupted-pair-recovery) through [R7m](#r7m-repeated-redirects-and-recovery) cover interrupted and repeated rounds. | [Complete for the bounded RA/store model](#r7n-model-qualification). |
+| R8. Live persisted execution | Node admission, Hosting registration, RAP reopen and persisted transient faults remain gated. | Qualify actual copy, recovery and access transitions before admitting a persisted workload. |
 
 For each increment, port native state-machine cases with the same starting
 state, inputs, timers, committed state and outgoing actions. Use a scripted
@@ -2978,7 +2979,7 @@ with only its progress and restore CC roles to PC. Otherwise the new
 Primary catches up and rebuilds the former Primary. The latter moves
 through `P/N/I` on creation, `P/S/I` on deactivation and `P/N/S` while
 RAP activation is pending. Only the committed peer reply and final END
-allow FM completion. Format 5 preserves these roles for reporting, not
+allow FM completion. Formats 5 and 6 preserve these roles for reporting, not
 resumption of a partially completed round.
 
 The [paired tests](../../crates/libs/fube-ra/tests/standby/redirect.rs)
@@ -2986,8 +2987,8 @@ cover stale intent and status, veto and uncertainty, redirect back and
 SQLite reload before and after role reversal. See FM
 `FailoverUnitMessageProcessor.cpp:529–659`, `FailoverUnit.cpp:878–895`
 and RA `FailoverUnit.cpp:189–225,624–695,3427–3441,3543–3578,4153–4191`,
-`Test.StateMachine.cpp:7922–7947`. This is one FM-directed follow-up,
-not an automatic failover loop or a live persisted workload.
+`Test.StateMachine.cpp:7922–7947`. [R7m](#r7m-repeated-redirects-and-recovery)
+extends this exchange without an automatic failover loop.
 
 #### R7j. Interrupted pair recovery
 
@@ -2999,7 +3000,7 @@ and replica identities, matching package versions and one replica-instance
 increment per side. The old remote description cannot authorize a route.
 Neither reload nor binding dispatches work.
 
-FM must explicitly request `P/P` and `S/S` InBuild Up for the reopened
+For ordinary recovery FM must explicitly request `P/P` and `S/S` InBuild Up for the reopened
 instances at the next Primary epoch without data loss. The reports
 determine which previous configuration (PC) the model will accept:
 
@@ -3014,7 +3015,7 @@ The Primary clears its old IC when committing the new FM intent. Both
 nodes query fresh progress and verify the expected deactivation histories.
 No prior status, build, activation or END completion is replayed. The
 [paired cases](../../crates/libs/fube-ra/tests/standby/interrupted.rs)
-exercise nine SQLite restart windows and an uncertain PC replacement.
+exercise SQLite restart windows and an uncertain PC replacement.
 This is a bounded RA model, not FM report collection or quorum selection.
 
 See RA `FailoverUnit.cpp:624–645,931–970,1737–1752,3427–3441`,
@@ -3029,7 +3030,8 @@ before the destination receives `CreateReplica` or commits `Deactivate`.
 The Primary's local [format 6 record](../../crates/libs/fube-ra/src/storage_load.rs)
 adds the peer's last confirmed deactivation epoch and catch-up LSN to
 format 5. The row returns to format 5 when the Primary commits the
-deactivation reply or a new FM round. Older format-5 records still load,
+deactivation reply or commits a new FM intent with evidence of shared
+history. Older format-5 records still load,
 but cannot establish a missing prior history.
 
 After restart, both StandBy reports must agree on the original PC and
@@ -3052,6 +3054,66 @@ The [paired cases](../../crates/libs/fube-ra/tests/standby/interrupted.rs)
 hold LSNs fixed across the deactivation boundary and check that neither
 catch-up nor redirect escapes an uncertain selection write. See
 `FailoverUnit.cpp:735–820,1967–2025,2094–2156,2178–2201`.
+
+#### R7l. Interrupted redirected builds
+
+When FM has redirected the build, the candidate was the **Secondary in PC**.
+Before `CreateReplica` both reopened replicas can report a current Primary
+role. The [report comparison](../../crates/libs/fube-ra/src/standby_membership.rs)
+requires exactly one consistent assignment of candidate and destination,
+using reciprocal identities, PC votes, IC and the saved peer states.
+Neither a single Primary role nor a saved route proves ownership.
+
+| Former Primary's local PC/IC/CC | Recovery after both reopen at the same CC |
+|---|---|
+| `P/N/P` before creation, `P/N/I` during open or build | Keep PC. If the candidate has committed catch-up, check the former Primary against its own earlier history, not the candidate's new one. |
+| `P/S/I` with IC equal to CC | Deactivation committed, even if the reply was lost. Compare fresh progress against the shared history; a higher tail can redirect back. |
+| `P/N/S` awaiting RAP activation | Keep PC and shared history. Do not replay the old activation. |
+| `N/N/S` after activation | The activated CC supplies the next PC, even if the candidate never committed END. |
+
+While PC is retained, FM must request `S/P` and `P/S` to continue with
+the redirected candidate. A fresh `GetLSN` advances the destination's
+epoch without rewriting its votes. See RA `FailoverUnit.cpp:189–225,624–645,931–970,3427–3441`
+and FM `InBuildFailoverUnit.cpp:177–209,479–521,634–640`.
+
+#### R7m. Repeated redirects and recovery
+
+Each `ChangeConfiguration` advertises only the selected peer's progress.
+The sender restores CC roles to PC. The next candidate must have answered
+the previous query; it accepts a new FM intent for exactly one more
+Primary increment, unchanged data-loss version and the original voters.
+FM may echo that answer or omit it. Neither replaces the new status and
+`GetLSN` exchange. The sender accepts the next query only after committing
+its redirect. See FM `FailoverUnitMessageProcessor.cpp:529–659`,
+`FailoverUnit.cpp:878–895` and RA `FailoverUnit.cpp:3543–3578,4153–4191`.
+
+Format 6 retains the peer's **last confirmed** history across new attempts
+until deactivation is confirmed. A second local catch-up cannot substitute
+its own previous LSN for the peer's floor. A retained destination IC from
+an earlier round is not confirmation for the current one.
+
+The [redirect cases](../../crates/libs/fube-ra/tests/standby/redirect.rs)
+alternate candidates through five FM epochs. The
+[interruption matrix](../../crates/libs/fube-ra/tests/standby/interrupted.rs)
+reopens SQLite at admission END and nine boundaries for each candidate,
+including pending Idle open and build. Separate cases repeat host loss
+with and without a lost deactivation acknowledgment.
+
+#### R7n. Model qualification
+
+R7 is complete for the serialized RA/store model: persisted singleton
+restart and promotion, 2/1 build, removal, admission and FM-directed
+recovery with both members present. Committed state controls publication;
+reload restores neither pending work nor serving authority. The paired
+restart cases require matching CC and one instance increment on each
+side. Missing members, divergent CCs and data-loss selection are outside
+this model.
+
+The OpenSF comparisons and scripted Hosting, RAP and peer outcomes are
+not native handler interoperability, power-loss testing or proof of
+application-data recovery. R8 starts at the live [Node admission](../../crates/libs/fube-node/src/local.rs),
+[RA profile](../../crates/libs/fube-ra/src/entity.rs) and
+[transient fault](../../crates/libs/fube-ra/src/lifecycle.rs) gates.
 
 #### Action inventory and ownership
 

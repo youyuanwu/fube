@@ -21,28 +21,26 @@ impl Membership {
         let remote = &self.remote;
         let unit = &body.unit;
         let stable = unit.previous == Epoch::default();
-        if let Some(old) = &self.unconfirmed_peer {
-            if stable
-                || !is_first_round(unit)
-                || local.previous_role != Primary
-                || local.current_role != Primary
-                || remote.previous_role != Secondary
-                || remote.current_role != Secondary
-                || remote.state != InBuild
-                || self.intermediate != unit.current
-                || self.history.epoch != unit.current
-                || !rebuild::valid_history(old, unit.previous)
-                || !old.epoch.primary().older_than(unit.current.primary())
-                || old.catchup_lsn > self.history.catchup_lsn
-            {
-                return Err(Failure::Admission("invalid unconfirmed peer history"));
-            }
-        }
         let recovery = !stable
             && matches!(
                 (local.previous_role, remote.previous_role),
                 (Primary, Secondary) | (Secondary, Primary)
             );
+        if let Some(old) = &self.unconfirmed_peer {
+            if !recovery
+                || local.current_role != Primary
+                || remote.current_role != Secondary
+                || remote.state != InBuild
+                || recovery_round(unit.previous, self.history.epoch) == 0
+                || !rebuild::valid_history(old, self.history.epoch)
+                || (unit.previous.older_than(old.epoch)
+                    && recovery_round(unit.previous, old.epoch) == 0)
+                || !old.epoch.primary().older_than(self.history.epoch.primary())
+                || old.catchup_lsn > self.history.catchup_lsn
+            {
+                return Err(Failure::Admission("invalid unconfirmed peer history"));
+            }
+        }
         let roles = if recovery {
             let intermediate = self.intermediate == unit.current;
             let promoted = self.history.epoch == unit.current;
@@ -62,22 +60,14 @@ impl Membership {
                     | (Idle, StandBy | Ready, Ready, true, true)
                     | (Secondary, StandBy | Ready, Ready, true, false)
             );
-            let prior_catchup = unit.previous.configuration.checked_add(PRIMARY_STEP)
-                == Some(self.history.epoch.configuration)
-                && self.history.epoch.data_loss == unit.current.data_loss
-                && self.history.epoch.configuration.checked_add(PRIMARY_STEP)
-                    == Some(unit.current.configuration)
-                && matches!(
-                    (local.previous_role, local.current_role),
-                    (Primary, Primary) | (Secondary, Secondary | Idle)
-                );
+            let prior_catchup = recovery_round(unit.previous, self.history.epoch) > 0
+                && recovery_round(self.history.epoch, unit.current) > 0;
             // A new DoReconfiguration clears the Primary's IC. A GetLSN
             // does not clear the destination's previous Deactivate evidence.
             let retained_ic = prior_catchup
                 && local.current_role == Idle
                 && self.intermediate == self.history.epoch;
             self.valid_recovery_roles(body, promoted)
-                && unit.previous.data_loss == unit.current.data_loss
                 && (self.intermediate == Epoch::default() || intermediate || retained_ic)
                 && (promoted || prior_catchup || !unit.previous.older_than(self.history.epoch))
                 && phase
@@ -136,19 +126,20 @@ impl Membership {
             local.current_role,
             self.remote.current_role,
         );
-        let second_round = unit.previous.configuration.checked_add(2 * PRIMARY_STEP)
-            == Some(unit.current.configuration);
-        if !is_first_round(unit) && !second_round {
+        let round = recovery_round(unit.previous, unit.current);
+        if round == 0 {
             return false;
         }
         match roles {
             // A fresh FM round after interrupted GetLSN can keep the same
             // candidate and the original PC, rather than exchanging roles.
             (Primary, Primary, Secondary) | (Secondary, Secondary | Idle, Primary) => true,
-            (Secondary, Primary, Secondary) => second_round,
+            (Secondary, Primary, Secondary) => round >= 2,
             // CreateReplica changes only the local role until Deactivate.
-            (Primary, Idle, Secondary) => second_round && !promoted,
-            (Primary, Idle | Secondary, Primary) => second_round && promoted,
+            (Primary, Idle, Secondary) => round >= 2 && !promoted,
+            (Primary, Idle | Secondary, Primary) => {
+                recovery_round(unit.previous, self.history.epoch) >= 2
+            }
             _ => false,
         }
     }
@@ -205,8 +196,22 @@ impl Membership {
     }
 }
 
-pub(super) fn is_first_round(unit: &FailoverUnit) -> bool {
-    unit.previous.configuration.checked_add(PRIMARY_STEP) == Some(unit.current.configuration)
+// Zero is not a recovery round. A retained PC can span multiple exact
+// Primary increments, but every new request must still advance by just one.
+fn recovery_round(pc: Epoch, cc: Epoch) -> i64 {
+    if pc == Epoch::default()
+        || pc.configuration < 0
+        || pc.data_loss != cc.data_loss
+        || cc.configuration <= pc.configuration
+    {
+        return 0;
+    }
+    let delta = cc.configuration - pc.configuration;
+    if delta % PRIMARY_STEP == 0 {
+        delta / PRIMARY_STEP
+    } else {
+        0
+    }
 }
 
 fn reopened_from(local: &Replica, saved: &Replica) -> bool {
@@ -247,7 +252,6 @@ pub(super) fn interrupted_pair(p: &FailoverUnitInfo, s: &FailoverUnitInfo) -> Op
         || p.report_from_primary
         || s.report_from_primary
         || primary.description.current_role != Primary
-        || old_p.description.current_role != Primary
         || old_s.description.current_role != Secondary
         || !reopened_from(&primary.description, &old_p.description)
         || !reopened_from(&secondary.description, &old_s.description)
@@ -258,26 +262,45 @@ pub(super) fn interrupted_pair(p: &FailoverUnitInfo, s: &FailoverUnitInfo) -> Op
         primary.description.previous_role,
         old_s.description.previous_role,
     );
-    let same_pc = is_first_round(&p.unit)
+    let round = recovery_round(p.unit.previous, p.unit.current);
+    // The original Secondary can only start a build after a redirect.
+    let first_build = if pc.0 == Primary { 1 } else { 2 };
+    let recovery =
+        matches!(pc, (Primary, Secondary) | (Secondary, Primary)) && round >= first_build;
+    let same_pc = recovery
         && s.unit.previous == p.unit.previous
-        && pc == (Primary, Secondary)
-        && old_p.description.previous_role == Primary
-        && secondary.description.previous_role == Secondary;
+        && old_p.description.previous_role == pc.0
+        && secondary.description.previous_role == pc.1;
     let no_secondary_ic = s.intermediate == Epoch::default()
         && secondary.intermediate_role == NativeReplicaRole::None
         && old_p.intermediate_role == NativeReplicaRole::None;
+    // GetLSN preserves the destination's configuration. In particular, a
+    // redirected build starts with P/P opposite S/P, then P/I opposite S/P.
+    let destination = (
+        secondary.description.current_role,
+        old_p.description.current_role,
+    );
+    let retained_ic = recovery_round(s.unit.previous, s.intermediate) >= first_build
+        && recovery_round(s.intermediate, s.unit.current) > 0
+        && destination == (Idle, Primary)
+        && secondary.intermediate_role == Secondary
+        && old_p.intermediate_role == Primary;
+    let prior_view = destination == (pc.1, pc.0)
+        || (destination == (Idle, pc.0)
+            && (p.intermediate == p.unit.current || round > first_build))
+        || (pc.0 == Secondary && round >= 3 && matches!(destination, (Idle | Secondary, Primary)));
+    let querying = same_pc
+        && old_s.description.state == InBuild
+        && old_p.description.state == InBuild
+        && (retained_ic || (no_secondary_ic && prior_view));
     if p.intermediate == Epoch::default() {
         // Neither side passed catch-up. The unfinished CC is an epoch fence,
         // not an activated configuration that can replace the original PC.
-        return (same_pc
-            && no_secondary_ic
-            && secondary.description.current_role == Secondary
+        return (querying
             && [primary, old_s]
                 .iter()
-                .all(|r| r.intermediate_role == NativeReplicaRole::None)
-            && old_p.description.state == InBuild
-            && old_s.description.state == InBuild)
-            .then_some(Shared);
+                .all(|r| r.intermediate_role == NativeReplicaRole::None))
+        .then_some(Shared);
     }
 
     if p.intermediate != p.unit.current
@@ -286,17 +309,14 @@ pub(super) fn interrupted_pair(p: &FailoverUnitInfo, s: &FailoverUnitInfo) -> Op
     {
         return None;
     }
-    if same_pc && old_s.description.state == InBuild && old_p.description.state == InBuild {
-        // The Primary committed catch-up. CreateReplica can already have
-        // changed the destination to S/I, but it has not committed Deactivate.
-        return (no_secondary_ic && matches!(secondary.description.current_role, Secondary | Idle))
-            .then_some(PrimaryAdvanced);
+    if querying {
+        return Some(PrimaryAdvanced);
     }
-    if old_p.description.state != Ready {
+    if old_p.description.state != Ready || old_p.description.current_role != Primary {
         return None;
     }
     if same_pc && secondary.description.current_role == Idle {
-        // S/S/I proves Deactivate committed even if its reply was lost.
+        // S/S/I or P/S/I proves Deactivate committed even if its reply was lost.
         return (matches!(old_s.description.state, InBuild | Ready)
             && s.intermediate == s.unit.current
             && secondary.intermediate_role == Secondary
@@ -314,13 +334,9 @@ pub(super) fn interrupted_pair(p: &FailoverUnitInfo, s: &FailoverUnitInfo) -> Op
     }
     // The Secondary cleared PC on activation while the Primary still
     // reports IC. Only their shared CC can now be the next FM baseline.
-    let delta = match pc {
-        (Primary, Idle) => 1,
-        (Primary, Secondary) if is_first_round(&p.unit) => PRIMARY_STEP,
-        (Primary, Secondary) | (Secondary, Primary) => 2 * PRIMARY_STEP,
-        _ => return None,
-    };
-    (p.unit.previous.configuration.checked_add(delta) == Some(p.unit.current.configuration)
+    let admission = pc == (Primary, Idle)
+        && p.unit.previous.configuration.checked_add(1) == Some(p.unit.current.configuration);
+    ((admission || recovery)
         && s.unit.previous == Epoch::default()
         && secondary.description.previous_role == NativeReplicaRole::None
         && old_p.description.previous_role == NativeReplicaRole::None)
@@ -330,7 +346,7 @@ pub(super) fn interrupted_pair(p: &FailoverUnitInfo, s: &FailoverUnitInfo) -> Op
 pub(super) fn recovery_unit(body: &AddInstance, retain_pc: bool) -> Result<FailoverUnit> {
     let mut unit = body.unit.clone();
     if body.replica.state != StandBy
-        || (retain_pc && (unit.previous == Epoch::default() || !is_first_round(&unit)))
+        || (retain_pc && recovery_round(unit.previous, unit.current) == 0)
     {
         return Err(Failure::Admission("unexpected StandBy recovery round"));
     }

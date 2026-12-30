@@ -1,5 +1,5 @@
-//! Both configured replicas have reopened. FM chooses the P/P candidate
-//! and can redirect once to S/P, with fresh status on both replicas.
+//! Both configured replicas have reopened. Each FM selection requires
+//! fresh status on both replicas, even when returning to an earlier candidate.
 use super::*;
 use NativeReplicaRole::{Idle, Primary, Secondary};
 use NativeReplicaState::{InBuild, Ready, StandBy as StandByState};
@@ -62,17 +62,21 @@ impl StandbyDiscovery {
         {
             return Err(Failure::Admission("invalid recovered peer lifetime"));
         }
-        let history = if let Some(report) = report {
+        let (candidate, history) = if let Some(report) = report {
             let local = ft.report();
             let own = &local.replicas.0[0];
-            let (primary, secondary) = if peer.current_role == Primary {
-                (report, own)
-            } else {
-                (own, report)
-            };
-            membership::interrupted_pair(primary, secondary).ok_or(Failure::Admission(
-                "inconsistent interrupted recovery reports",
-            ))?
+            match (
+                membership::interrupted_pair(own, report),
+                membership::interrupted_pair(report, own),
+            ) {
+                (Some(history), None) => (true, history),
+                (None, Some(history)) => (false, history),
+                _ => {
+                    return Err(Failure::Admission(
+                        "inconsistent interrupted recovery reports",
+                    ))
+                }
+            }
         } else if ft.body.unit.previous != Epoch::default()
             || peer.previous_role != NativeReplicaRole::None
             || peer.current_role != saved.current_role
@@ -81,22 +85,27 @@ impl StandbyDiscovery {
                 "interrupted recovery requires both reports",
             ));
         } else {
-            membership::PairHistory::Shared
+            (
+                peer.current_role != Primary,
+                membership::PairHistory::Shared,
+            )
         };
-        if peer.current_role == Primary {
+        if !candidate {
             ft.rebuild = Some(rebuild::State::recovered(
                 peer,
                 member.history.clone(),
                 history,
             ));
         } else {
-            if history == membership::PairHistory::PrimaryAdvanced {
-                ft.primary.older_peer_history = Some(
-                    member
-                        .unconfirmed_peer
-                        .clone()
-                        .ok_or(Failure::Admission("missing pre-catch-up history"))?,
-                );
+            if history == membership::PairHistory::PrimaryAdvanced
+                && member.unconfirmed_peer.is_none()
+            {
+                return Err(Failure::Admission("missing pre-catch-up history"));
+            }
+            if history == membership::PairHistory::PrimaryAdvanced
+                || member.intermediate == Epoch::default()
+            {
+                ft.primary.older_peer_history = member.unconfirmed_peer.clone();
             }
             ft.primary.peer = Some(Box::new(peer));
         }
@@ -104,17 +113,8 @@ impl StandbyDiscovery {
     }
 }
 
-fn previous_vote(replica: &Replica) -> NativeReplicaRole {
-    if replica.current_role == Idle {
-        Secondary
-    } else {
-        replica.current_role
-    }
-}
-
 fn in_build(replica: &Replica, role: NativeReplicaRole) -> Replica {
     let mut result = replica.clone();
-    result.previous_role = previous_vote(replica);
     result.current_role = role;
     result.state = InBuild;
     result
@@ -144,45 +144,45 @@ pub(super) fn start(
     limit: usize,
 ) -> Result<Disposition> {
     let config = &request.configuration;
-    let (peer, echo) = match ft.body.replica.current_role {
-        Primary => (ft.primary.peer.as_deref(), None),
-        Secondary => {
-            let (peer, progress) = ft
-                .rebuild
-                .as_ref()
-                .and_then(|state| state.redirect_candidate())
-                .ok_or(Failure::Admission("no completed recovery progress query"))?;
-            (Some(peer), Some(progress))
-        }
-        _ => return Err(Failure::Admission("not a recovered candidate")),
+    let (mut peer, echo) = if let Some(peer) = ft.primary.peer.as_deref() {
+        (peer.clone(), None)
+    } else {
+        let (peer, progress) = ft
+            .rebuild
+            .as_ref()
+            .and_then(|state| state.redirect_candidate())
+            .ok_or(Failure::Admission("no completed recovery progress query"))?;
+        (peer.clone(), Some(progress))
     };
-    let peer = peer.ok_or(Failure::Admission("unbound recovery peer"))?;
-    let remote = in_build(peer, Secondary);
     let mut member = ft.membership.clone().expect("recovered pair");
-    // A destination that has not cleared PC still votes in the original
-    // configuration, even if its runtime role is Idle.
-    let retain_pc = peer.previous_role == Secondary || echo.is_some();
+    let mut body = ft.body.clone();
+    let retain_pc = peer.previous_role != NativeReplicaRole::None || echo.is_some();
+    if !retain_pc {
+        body.replica.previous_role = Primary;
+        peer.previous_role = Secondary;
+    } else if echo.is_some() {
+        // ChangeConfiguration reverted the sender's CC roles to PC.
+        peer.previous_role = member.remote.previous_role;
+        peer.current_role = peer.previous_role;
+    }
+    let remote = in_build(&peer, Secondary);
     if ft.primary.stage != Stage::StandBy
         || request.phase0_duration != i64::MAX
         || config.unit != membership::recovery_unit(&ft.body, retain_pc)?
         || config.service != ft.body.service
-        || !matches_intent(config, in_build(&ft.body.replica, Primary), echo)
+        || !matches_intent(config, in_build(&body.replica, Primary), echo)
         || !matches_intent(config, remote.clone(), None)
     {
         return Err(Failure::Admission("unexpected StandBy recovery membership"));
     }
-    let mut body = ft.body.clone();
     body.unit = config.unit.clone();
-    body.replica.previous_role = body.replica.current_role;
     body.replica.current_role = Primary;
     member.intermediate = Epoch::default();
-    member.unconfirmed_peer = None;
+    member.unconfirmed_peer = ft.primary.older_peer_history.clone();
     member.remote = remote;
     member.check_size(&body, limit)?;
-    if echo.is_some() {
-        ft.primary.peer = Some(Box::new(peer.clone()));
-        ft.rebuild = None;
-    }
+    ft.primary.peer = Some(Box::new(peer));
+    ft.rebuild = None;
     ft.primary.intent = Some(Box::new(request.clone()));
     ft.primary.propose(Stage::Status, body, Some(member));
     Ok(Disposition::Applied)
@@ -278,7 +278,7 @@ pub(super) fn completion(
                 let mut body = ft.body.clone();
                 body.replica = r.clone();
                 body.replica.state = Ready;
-                if membership::is_first_round(&body.unit) {
+                if member.unconfirmed_peer.is_none() {
                     member.unconfirmed_peer = Some(member.history.clone());
                 }
                 member.history = ReplicaDeactivationInfo {
@@ -342,15 +342,10 @@ impl StandbyDiscovery {
             return Ok(Disposition::IgnoredStale);
         }
         let mut expected = ft.primary.peer.as_deref().expect("bound peer").clone();
-        expected.previous_role = previous_vote(&expected);
         expected.first_lsn = result.replica.first_lsn;
         expected.last_lsn = result.replica.last_lsn;
         let mut member = ft.membership.clone().expect("recovered pair");
-        let peer_history = ft
-            .primary
-            .older_peer_history
-            .as_ref()
-            .unwrap_or(&member.history);
+        let peer_history = member.unconfirmed_peer.as_ref().unwrap_or(&member.history);
         if result.replica != expected
             || reply.deactivation != *peer_history
             || expected.first_lsn < 0

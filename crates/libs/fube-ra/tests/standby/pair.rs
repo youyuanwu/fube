@@ -205,6 +205,36 @@ async fn build_pair(
     progress: &GetLsnReply,
     create: &CreateReplica,
 ) -> Box<Deactivate> {
+    let build = open_pair(primary, peer, progress, create).await;
+    let Action::BuildIdle(local, remote) = &build else {
+        panic!("missing build")
+    };
+    assert_eq!(remote.replication_endpoint, "tcp://idle");
+    let mut built = BuildCompletion {
+        local: local.replica.clone(),
+        unit: local.unit.clone(),
+        remote: *remote.clone(),
+        error: -7,
+        detail: Default::default(),
+    };
+    primary.primary_build_reply(&built).unwrap();
+    assert_eq!(primary.primary_action(ID), Some(build));
+    built.error = 0;
+    primary.primary_build_reply(&built).unwrap();
+    let Action::Deactivate(_, deactivate) = lifecycle::advance(primary).await else {
+        panic!("missing deactivate")
+    };
+    assert_eq!(deactivate.configuration.replicas.0[1].state, Ready);
+    assert_eq!(deactivate.deactivation, create.deactivation);
+    deactivate
+}
+
+async fn open_pair(
+    primary: &mut StandbyDiscovery,
+    peer: &mut StandbyDiscovery,
+    progress: &GetLsnReply,
+    create: &CreateReplica,
+) -> Action {
     let header = generation_header(7);
     let p = primary.local_node().clone();
     let s = peer.local_node().clone();
@@ -232,28 +262,7 @@ async fn build_pair(
     };
     assert_eq!(peer.rebuild_history(ID), Some(&progress.deactivation));
     primary.primary_create_reply(&s, &header, &opened).unwrap();
-    let build = lifecycle::advance(primary).await;
-    let Action::BuildIdle(local, remote) = &build else {
-        panic!("missing build")
-    };
-    assert_eq!(remote.replication_endpoint, "tcp://idle");
-    let mut built = BuildCompletion {
-        local: local.replica.clone(),
-        unit: local.unit.clone(),
-        remote: *remote.clone(),
-        error: -7,
-        detail: Default::default(),
-    };
-    primary.primary_build_reply(&built).unwrap();
-    assert_eq!(primary.primary_action(ID), Some(build));
-    built.error = 0;
-    primary.primary_build_reply(&built).unwrap();
-    let Action::Deactivate(_, deactivate) = lifecycle::advance(primary).await else {
-        panic!("missing deactivate")
-    };
-    assert_eq!(deactivate.configuration.replicas.0[1].state, Ready);
-    assert_eq!(deactivate.deactivation, create.deactivation);
-    deactivate
+    lifecycle::advance(primary).await
 }
 
 async fn deactivate_pair(

@@ -6,15 +6,21 @@ enum Stop {
     AdmissionEnd,
     Catchup,
     BeforeCreate,
+    Opening,
+    Building,
     BeforeDeactivate,
     BeforeAck,
     Deactivated,
     Activating,
     RecoveryEnd,
-    RedirectEnd,
 }
 
-async fn interrupt(p: &mut StandbyDiscovery, s: &mut StandbyDiscovery, stop: Stop) {
+async fn interrupt(
+    p: &mut StandbyDiscovery,
+    s: &mut StandbyDiscovery,
+    stop: Stop,
+    redirected: bool,
+) {
     if stop == Stop::AdmissionEnd {
         let request = ready(p, s).await;
         lifecycle::promote(p, &request).unwrap();
@@ -38,7 +44,7 @@ async fn interrupt(p: &mut StandbyDiscovery, s: &mut StandbyDiscovery, stop: Sto
     let a = reopen(p, TIMER).await;
     let b = reopen(s, TIMER).await;
     let first = bind(p, s, &a, &b);
-    let (primary, peer, answer) = if stop == Stop::RedirectEnd {
+    let (primary, peer, answer) = if redirected {
         let next = redirect::redirect(p, s, &first).await;
         lifecycle::promote(s, &next).unwrap();
         let answer = progress(s, p, 15, 14).await;
@@ -57,13 +63,34 @@ async fn interrupt(p: &mut StandbyDiscovery, s: &mut StandbyDiscovery, stop: Sto
     }
     if matches!(
         stop,
-        Stop::BeforeCreate | Stop::BeforeDeactivate | Stop::BeforeAck
+        Stop::BeforeCreate
+            | Stop::Opening
+            | Stop::Building
+            | Stop::BeforeDeactivate
+            | Stop::BeforeAck
     ) {
         let create = catchup_pair(primary, peer, &answer).await;
-        if stop != Stop::BeforeCreate {
-            let deactivate = build_pair(primary, peer, &answer, &create).await;
-            if stop == Stop::BeforeAck {
-                deactivate_pair(primary, peer, &deactivate).await;
+        match stop {
+            Stop::BeforeCreate => {}
+            Stop::Opening => {
+                peer.create_replica(primary.local_node(), &generation_header(7), &create)
+                    .unwrap();
+                assert!(matches!(
+                    rebuild::commit_action(peer).await,
+                    Peer::ReplicaOpen(..)
+                ));
+            }
+            Stop::Building => {
+                assert!(matches!(
+                    open_pair(primary, peer, &answer, &create).await,
+                    Action::BuildIdle(..)
+                ));
+            }
+            _ => {
+                let deactivate = build_pair(primary, peer, &answer, &create).await;
+                if stop == Stop::BeforeAck {
+                    deactivate_pair(primary, peer, &deactivate).await;
+                }
             }
         }
         return;
@@ -101,15 +128,17 @@ fn bind_reports(
     assert!(primary
         .bind_recovery_peer(ID, s.replicas.0[0].description.clone())
         .is_err());
-    for i in 0..7 {
+    for i in 0..9 {
         let mut bad = s.clone();
         match i {
             0 => bad.unit.current.configuration += 1,
             1 => bad.replicas.0[1].description.instance -= 1,
             2 => bad.replicas.0[0].description.instance -= 1,
             3 => bad.replicas.0[0].intermediate_role = Primary,
-            4 => bad.replicas.0[1].description.current_role = Secondary,
+            4 => bad.replicas.0[1].description.current_role = Idle,
             5 => bad.report_from_primary = true,
+            6 => bad.replicas.0[0].description.previous_role = Idle,
+            7 => bad.replicas.0[1].description.previous_role = Idle,
             _ => bad.replicas.0[0].description.up = false,
         }
         assert!(primary.bind_interrupted_peer(ID, &bad).is_err());
@@ -137,10 +166,7 @@ async fn start_recovery(
     let (s, s_info) = reopen_report(peer, now).await;
     assert_ne!(p.unit.previous, Epoch::default());
     assert_eq!(p.unit.current, s.unit.current);
-    let retain_pc = !matches!(
-        stop,
-        Stop::AdmissionEnd | Stop::RecoveryEnd | Stop::RedirectEnd
-    );
+    let retain_pc = !matches!(stop, Stop::AdmissionEnd | Stop::RecoveryEnd);
     assert_eq!(
         p_info.intermediate == Epoch::default(),
         stop == Stop::Catchup
@@ -150,7 +176,11 @@ async fn start_recovery(
         s.replica.current_role == Idle,
         matches!(
             stop,
-            Stop::BeforeDeactivate | Stop::BeforeAck | Stop::Deactivated
+            Stop::Opening
+                | Stop::Building
+                | Stop::BeforeDeactivate
+                | Stop::BeforeAck
+                | Stop::Deactivated
         )
     );
     bind_reports(primary, peer, &p_info, &s_info);
@@ -162,6 +192,14 @@ async fn start_recovery(
     next.configuration.replicas.0.push(remote);
     if retain_pc {
         next.configuration.unit.previous = p.unit.previous;
+        next.configuration.replicas.0[0].previous_role = p.replica.previous_role;
+        next.configuration.replicas.0[1].previous_role = s.replica.previous_role;
+        if p.replica.previous_role == Secondary {
+            let mut wrong = next.clone();
+            wrong.configuration.replicas.0[0].previous_role = Primary;
+            wrong.configuration.replicas.0[1].previous_role = Secondary;
+            assert!(lifecycle::promote(primary, &wrong).is_err());
+        }
     }
     let mut wrong = next.clone();
     wrong.configuration.unit.previous = if retain_pc {
@@ -178,11 +216,12 @@ async fn recover(primary: &mut StandbyDiscovery, peer: &mut StandbyDiscovery, st
     start(primary, true);
     start(peer, true);
     let next = start_recovery(primary, peer, stop, 0).await;
+    let redirected = primary.local_node().id != peer_source().id;
     let peer_last = match stop {
         // Older history: a larger tail cannot force a redirect, and a
         // smaller tail need only have reached its own catch-up threshold.
         Stop::BeforeCreate => 10,
-        Stop::BeforeDeactivate => 25,
+        Stop::Opening | Stop::Building | Stop::BeforeDeactivate | Stop::BeforeAck => 25,
         _ => 18,
     };
     let answer = progress(primary, peer, 20, peer_last).await;
@@ -190,11 +229,28 @@ async fn recover(primary: &mut StandbyDiscovery, peer: &mut StandbyDiscovery, st
     assert_eq!(
         answer.deactivation.catchup_lsn,
         match stop {
-            Stop::Catchup | Stop::AdmissionEnd | Stop::BeforeCreate | Stop::BeforeDeactivate => 9,
-            Stop::RecoveryEnd | Stop::BeforeAck | Stop::Deactivated | Stop::Activating => 12,
-            Stop::RedirectEnd => 15,
+            Stop::Catchup
+            | Stop::AdmissionEnd
+            | Stop::BeforeCreate
+            | Stop::Opening
+            | Stop::Building
+            | Stop::BeforeDeactivate => 9,
+            _ if redirected => 15,
+            _ => 12,
         }
     );
+    if stop == Stop::BeforeAck {
+        let Action::ChangeConfiguration(config) = lifecycle::advance(primary).await else {
+            panic!("committed Deactivate should make the higher tail eligible")
+        };
+        let intent = redirect::follow(&next, &config);
+        lifecycle::promote(peer, &intent).unwrap();
+        let fresh = progress(peer, primary, 28, 23).await;
+        assert_eq!(fresh.deactivation, answer.deactivation);
+        let action = rebuild_pair(peer, primary, &fresh).await;
+        finish_pair(peer, primary, action).await;
+        return;
+    }
     let activate = rebuild_pair(primary, peer, &answer).await;
     finish_pair(primary, peer, activate).await;
     let Some(Action::Reply(reply)) = primary.primary_action(ID) else {
@@ -206,12 +262,63 @@ async fn recover(primary: &mut StandbyDiscovery, peer: &mut StandbyDiscovery, st
 }
 
 #[tokio::test]
+async fn repeated_redirected_builds_keep_the_last_confirmed_peer_history() {
+    for initial in [Stop::BeforeDeactivate, Stop::BeforeAck] {
+        let (mut peer, store, _) = post_fixup_at(&peer_source(), [saved()], WAIT).await;
+        let (mut primary, other, _) = post_fixup([destination()], WAIT).await;
+        interrupt(&mut peer, &mut primary, initial, true).await;
+        let Some(Action::Deactivate(_, first)) = primary.primary_action(ID) else {
+            panic!("expected redirected deactivation")
+        };
+        let expected = peer.rebuild_history(ID).unwrap().clone();
+        assert_eq!(expected == first.deactivation, initial == Stop::BeforeAck);
+        let mut previous = first;
+        for (round, stop) in [initial, Stop::BeforeDeactivate, Stop::BeforeDeactivate]
+            .into_iter()
+            .enumerate()
+        {
+            let replicas = &previous.configuration.replicas.0;
+            for (model, replica) in [(&mut primary, &replicas[0]), (&mut peer, &replicas[1])] {
+                model.transient_fault(ID, replica).unwrap();
+                assert_eq!(model.restart_host_down(ID, replica), Disposition::Applied);
+            }
+            let now = (round as i64 + 2) * TIMER;
+            let next = start_recovery(&mut primary, &mut peer, stop, now).await;
+            assert_eq!(
+                next.configuration.unit.previous,
+                previous.configuration.unit.previous
+            );
+            let tail = if stop == Stop::BeforeAck { 18 } else { 30 };
+            let answer = progress(&mut primary, &mut peer, 20 + round as i64, tail).await;
+            assert_eq!(answer.deactivation, expected);
+            assert_eq!(
+                peer.deactivate_rebuild(primary.local_node(), &generation_header(7), &previous),
+                Ok(Disposition::IgnoredStale)
+            );
+            if round == 2 {
+                let action = rebuild_pair(&mut primary, &mut peer, &answer).await;
+                finish_pair(&mut primary, &mut peer, action).await;
+                assert_eq!(
+                    peer.rebuild_history(ID).unwrap().epoch,
+                    next.configuration.unit.current
+                );
+            } else {
+                let create = catchup_pair(&mut primary, &mut peer, &answer).await;
+                previous = build_pair(&mut primary, &mut peer, &answer, &create).await;
+            }
+        }
+        store.close().await.unwrap();
+        other.close().await.unwrap();
+    }
+}
+
+#[tokio::test]
 async fn only_committed_deactivation_makes_a_larger_peer_lsn_eligible() {
     for stop in [Stop::BeforeDeactivate, Stop::BeforeAck] {
         let (mut primary, store, hooks) =
             post_fixup_at(&peer_source(), [saved()], Duration::from_millis(100)).await;
         let (mut peer, other, _) = post_fixup([destination()], WAIT).await;
-        interrupt(&mut primary, &mut peer, stop).await;
+        interrupt(&mut primary, &mut peer, stop, false).await;
         let Some(Action::Deactivate(_, old)) = primary.primary_action(ID) else {
             panic!("expected outstanding deactivation")
         };
@@ -263,7 +370,7 @@ async fn replacing_a_stale_pc_waits_for_the_original_operation_and_rejects_old_e
     let (mut primary, store, hooks) =
         post_fixup_at(&peer_source(), [saved()], Duration::from_millis(100)).await;
     let (mut peer, other, _) = post_fixup([destination()], WAIT).await;
-    interrupt(&mut primary, &mut peer, Stop::AdmissionEnd).await;
+    interrupt(&mut primary, &mut peer, Stop::AdmissionEnd, false).await;
     let old_end = lifecycle::completion(&primary.primary_action(ID).unwrap());
     for (model, replica) in [
         (&mut primary, &old_end.replicas.0[0]),
@@ -317,17 +424,23 @@ async fn replacing_a_stale_pc_waits_for_the_original_operation_and_rejects_old_e
 
 #[tokio::test]
 async fn sqlite_interruption_requires_fresh_reports_and_fm_selection_of_the_correct_pc() {
-    for stop in [
+    let stops = [
         Stop::AdmissionEnd,
         Stop::Catchup,
         Stop::BeforeCreate,
+        Stop::Opening,
+        Stop::Building,
         Stop::BeforeDeactivate,
         Stop::BeforeAck,
         Stop::Deactivated,
         Stop::Activating,
         Stop::RecoveryEnd,
-        Stop::RedirectEnd,
-    ] {
+    ];
+    for (stop, redirected) in stops
+        .into_iter()
+        .map(|stop| (stop, false))
+        .chain(stops.into_iter().skip(1).map(|stop| (stop, true)))
+    {
         let dir = private_directory();
         let p = dir.0.join("primary.sqlite");
         let s = dir.0.join("secondary.sqlite");
@@ -341,13 +454,13 @@ async fn sqlite_interruption_requires_fresh_reports_and_fm_selection_of_the_corr
         };
         let (mut primary, store) = seed(&p, &pid, saved()).await;
         let (mut peer, other) = seed(&s, &sid, destination()).await;
-        interrupt(&mut primary, &mut peer, stop).await;
+        interrupt(&mut primary, &mut peer, stop, redirected).await;
         drop((primary, peer));
         store.close().await.unwrap();
         other.close().await.unwrap();
         let (mut primary, store) = load(&p, &pid, peer_source()).await;
         let (mut peer, other) = load(&s, &sid, admission().local_node).await;
-        if stop == Stop::RedirectEnd {
+        if redirected {
             recover(&mut peer, &mut primary, stop).await;
         } else {
             recover(&mut primary, &mut peer, stop).await;

@@ -2,6 +2,31 @@
 //! LSNs, but the new candidate runs its own GetLSN round.
 use super::*;
 
+pub(super) fn follow(previous: &DoReconfiguration, change: &Configuration) -> DoReconfiguration {
+    assert_eq!(change.unit, previous.configuration.unit);
+    let [sender, selected] = change.replicas.0.as_slice() else {
+        panic!("expected two voters")
+    };
+    assert_eq!((sender.first_lsn, sender.last_lsn), (-1, -1));
+    assert_eq!(sender.current_role, Primary);
+    assert_eq!(selected.current_role, Secondary);
+    let mut next = previous.clone();
+    next.configuration.unit.current.configuration += 0x1_0000_0001;
+    for member in &mut next.configuration.replicas.0 {
+        if member.node == selected.node {
+            member.current_role = Primary;
+            member.first_lsn = selected.first_lsn;
+            member.last_lsn = selected.last_lsn;
+        } else {
+            assert_eq!(member.node, sender.node);
+            member.current_role = Secondary;
+            member.first_lsn = -1;
+            member.last_lsn = -1;
+        }
+    }
+    next
+}
+
 pub(super) async fn redirect(
     former: &mut StandbyDiscovery,
     candidate: &mut StandbyDiscovery,
@@ -11,15 +36,8 @@ pub(super) async fn redirect(
     let Action::ChangeConfiguration(change) = lifecycle::advance(former).await else {
         panic!("missing redirect")
     };
-    let mut next = first.clone();
-    let config = &mut next.configuration;
-    config.unit.current.configuration += 0x1_0000_0001;
-    config.replicas.0[0].current_role = Secondary;
-    let selected = &mut config.replicas.0[1];
-    selected.current_role = Primary;
-    selected.first_lsn = change.replicas.0[1].first_lsn;
-    selected.last_lsn = change.replicas.0[1].last_lsn;
-    assert_eq!(selected.last_lsn, 13);
+    let next = follow(first, &change);
+    assert_eq!(next.configuration.replicas.0[1].last_lsn, 13);
     for i in 0..7 {
         let mut bad = next.clone();
         let config = &mut bad.configuration;
@@ -43,6 +61,59 @@ pub(super) async fn redirect(
         Some(Action::ChangeConfiguration(change))
     );
     next
+}
+
+#[tokio::test]
+async fn repeated_redirects_keep_the_original_votes_and_require_fresh_progress() {
+    let (mut a, store, _) = post_fixup_at(&peer_source(), [saved()], WAIT).await;
+    let (mut b, other, _) = post_fixup([destination()], WAIT).await;
+    let result = admit(&mut a, &mut b).await;
+    for (model, replica) in [
+        (&mut a, &result.replicas.0[0]),
+        (&mut b, &result.replicas.0[1]),
+    ] {
+        model.transient_fault(ID, replica).unwrap();
+        assert_eq!(model.restart_host_down(ID, replica), Disposition::Applied);
+    }
+    let p = reopen(&mut a, TIMER).await;
+    let s = reopen(&mut b, TIMER).await;
+    let mut intent = bind(&mut a, &mut b, &p, &s);
+    let (mut candidate, mut peer) = (&mut a, &mut b);
+    for last in [12, 15, 18, 21] {
+        let answer = progress(candidate, peer, last, last + 1).await;
+        let Action::ChangeConfiguration(change) = lifecycle::advance(candidate).await else {
+            panic!("expected another FM selection")
+        };
+        assert_eq!(change.unit.previous, result.unit.current);
+        assert_eq!(change.replicas.0[1].last_lsn, last + 1);
+        let next = follow(&intent, &change);
+        let mut wrong = next.clone();
+        wrong.configuration.unit.current.configuration += 0x1_0000_0001;
+        assert!(lifecycle::promote(peer, &wrong).is_err());
+        wrong = next.clone();
+        wrong.configuration.unit.previous = intent.configuration.unit.current;
+        assert!(lifecycle::promote(peer, &wrong).is_err());
+        assert!(matches!(peer.rebuild_action(ID), Some(Peer::GetLsnReply(_, r)) if *r == answer));
+        assert_eq!(lifecycle::promote(peer, &next), Ok(Disposition::Applied));
+        assert!(peer.rebuild_action(ID).is_none() && peer.primary_action(ID).is_none());
+        assert!(matches!(
+            candidate.primary_action(ID),
+            Some(Action::ChangeConfiguration(_))
+        ));
+        std::mem::swap(&mut candidate, &mut peer);
+        intent = next;
+    }
+    let answer = progress(candidate, peer, 26, 26).await;
+    let action = rebuild_pair(candidate, peer, &answer).await;
+    finish_pair(candidate, peer, action).await;
+    let Some(Action::Reply(reply)) = candidate.primary_action(ID) else {
+        panic!("missing final FM reply")
+    };
+    assert_eq!(reply.unit.current, intent.configuration.unit.current);
+    assert_eq!(reply.replicas.0[0].node, p.replica.node);
+    assert_eq!(reply.replicas.0[0].last_lsn, 26);
+    other.close().await.unwrap();
+    store.close().await.unwrap();
 }
 
 #[tokio::test]

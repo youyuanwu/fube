@@ -49,7 +49,8 @@ impl State {
             return None;
         };
         let peer = self.primary.as_ref()?;
-        (peer.current_role == Primary && !self.writing()).then_some((peer, &reply.replica.replica))
+        (self.pair_history == PairHistory::Shared && !self.writing())
+            .then_some((peer, &reply.replica.replica))
     }
 
     pub(super) fn recovered(
@@ -267,9 +268,13 @@ impl StandbyDiscovery {
         if *request != membership::query(&body, &body.replica) {
             return Err(Failure::Admission("unexpected recovered progress query"));
         }
-        body.replica.previous_role = Secondary;
-        member.remote = state.primary.clone().expect("bound Primary");
-        member.remote.previous_role = Primary;
+        if ft.body.unit.previous == Epoch::default() {
+            body.replica.previous_role = Secondary;
+            member.remote.previous_role = Primary;
+        }
+        let primary = state.primary.as_ref().expect("bound Primary");
+        member.remote.node = primary.node.clone();
+        member.remote.instance = primary.instance;
         member.remote.state = InBuild;
         member.check_size(&body, limit)?;
         state.propose(Stage::Status, body, state.history.clone(), Some(member));
@@ -300,7 +305,7 @@ impl StandbyDiscovery {
         {
             return Ok(Disposition::IgnoredNotReady);
         }
-        if peer.node != *source || peer.current_role != Secondary {
+        if peer.node != *source {
             return Err(Failure::Admission("unexpected redirect candidate"));
         }
         // CopyCCToPC preserves an existing PC. GetLSN changes the epoch,
@@ -440,7 +445,8 @@ impl StandbyDiscovery {
         let mut history = state.history.clone();
         // CopyCCToPC only for a configured member. An explicit Idle build
         // discards PC; an S/S rebuild keeps the old history until Deactivate.
-        if member.current_role == Secondary
+        if ft.membership.is_none()
+            && member.current_role == Secondary
             && local.current_role == Secondary
             && local.previous_role != Secondary
         {
@@ -894,7 +900,13 @@ fn validate_config<'a>(
                 && p.up
                 && p.state == Ready
                 && p.current_role == Primary
-                && (history.is_none() || p.previous_role == primary.current_role)
+                && (history.is_none()
+                    || p.previous_role
+                        == match local.previous_role {
+                            Primary => Secondary,
+                            Secondary => Primary,
+                            _ => primary.current_role,
+                        })
                 // Recovery bound a StandBy. Its authenticated Primary may
                 // publish a new endpoint at catch-up, before Deactivate.
                 && if primary.state == NativeReplicaState::StandBy && history.is_some() {
