@@ -3459,6 +3459,8 @@ async fn rejected_primary(
     let runtime = receive.await.unwrap();
     assert!(result.is_err());
     assert!(runtime.create_transaction().is_err());
+    // Keep the host executor alive until async abort releases the log locks.
+    runtime.cleanup_done.wait().await.as_ref().clone().unwrap();
     drop(host);
     runtime
 }
