@@ -772,15 +772,25 @@ durability across Node loss nor exactly-once network delivery.
 
 ### R9a-b. Typed operations on configured links
 
-**Implemented first slice:** the [wire contract](../../crates/libs/fube-node/src/control/wire/contract.rs)
+**Implemented on configured links:** the [wire contract](../../crates/libs/fube-node/src/control/wire/contract.rs)
 generates request constructors and intake variants for 15 FM commands,
 plus typed sends and `FmReport` decoding for 19 one-way results and reports.
 The same rows drive bounded raw body checks. All configured roles share
 route definitions between router registration and envelope validation,
 including the narrower FMM allowlists. The public `NodeRequest` and
-`FmReport` APIs are unchanged. Bootstrap correlations, generation updates,
-upgrade and partition operations, deprecated calls and peer codecs still
-use specialized bindings. This does not change handover admission.
+`FmReport` APIs are unchanged.
+
+The [correlated exchange rows](../../crates/libs/fube-node/src/control/wire/contract/exchanges.rs)
+bind the request body and generation policy to the handler input, reply
+actor, action, encoder and generation policy. Immediate and deferred
+handlers use the same typed exchange. `Incoming::bootstrap_method()`
+and `is_generation_update()` identify the original admitted route, even
+if the raw message view changes. Neither grants reply authority. Only the
+original consuming slot can answer; the typed client checks the exact
+method, source and generation. `GenerationUpdate` remains one-way with
+an epoch body from FM and no body from FMM. Upgrade and partition
+operations, deprecated calls and peer codecs still use specialized
+bindings. This does not enable logical handover.
 
 **R9a:** Declare each supported operation once in Rust. Generate typed
 clients, distinct operation variants, receiver registration, dispatch and
@@ -793,7 +803,9 @@ For example, these ordinary-FM operations all use high priority:
 |---|---|---|---|
 | `AddReplica` | RA, `AddReplica` | FM header | One-way command |
 | `AddReplicaReply` | FM, `AddReplicaReply` | None | New one-way result |
+| `NodeUp` | FM, `NodeUp` | None on send | Request; `NodeUpAck` to RS with generation header |
 | `LFUMUpload` | FM, `LfumUpload` | In body | Request; only its original response context can return `LFUMUploadReply` to RA with empty body and generation header |
+| `GenerationProposal` | RA, empty | FM header | Request; `GenerationProposalReply` to FM without generation header. The reply actor stays FM even for an FMM proposal. |
 
 Use existing [protocol bodies](../../crates/libs/fube-ra/src/protocol.rs),
 `fubst` and `furpc`. Check rows against the [native registry](NativeRaRegistry.csv)
@@ -808,7 +820,7 @@ authority to answer a correlated call.
 versa, plus the independent [native codec fixtures](../../tests/ra_protocol/README.md).
 Reject duplicate rows, wrong roles, malformed bodies, invalid headers and
 stale correlations. Migrate configured links first, including their
-[session allowlists](../../crates/libs/fube-node/src/control/wire/session.rs#L446).
+[session allowlists](../../crates/libs/fube-node/src/control/wire/session.rs#L472).
 Keep any raw compatibility wrapper on the same dispatch path.
 
 ### R9c-d. Independent progress and route authority
@@ -909,7 +921,7 @@ pairs into logical routing. Preserve Kuberic's exact successor, fresh
 generation, parent rechecks and inventory policy. Its
 [serial negotiation](https://github.com/youyuanwu/kuberic/blob/4c36c3ff20e9ea0cd9c65211162e018aa38eecc0/kuberic-fm/src/recovery.rs#L572-L652)
 waits for LFUM immediately after sending `GenerationUpdate`, with a
-[three-second receive deadline](../../crates/libs/fube-node/src/control/wire.rs#L215-L217)
+[three-second receive deadline](../../crates/libs/fube-node/src/control/wire.rs#L190-L192)
 inside a [45-second recovery budget](https://github.com/youyuanwu/kuberic/blob/4c36c3ff20e9ea0cd9c65211162e018aa38eecc0/kuberic-fm/src/runtime.rs#L315-L319).
 Coordinate readiness before starting that exchange or explicitly budget
 the wait for copy. Delay discovery and copy independently, including a

@@ -132,6 +132,7 @@ pub struct Incoming {
     pub message: Message,
     pub reply: Option<ResponseSlot>,
     pub source: Source,
+    route: &'static super::contract::Route,
     pub(super) one_way: Option<OneWaySlot>,
     pub(super) prepared: Option<super::one_way::Prepared>,
     pub(in crate::control) fm_check: Option<(
@@ -141,6 +142,15 @@ pub struct Incoming {
 }
 
 impl Incoming {
+    /// Original request identity, independent of the mutable raw message and reply slot.
+    pub fn bootstrap_method(&self) -> Option<super::BootstrapMethod> {
+        self.route.request
+    }
+
+    pub fn is_generation_update(&self) -> bool {
+        self.route.action == super::contract::GENERATION_UPDATE.action
+    }
+
     pub fn action(&self) -> super::Result<String> {
         match &self.prepared {
             Some(prepared) => Ok(prepared.action.clone()),
@@ -206,10 +216,19 @@ impl ResponseSlot {
         }
         bounded(&message)?;
         let props = super::Properties::new(&message)?;
-        match self.role {
-            Role::Fm | Role::Fmm => super::ack(&message, &props)?,
-            Role::Node | Role::NodeToFmm => super::proposal_ack(&message, &props)?,
-            Role::Peer => return Err(Error::Unsupported("peer RPC")),
+        if !self
+            .role
+            .routes()
+            .filter_map(|route| route.request)
+            .any(|method| method.accepts_reply(&props))
+        {
+            return Err(match self.role {
+                Role::Fm | Role::Fmm => Error::Protocol("unsupported bootstrap reply"),
+                Role::Node | Role::NodeToFmm => {
+                    Error::Protocol("unsupported generation proposal reply")
+                }
+                Role::Peer => Error::Unsupported("peer RPC"),
+            });
         }
         self.response
             .send(Ok(IngressResponse::Reply(message)))
@@ -236,14 +255,13 @@ impl Service<Request<Body>> for Ingress {
             .expect("furpc received context")
             .source()
             .clone();
-        let expects_reply = request.headers().effective().expects_reply;
         let mut builder = Message::builder().body(request.body().clone());
         for header in request.headers().records() {
             builder = builder.append_header(header.to_owned());
         }
         let result = builder.build().and_then(|message| {
-            inbound(self.role, &message)?;
-            let (response, one_way, receive) = if expects_reply {
+            let route = inbound(self.role, &message)?;
+            let (response, one_way, receive) = if route.request.is_some() {
                 let (tx, rx) = oneshot::channel();
                 (
                     Some(ResponseSlot {
@@ -269,6 +287,7 @@ impl Service<Request<Body>> for Ingress {
             self.tx
                 .try_send(Incoming {
                     message,
+                    route,
                     source,
                     reply: response,
                     one_way,
@@ -454,7 +473,7 @@ pub(super) async fn establish(
         let limits = IngressLimits {
             max_body_bytes: super::LIMIT,
         };
-        router = if route.request {
+        router = if route.request.is_some() {
             router.request(
                 actor,
                 route.action,

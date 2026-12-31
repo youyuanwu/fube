@@ -2,7 +2,6 @@
 use super::{err, Result, MAX_BODY_BYTES as LIMIT};
 use fube_ra::protocol::{
     GenerationHeader, NodeInstance, Owner, FMM_ACTOR, FM_ACTOR, GENERATION_HEADER, RA_ACTOR,
-    RS_ACTOR,
 };
 use fubst::serde::from_slice_with_budget;
 use furpc::{Body, HeaderId, HeaderRecord, Headers, Message};
@@ -27,6 +26,7 @@ mod peer_intake;
 mod session;
 mod targets;
 pub use bootstrap::{DeferredReply, LfumUploadRequest, ReplyOutcome};
+pub use contract::Method as BootstrapMethod;
 pub(super) use fm_client::FmClient;
 pub(super) use fm_intake::{generation_parts, Incoming as FmIncoming};
 pub use fm_server::{FmPayload, FmReport};
@@ -140,60 +140,35 @@ fn bounded_headers(headers: &Headers) -> furpc::Result<()> {
     }
     Ok(())
 }
-fn ack(message: &Message, props: &Properties) -> furpc::Result<()> {
-    bounded(message)?;
-    if !matches!(
-        (props.actor, props.action.as_str()),
-        (RS_ACTOR, "NodeUpAck") | (RA_ACTOR, "LFUMUploadReply")
-    ) || props.expects_reply
-        || props.uncorrelated_reply
-        || !props.high_priority
-    {
-        return Err(furpc::Error::Protocol("unsupported bootstrap reply"));
-    }
-    Ok(())
-}
-fn proposal_ack(message: &Message, props: &Properties) -> furpc::Result<()> {
-    bounded(message)?;
-    if props.actor != FM_ACTOR
-        || props.action != "GenerationProposalReply"
-        || props.expects_reply
-        || props.uncorrelated_reply
-        || !props.high_priority
-    {
-        return Err(furpc::Error::Protocol(
-            "unsupported generation proposal reply",
-        ));
-    }
-    Ok(())
-}
-fn peer_profile(headers: &Headers, props: &Properties) -> furpc::Result<()> {
-    if !Role::Peer.accepts(props)
-        || headers
-            .records()
-            .filter(|header| header.id().get() == GENERATION_HEADER)
-            .count()
-            != 1
+fn peer_profile(headers: &Headers, props: &Properties) -> furpc::Result<&'static contract::Route> {
+    if headers
+        .records()
+        .filter(|header| header.id().get() == GENERATION_HEADER)
+        .count()
+        != 1
     {
         return Err(furpc::Error::Protocol("unsupported peer ingress"));
     }
-    Ok(())
+    Role::Peer
+        .route(props)
+        .ok_or(furpc::Error::Protocol("unsupported peer ingress"))
 }
-fn inbound(role: Role, message: &Message) -> furpc::Result<()> {
+fn inbound(role: Role, message: &Message) -> furpc::Result<&'static contract::Route> {
     let props = Properties::new(message)?;
     bounded(message)?;
     profile(role, message.headers(), &props)
 }
-fn profile(role: Role, headers: &Headers, props: &Properties) -> furpc::Result<()> {
+fn profile(
+    role: Role,
+    headers: &Headers,
+    props: &Properties,
+) -> furpc::Result<&'static contract::Route> {
     let error = match role {
         Role::Fm | Role::Fmm => "unsupported FM ingress",
         Role::Node | Role::NodeToFmm => "unsupported node ingress",
         Role::Peer => return peer_profile(headers, props),
     };
-    if !role.accepts(props) {
-        return Err(furpc::Error::Protocol(error));
-    }
-    Ok(())
+    role.route(props).ok_or(furpc::Error::Protocol(error))
 }
 fn outbound(role: Role, message: &Message, request: bool) -> furpc::Result<()> {
     bounded(message)?;
@@ -210,7 +185,7 @@ fn outbound_headers(role: Role, headers: &Headers, request: bool) -> furpc::Resu
         // RPC adds ExpectsReply below outbound policy.
         props.expects_reply = request;
     }
-    profile(role.counterpart(), headers, &props)
+    profile(role.counterpart(), headers, &props).map(drop)
 }
 pub fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(3)
@@ -374,13 +349,10 @@ impl Link {
             .filter(|header| header.id().get() == GENERATION_HEADER);
         if let Some(header) = generations.next() {
             let generation: GenerationHeader = decode(header.value())?;
-            let generation_independent = matches!(
-                Properties::from_headers(headers)
-                    .map_err(err)?
-                    .action
-                    .as_str(),
-                "GenerationProposal" | "GenerationUpdate" | "LFUMUploadReply"
-            );
+            let action = Properties::from_headers(headers).map_err(err)?.action;
+            let generation_independent = action == contract::Method::GenerationProposal.action()
+                || action == contract::GENERATION_UPDATE.action
+                || action == contract::Method::LfumUpload.reply().1;
             if generations.next().is_some()
                 || generation.for_fm_replica != self.session.role().is_master()
             {
@@ -685,6 +657,7 @@ pub(crate) mod tests {
         let generation = node.generation();
         let (reply, ()) = tokio::join!(node.node_up(&up), async {
             let mut incoming = fm.receive_checked(deadline()).await.unwrap().unwrap();
+            assert_eq!(incoming.bootstrap_method(), Some(BootstrapMethod::NodeUp));
             assert_eq!(incoming.message.headers().effective().actor.get(), 11);
             assert_eq!(decode_node_up(&incoming.message).unwrap(), up);
             incoming
@@ -744,16 +717,17 @@ pub(crate) mod tests {
                     .body(Body::from_bytes(vec![0xff]).unwrap())
                     .build()
                     .unwrap();
-                incoming
-                    .reply
-                    .take()
-                    .unwrap()
-                    .lfum_upload(&fm, |decoded| {
-                        calls += 1;
-                        assert_eq!(decoded, body);
-                        Ok(generation.clone())
-                    })
-                    .await
+                let slot = incoming.reply.take().unwrap();
+                assert_eq!(
+                    incoming.bootstrap_method(),
+                    Some(BootstrapMethod::LfumUpload)
+                );
+                slot.lfum_upload(&fm, |decoded| {
+                    calls += 1;
+                    assert_eq!(decoded, body);
+                    Ok(generation.clone())
+                })
+                .await
             }
         );
         assert_eq!(calls, 1);

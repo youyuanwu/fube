@@ -7,6 +7,12 @@ use super::{
 use fube_ra::protocol::*;
 use furpc::{CodecError, DecodeBuf, Decoder};
 
+mod exchanges;
+pub use exchanges::Method;
+pub(super) use exchanges::{
+    check_exchange, Exchange, Propose, Register, RequestGeneration, Upload,
+};
+
 #[derive(Clone, Copy)]
 enum Managers {
     FmOnly,
@@ -17,7 +23,7 @@ use Managers::*;
 pub(super) struct Route {
     pub action: &'static str,
     pub high_priority: bool,
-    pub request: bool,
+    pub request: Option<Method>,
     managers: Managers,
 }
 
@@ -26,15 +32,15 @@ impl Route {
         Self {
             action,
             high_priority,
-            request: false,
+            request: None,
             managers,
         }
     }
 
-    const fn request(action: &'static str) -> Self {
+    const fn request(method: Method) -> Self {
         Self {
-            request: true,
-            ..Self::one_way(action, true, Both)
+            request: Some(method),
+            ..Self::one_way(method.action(), true, Both)
         }
     }
 
@@ -185,10 +191,11 @@ reports! {
         |payload| Self::ServiceTypeStatus { enabled: false, payload };
 }
 
-// Bootstrap, upgrade and deprecated calls retain their specialized codecs.
+pub(super) const GENERATION_UPDATE: Route = Route::one_way("GenerationUpdate", true, Both);
+
 const NODE_ROUTES: &[Route] = &[
-    Route::request("GenerationProposal"),
-    Route::one_way("GenerationUpdate", true, Both),
+    Route::request(Method::GenerationProposal),
+    GENERATION_UPDATE,
     Route::one_way("ChangeConfigurationReply", true, FmOnly),
     Route::one_way("ServiceBusy", true, Both),
     Route::one_way("PartitionNotificationReply", false, FmOnly),
@@ -199,8 +206,8 @@ const NODE_ROUTES: &[Route] = &[
 ];
 
 const FM_ROUTES: &[Route] = &[
-    Route::request("NodeUp"),
-    Route::request("LFUMUpload"),
+    Route::request(Method::NodeUp),
+    Route::request(Method::LfumUpload),
     Route::one_way("NodeUpgradeReply", false, FmOnly),
     Route::one_way("CancelApplicationUpgradeReply", false, FmOnly),
     Route::one_way("NodeFabricUpgradeReply", true, FmOnly),
@@ -250,14 +257,15 @@ impl Role {
             .filter(move |route| !self.is_master() || matches!(route.managers, Both))
     }
 
-    pub(super) fn accepts(self, props: &Properties) -> bool {
-        props.actor == self.receiver_actor()
-            && !props.uncorrelated_reply
-            && self.routes().any(|route| {
-                route.action == props.action
-                    && route.request == props.expects_reply
-                    && route.high_priority == props.high_priority
-            })
+    pub(super) fn route(self, props: &Properties) -> Option<&'static Route> {
+        if props.actor != self.receiver_actor() || props.uncorrelated_reply {
+            return None;
+        }
+        self.routes().find(|route| {
+            route.action == props.action
+                && route.request.is_some() == props.expects_reply
+                && route.high_priority == props.high_priority
+        })
     }
 }
 
@@ -294,6 +302,20 @@ mod tests {
                     "missing native {actor} route for {}",
                     route.action
                 );
+                if let Some(method) = route.request {
+                    let (actor, action) = method.reply();
+                    let receiver = match actor {
+                        FM_ACTOR => "FM",
+                        RA_ACTOR => "RA",
+                        RS_ACTOR => "RS",
+                        _ => panic!("unexpected correlated reply actor for {action}"),
+                    };
+                    assert!(
+                        registry.contains(&(action, receiver)),
+                        "missing native {receiver} reply for {action}"
+                    );
+                    assert!(!role.counterpart().routes().any(|r| r.action == action));
+                }
             }
         }
     }
@@ -313,10 +335,10 @@ mod tests {
             assert!(inbound(sender, &message).is_err());
             let mut props = Properties::new(&message).unwrap();
             props.high_priority = false;
-            assert!(!receiver.accepts(&props));
+            assert!(receiver.route(&props).is_none());
             props.high_priority = true;
             props.actor = master.receiver_actor();
-            assert!(!master.accepts(&props));
+            assert!(master.route(&props).is_none());
         }
     }
 }

@@ -825,7 +825,13 @@ async fn proposal_decision_precedes_update_and_upload_completes_independently() 
     let fm = f.fm.clone();
     let proposed = header.clone();
     let request = tokio::spawn(async move { fm.generation_proposal(&proposed).await });
-    let proposal = f.local.receive(deadline()).await.unwrap().unwrap();
+    let mut proposal = f.local.receive(deadline()).await.unwrap().unwrap();
+    proposal.message = generation_update_message(&GenerationUpdate::default(), &header).unwrap();
+    assert_eq!(
+        proposal.bootstrap_method(),
+        Some(wire::BootstrapMethod::GenerationProposal)
+    );
+    assert!(!proposal.is_generation_update());
     assert!(matches!(
         f.owner.admit_fm(f.id, proposal).unwrap(),
         Admission::Accepted
@@ -833,7 +839,10 @@ async fn proposal_decision_precedes_update_and_upload_completes_independently() 
     f.fm.send(generation_update_message(&GenerationUpdate::default(), &header).unwrap())
         .await
         .unwrap();
-    let update = f.local.receive(deadline()).await.unwrap().unwrap();
+    let mut update = f.local.receive(deadline()).await.unwrap().unwrap();
+    update.message = generation_proposal_message(&header).unwrap();
+    assert!(update.is_generation_update());
+    assert_eq!(update.bootstrap_method(), None);
     let Admission::Retained(update) = f.owner.admit_fm(f.id, update).unwrap() else {
         panic!("update overtook proposal");
     };

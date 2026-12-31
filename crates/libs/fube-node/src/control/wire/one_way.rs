@@ -1,8 +1,8 @@
 //! Original-Link sends and original-invocation typed handoffs, not domain completion.
 use super::{
-    bootstrap::decode_body, bounded, deadline, err, fm_intake, fm_server::FmReport,
-    outbound_headers, peer_intake, session::OneWaySlot, Headers, Link, Message, Properties, Result,
-    Role, LIMIT,
+    bootstrap::decode_body, bounded, contract::GENERATION_UPDATE, deadline, err, fm_intake,
+    fm_server::FmReport, outbound_headers, peer_intake, session::OneWaySlot, Headers, Link,
+    Message, Properties, Result, Role, LIMIT,
 };
 use fube_ra::protocol::{FailoverUnitReply, GenerationHeader, GenerationUpdate};
 use furpc::{
@@ -229,8 +229,10 @@ fn node(headers: &Headers, src: &mut DecodeBuf<'_>) -> std::result::Result<Call,
         | "PartitionNotificationReply"
         | "ServiceBusy" => super::operations::operation(headers, src, &action)
             .map(|op| Call::Operation(Box::new(op))),
-        "GenerationUpdate" => peer_intake::Payload::decode_parts(headers, src, "GenerationUpdate")
-            .map(Call::GenerationUpdate),
+        action if action == GENERATION_UPDATE.action => {
+            peer_intake::Payload::decode_parts(headers, src, GENERATION_UPDATE.action)
+                .map(Call::GenerationUpdate)
+        }
         "ChangeConfigurationReply" => {
             peer_intake::Payload::decode_parts(headers, src, "ChangeConfigurationReply")
                 .map(Call::Deprecated)
@@ -244,7 +246,7 @@ fn master_node(
     src: &mut DecodeBuf<'_>,
 ) -> std::result::Result<Call, CodecError> {
     let props = Properties::from_headers(headers).map_err(CodecError::invalid_payload)?;
-    if props.action != "GenerationUpdate" {
+    if props.action != GENERATION_UPDATE.action {
         return node(headers, src);
     }
     if !src.is_empty() {
@@ -379,6 +381,7 @@ pub(super) fn discard(
         .action;
     if let Some(result) = super::contract::check_command(&action, src)
         .or_else(|| super::contract::check_report(&action, src))
+        .or_else(|| super::contract::check_exchange(&action, src))
     {
         return result;
     }
@@ -396,18 +399,7 @@ pub(super) fn discard(
         "ActivateReply" => body!(ActivateReply),
         "Deactivate" => body!(Deactivate),
         "DeactivateReply" => body!(DeactivateReply),
-        "GenerationProposal" | "LFUMUploadReply" if src.is_empty() => Ok(()),
-        "GenerationProposal" => Err(CodecError::invalid_payload(
-            "GenerationProposal must be bodyless",
-        )),
-        "LFUMUploadReply" => Err(CodecError::invalid_payload(
-            "LFUMUploadReply must be bodyless",
-        )),
-        "LFUMUpload" => body!(LfumUpload),
-        "GenerationProposalReply" => body!(GenerationProposalReply),
-        "GenerationUpdate" => body!(GenerationUpdate),
-        "NodeUp" => body!(NodeUp),
-        "NodeUpAck" => body!(NodeUpAck),
+        action if action == GENERATION_UPDATE.action => body!(GenerationUpdate),
         "NodeUpgradeRequest" | "CancelApplicationUpgradeRequest" => body!(UpgradeDescription),
         "NodeUpgradeReply" | "CancelApplicationUpgradeReply" => body!(NodeUpgradeReply),
         "NodeFabricUpgradeRequest" | "CancelFabricUpgradeRequest" => {

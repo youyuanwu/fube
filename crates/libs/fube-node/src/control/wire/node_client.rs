@@ -1,5 +1,5 @@
 //! FM-to-Node profiles; selection, generation advancement and retries stay in FM.
-use super::{err, one_way, Link, Result, Role, LIMIT};
+use super::{contract::GENERATION_UPDATE, err, one_way, Link, Result, Role, LIMIT};
 use fube_ra::protocol::*;
 use furpc::Request;
 use serde::Serialize;
@@ -74,7 +74,12 @@ impl NodeRequest<GenerationUpdate> {
                 "FMM generation control is not supported",
             )));
         }
-        Self::new(body, "GenerationUpdate", true, generation)
+        Self::new(
+            body,
+            GENERATION_UPDATE.action,
+            GENERATION_UPDATE.high_priority,
+            generation,
+        )
     }
 }
 
@@ -97,7 +102,13 @@ impl NodeClient {
         if !generation.for_fm_replica {
             return Err("FMM generation header required".into());
         }
-        let request = one_way::request((), "GenerationUpdate", RA_ACTOR, true, Some(generation))?;
+        let request = one_way::request(
+            (),
+            GENERATION_UPDATE.action,
+            RA_ACTOR,
+            GENERATION_UPDATE.high_priority,
+            Some(generation),
+        )?;
         self.sender
             .send_with(request, super::bootstrap::EmptyEncoder)
             .await

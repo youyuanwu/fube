@@ -82,7 +82,7 @@ impl Payload<GenerationUpdate> {
     pub(super) fn empty_generation_update(headers: &Headers) -> Self {
         Self {
             headers: headers.clone(),
-            action: "GenerationUpdate",
+            action: super::contract::GENERATION_UPDATE.action,
             body: GenerationUpdate::default(),
         }
     }

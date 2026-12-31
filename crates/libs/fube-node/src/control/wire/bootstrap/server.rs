@@ -1,34 +1,28 @@
 //! Deferred typed handlers; the caller keeps domain state and commit policy.
 use super::{
-    bounded_parts, decode_body, err, one_way, unique, Body, CodecError, DecodeBuf, Decoder,
-    EmptyEncoder, Encoder, Error, FubstEncoder, GenerationHeader, GenerationProposalReply,
-    LfumUpload, Link, Method, NodeUp, NodeUpAck, Properties, Request, Result, GENERATION_HEADER,
-    LIMIT, RA_ACTOR,
+    bounded_parts, err, unique, Body, CodecError, DecodeBuf, Decoder, Error, Exchange,
+    GenerationHeader, GenerationProposalReply, LfumUpload, Link, Method, NodeUp, NodeUpAck,
+    Properties, Propose, Register, Request, Result, Upload, GENERATION_HEADER, LIMIT,
 };
-use crate::control::wire::session::ResponseSlot;
+use crate::control::wire::{contract::RequestGeneration, one_way, session::ResponseSlot};
 use furpc::{header, HeaderId, Reply};
 use std::{
     future::Future,
+    marker::PhantomData,
     pin::Pin,
     task::{Context, Poll},
 };
 use tokio::sync::oneshot;
 use tower_service::Service;
 
-enum Call {
-    NodeUp(NodeUp),
-    LfumUpload(LfumUpload),
-    GenerationProposal(GenerationHeader),
-}
-
-struct ServerDecoder {
-    method: Method,
+struct ServerDecoder<M> {
+    marker: PhantomData<M>,
     budget: usize,
     generation: Option<GenerationHeader>,
 }
 
-impl ServerDecoder {
-    fn admitted(method: Method, link: &Link, request: &Request<Body>) -> Result<Self> {
+impl<M: Exchange> ServerDecoder<M> {
+    fn admitted(link: &Link, request: &Request<Body>) -> Result<Self> {
         let context = request
             .context()
             .ok_or("bootstrap missing original request context")?;
@@ -38,15 +32,13 @@ impl ServerDecoder {
         bounded_parts(request.headers(), request.body()).map_err(err)?;
         let headers = request.headers();
         let props = Properties::from_headers(headers).map_err(err)?;
-        let expected = match method {
-            Method::NodeUp => (link.session.role().manager_actor(), "NodeUp"),
-            Method::LfumUpload => (link.session.role().manager_actor(), "LFUMUpload"),
-            Method::GenerationProposal => (RA_ACTOR, "GenerationProposal"),
-        };
-        if (props.actor, props.action.as_str()) != expected
-            || !props.expects_reply
-            || props.uncorrelated_reply
-            || !props.high_priority
+        let method = M::METHOD;
+        if link
+            .session
+            .role()
+            .route(&props)
+            .and_then(|route| route.request)
+            != Some(method)
         {
             return Err("unsupported bootstrap invocation".into());
         }
@@ -62,8 +54,8 @@ impl ServerDecoder {
                 .checked_sub(action.value().len().saturating_mul(2))
                 .ok_or("bootstrap decode allocation")?;
         }
-        let generation = match method {
-            Method::GenerationProposal => {
+        let generation = match M::GENERATION {
+            RequestGeneration::Header => {
                 if !request.body().is_empty() {
                     return Err("GenerationProposal must be bodyless".into());
                 }
@@ -73,7 +65,7 @@ impl ServerDecoder {
                         .value(),
                 )?)
             }
-            Method::LfumUpload => {
+            RequestGeneration::InBody => {
                 if headers
                     .records()
                     .any(|header| header.id().get() == GENERATION_HEADER)
@@ -82,46 +74,30 @@ impl ServerDecoder {
                 }
                 None
             }
-            Method::NodeUp => None,
+            RequestGeneration::Unspecified => None,
         };
         Ok(Self {
-            method,
+            marker: PhantomData,
             budget,
             generation,
         })
     }
 }
 
-impl Decoder for ServerDecoder {
-    type Item = Call;
+impl<M: Exchange> Decoder for ServerDecoder<M> {
+    type Item = M::Input;
 
-    fn decode(&mut self, src: &mut DecodeBuf<'_>) -> std::result::Result<Call, CodecError> {
-        match self.method {
-            Method::NodeUp => decode_body(src, self.budget).map(Call::NodeUp),
-            Method::LfumUpload => decode_body(src, self.budget).map(Call::LfumUpload),
-            Method::GenerationProposal => {
-                if !src.is_empty() {
-                    return Err(CodecError::invalid_payload(
-                        "GenerationProposal must be bodyless",
-                    ));
-                }
-                self.generation
-                    .take()
-                    .map(Call::GenerationProposal)
-                    .ok_or_else(|| {
-                        CodecError::invalid_payload("GenerationProposal missing generation")
-                    })
-            }
-        }
+    fn decode(&mut self, src: &mut DecodeBuf<'_>) -> std::result::Result<Self::Item, CodecError> {
+        M::decode(src, self.budget, self.generation.take())
     }
 }
 
-struct Handoff<T> {
-    call: Option<oneshot::Sender<Call>>,
+struct Handoff<I, T> {
+    call: Option<oneshot::Sender<I>>,
     reply: Option<oneshot::Receiver<Result<Reply<T>>>>,
 }
 
-impl<T: Send + 'static> Service<Request<Call>> for Handoff<T> {
+impl<I: Send, T: Send + 'static> Service<Request<I>> for Handoff<I, T> {
     type Response = Reply<T>;
     type Error = String;
     type Future = Pin<Box<dyn Future<Output = Result<Self::Response>> + Send>>;
@@ -130,7 +106,7 @@ impl<T: Send + 'static> Service<Request<Call>> for Handoff<T> {
         Poll::Ready(Ok(()))
     }
 
-    fn call(&mut self, request: Request<Call>) -> Self::Future {
+    fn call(&mut self, request: Request<I>) -> Self::Future {
         let prepared = (|| {
             self.call
                 .take()
@@ -145,12 +121,15 @@ impl<T: Send + 'static> Service<Request<Call>> for Handoff<T> {
     }
 }
 
-fn reply<T>(
+fn prepare_reply<T>(
     link: &Link,
     method: Method,
     body: T,
     generation: Option<&GenerationHeader>,
 ) -> Result<Reply<T>> {
+    if generation.is_some() != method.reply_generation() {
+        return Err("wrong bootstrap reply generation policy".into());
+    }
     if generation.is_some_and(|header| header.for_fm_replica != link.session.role().is_master()) {
         return Err("bootstrap reply belongs to another manager".into());
     }
@@ -186,7 +165,7 @@ impl<T: Send + 'static> DeferredReply<T> {
     }
 
     async fn finish(self, body: T, generation: Option<GenerationHeader>) -> Result<ReplyOutcome> {
-        let prepared = reply(&self.link, self.method, body, generation.as_ref());
+        let prepared = prepare_reply(&self.link, self.method, body, generation.as_ref());
         // The owned runner reports why it retired, including a failed preparation.
         let _ = self.reply.send(prepared);
         self.work.await
@@ -207,48 +186,22 @@ impl ResponseSlot {
         self,
         link: &Link,
     ) -> Result<(GenerationHeader, DeferredReply<GenerationProposalReply>)> {
-        let (call, reply) = self
-            .prepare(
-                link,
-                Method::GenerationProposal,
-                FubstEncoder::<GenerationProposalReply>::default(),
-            )
-            .await?;
-        match call {
-            Call::GenerationProposal(header) => Ok((header, reply)),
-            _ => Err("mismatched GenerationProposal invocation".into()),
-        }
+        self.prepare::<Propose>(link).await
     }
 
     pub async fn prepare_node_up(self, link: &Link) -> Result<(NodeUp, DeferredReply<NodeUpAck>)> {
-        let (call, reply) = self
-            .prepare(link, Method::NodeUp, FubstEncoder::<NodeUpAck>::default())
-            .await?;
-        match call {
-            Call::NodeUp(body) => Ok((body, reply)),
-            _ => Err("mismatched NodeUp invocation".into()),
-        }
+        self.prepare::<Register>(link).await
     }
 
     pub async fn prepare_lfum_upload(self, link: &Link) -> Result<(LfumUpload, DeferredReply<()>)> {
-        let (call, reply) = self.prepare(link, Method::LfumUpload, EmptyEncoder).await?;
-        match call {
-            Call::LfumUpload(body) => Ok((body, reply)),
-            _ => Err("mismatched LFUMUpload invocation".into()),
-        }
+        self.prepare::<Upload>(link).await
     }
 
-    async fn prepare<E>(
+    async fn prepare<M: Exchange>(
         self,
         link: &Link,
-        method: Method,
-        encoder: E,
-    ) -> Result<(Call, DeferredReply<E::Item>)>
-    where
-        E: Encoder + Send + 'static,
-        E::Item: Send + 'static,
-    {
-        let decoder = match ServerDecoder::admitted(method, link, &self.request) {
+    ) -> Result<(M::Input, DeferredReply<M::Output>)> {
+        let decoder = match ServerDecoder::<M>::admitted(link, &self.request) {
             Ok(decoder) => decoder,
             Err(source) => {
                 let _ = self.response.send(Err(Error::Codec {
@@ -266,7 +219,13 @@ impl ResponseSlot {
         };
         let mut work: Pin<Box<dyn Future<Output = Result<ReplyOutcome>> + Send>> =
             Box::pin(async move {
-                let encoded = furpc::server::unary(service, self.request, decoder, encoder).await;
+                let encoded = furpc::server::unary(
+                    service,
+                    self.request,
+                    decoder,
+                    M::ReplyEncoder::default(),
+                )
+                .await;
                 let error = encoded.as_ref().err().map(err);
                 let sent = self.response.send(encoded);
                 if let Some(error) = error {
@@ -290,7 +249,7 @@ impl ResponseSlot {
             call,
             DeferredReply {
                 link: link.clone(),
-                method,
+                method: M::METHOD,
                 reply,
                 work,
             },
@@ -302,17 +261,8 @@ impl ResponseSlot {
         link: &Link,
         handler: impl FnOnce(NodeUp) -> Result<(NodeUpAck, GenerationHeader)> + Send,
     ) -> Result<(NodeUpAck, GenerationHeader)> {
-        self.unary(
-            link,
-            Method::NodeUp,
-            |call| match call {
-                Call::NodeUp(body) => handler(body),
-                _ => Err("mismatched NodeUp invocation".into()),
-            },
-            |result| reply(link, Method::NodeUp, result.0.clone(), Some(&result.1)),
-            FubstEncoder::<NodeUpAck>::default(),
-        )
-        .await
+        self.unary::<Register, _>(link, handler, |result| (result.0.clone(), Some(&result.1)))
+            .await
     }
 
     pub async fn lfum_upload(
@@ -320,17 +270,8 @@ impl ResponseSlot {
         link: &Link,
         handler: impl FnOnce(LfumUpload) -> Result<GenerationHeader> + Send,
     ) -> Result<GenerationHeader> {
-        self.unary(
-            link,
-            Method::LfumUpload,
-            |call| match call {
-                Call::LfumUpload(body) => handler(body),
-                _ => Err("mismatched LFUMUpload invocation".into()),
-            },
-            |generation| reply(link, Method::LfumUpload, (), Some(generation)),
-            EmptyEncoder,
-        )
-        .await
+        self.unary::<Upload, _>(link, handler, |generation| ((), Some(generation)))
+            .await
     }
 
     pub async fn generation_proposal(
@@ -338,33 +279,20 @@ impl ResponseSlot {
         link: &Link,
         handler: impl FnOnce(GenerationHeader) -> Result<GenerationProposalReply> + Send,
     ) -> Result<GenerationProposalReply> {
-        self.unary(
-            link,
-            Method::GenerationProposal,
-            |call| match call {
-                Call::GenerationProposal(header) => handler(header),
-                _ => Err("mismatched GenerationProposal invocation".into()),
-            },
-            |result| reply(link, Method::GenerationProposal, result.clone(), None),
-            FubstEncoder::<GenerationProposalReply>::default(),
-        )
-        .await
+        self.unary::<Propose, _>(link, handler, |result| (result.clone(), None))
+            .await
     }
 
-    async fn unary<R, E>(
+    async fn unary<M: Exchange, R>(
         self,
         link: &Link,
-        method: Method,
-        handler: impl FnOnce(Call) -> Result<R> + Send,
-        prepare: impl FnOnce(&R) -> Result<Reply<E::Item>> + Send,
-        encoder: E,
+        handler: impl FnOnce(M::Input) -> Result<R> + Send,
+        parts: impl FnOnce(&R) -> (M::Output, Option<&GenerationHeader>) + Send,
     ) -> Result<R>
     where
         R: Send,
-        E: Encoder + Send,
-        E::Item: Send + 'static,
     {
-        let decoder = match ServerDecoder::admitted(method, link, &self.request) {
+        let decoder = match ServerDecoder::<M>::admitted(link, &self.request) {
             Ok(decoder) => decoder,
             Err(source) => {
                 let error = Error::Codec {
@@ -384,11 +312,14 @@ impl ResponseSlot {
         };
         // Co-poll the typed service and borrowed domain handler, never spawn a task.
         let (encoded, handled) = tokio::join!(
-            furpc::server::unary(service, self.request, decoder, encoder),
+            furpc::server::unary(service, self.request, decoder, M::ReplyEncoder::default()),
             async {
                 let call = receive.await.map_err(|_| err(Error::Closed))?;
                 let result = handler(call);
-                let prepared = result.as_ref().map_err(Clone::clone).and_then(prepare);
+                let prepared = result.as_ref().map_err(Clone::clone).and_then(|result| {
+                    let (body, generation) = parts(result);
+                    prepare_reply(link, M::METHOD, body, generation)
+                });
                 reply.send(prepared).map_err(|_| err(Error::Closed))?;
                 result
             }
@@ -411,6 +342,30 @@ mod tests {
         generation_proposal_message, generation_proposal_reply_message, lfum_upload_message,
         lfum_upload_reply_message, node_up_ack_message, node_up_message,
     };
+
+    #[tokio::test]
+    async fn deferred_proposal_cannot_send_an_inventory_style_generation_header() {
+        let (node, fm) = links(false).await;
+        let generation = fm.generation();
+        let (client, server) = tokio::join!(fm.generation_proposal(&generation), async {
+            let incoming = node.receive(deadline()).await.unwrap().unwrap();
+            let (_, reply) = incoming
+                .reply
+                .unwrap()
+                .prepare_proposal(&node)
+                .await
+                .unwrap();
+            reply
+                .send(GenerationProposalReply::default(), generation.clone())
+                .await
+        });
+        assert!(server
+            .unwrap_err()
+            .contains("wrong bootstrap reply generation policy"));
+        assert!(client.is_err());
+        node.close().await.unwrap();
+        fm.close().await.unwrap();
+    }
 
     #[tokio::test]
     async fn typed_bootstrap_replies_match_independent_native_factories_including_empty_lfum() {

@@ -16,7 +16,7 @@ pub(in crate::control) fn decode_generation_update(
         headers: &Headers,
         src: &mut DecodeBuf<'_>,
     ) -> std::result::Result<Payload<GenerationUpdate>, CodecError> {
-        Payload::decode_parts(headers, src, "GenerationUpdate")
+        Payload::decode_parts(headers, src, super::contract::GENERATION_UPDATE.action)
     }
     generation_parts(one_way::decode_message(message, parse)?, Owner::Fm)
 }

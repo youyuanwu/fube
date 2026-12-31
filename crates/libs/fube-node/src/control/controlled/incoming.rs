@@ -31,14 +31,14 @@ impl ControlledNode {
             return Err("inactive FM binding".into());
         }
         let link = &self.fm.link;
-        let action = frame.action()?;
-        if action != "GenerationProposal" {
+        let proposal = frame.bootstrap_method() == Some(wire::BootstrapMethod::GenerationProposal);
+        if !proposal {
             frame.prepared_on(link)?;
         }
         if self.proposal.is_some() {
             return Ok(Admission::Retained(Box::new(frame)));
         }
-        if matches!(action.as_str(), "GenerationProposal" | "GenerationUpdate") {
+        if proposal || frame.is_generation_update() {
             if self.shutdown.is_some()
                 || !matches!(
                     self.handover,
@@ -50,7 +50,7 @@ impl ControlledNode {
             if self.responses.len() == SLOTS {
                 return Ok(Admission::Retained(Box::new(frame)));
             }
-            if action == "GenerationProposal" {
+            if proposal {
                 let slot = frame.reply.take().ok_or("missing proposal response slot")?;
                 let link = link.clone();
                 self.proposal = Some(Box::pin(async move { slot.prepare_proposal(&link).await }));
@@ -96,12 +96,14 @@ impl ControlledNode {
             Handover::Draining(_)
                 if !self.handover.ordinary()
                     || !matches!(
-                        action.as_str(),
-                        "ReplicaUpReply"
-                            | "ServiceTypeNotificationReply"
-                            | "ServiceTypeEnabledReply"
-                            | "ServiceTypeDisabledReply"
-                            | "ReplicaEndpointUpdatedReply"
+                        &frame.prepared_on(link)?.call,
+                        wire::OneWayCall::Fm(
+                            wire::FmIncoming::ReplicaUpReply(_)
+                                | wire::FmIncoming::ServiceTypeNotificationReply(_)
+                                | wire::FmIncoming::ServiceTypeEnabledReply(_)
+                                | wire::FmIncoming::ServiceTypeDisabledReply(_)
+                                | wire::FmIncoming::ReplicaEndpointUpdatedReply(_)
+                        )
                     ) =>
             {
                 return Err("only completion traffic allowed during FM drain".into());

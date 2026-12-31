@@ -653,28 +653,28 @@ impl Ingress {
         incoming: &mut wire::Incoming,
     ) -> Result<Option<Admission>> {
         link.ra_owner(executor)?;
-        match incoming.action()?.as_str() {
-            "GenerationProposal" => {
-                incoming
-                    .reply
-                    .take()
-                    .ok_or("GenerationProposal missing consuming request context")?
-                    .generation_proposal(link, |header| {
-                        executor
-                            .process_generation_proposal(link.remote(), &header)
-                            .map_err(err)
-                    })
-                    .await?;
-            }
-            "GenerationUpdate" => match Self::generation_update(executor, link, incoming)? {
+        if incoming.bootstrap_method() == Some(wire::BootstrapMethod::GenerationProposal) {
+            incoming
+                .reply
+                .take()
+                .ok_or("GenerationProposal missing consuming request context")?
+                .generation_proposal(link, |header| {
+                    executor
+                        .process_generation_proposal(link.remote(), &header)
+                        .map_err(err)
+                })
+                .await?;
+        } else if incoming.is_generation_update() {
+            match Self::generation_update(executor, link, incoming)? {
                 Update::Retained => return Ok(Some(Admission::Retained)),
                 Update::Reject(proposed) => {
                     let mut client = wire::FmClient::new(link)?;
                     client.generation_update_reject(&proposed).await?;
                 }
                 Update::Accepted => {}
-            },
-            _ => return Ok(None),
+            }
+        } else {
+            return Ok(None);
         }
         Ok(Some(Admission::Submitted(None)))
     }
