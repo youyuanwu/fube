@@ -293,6 +293,26 @@ after cancellation). Only then call `into_node` and `start` with the same
 package. The package version stays fixed; the host, IPC session, registration
 and usage acquisition are new. Successful reopen grants no client access.
 
+### Persisted singleton Node loss
+
+For [R11a-b](RustRaPort.md#r11a-b-persisted-singleton-node-loss), the
+original supervisor must receive `Node::persisted_singleton_report` over
+its trusted launch channel **while the Node is alive**. Call
+`PersistedSingletonWatch::observe` with the original options, owned Node
+process status and FM binding. Check `ready()` against the intended
+placement. The watch pins the locked work directory by device and inode,
+and retains the exact package, version and two process group identities.
+A report file alone cannot reconstruct the watch after exit.
+
+After the surviving FM records NodeDown, call `prepare_after_node_down`
+with the original Node's cleanup receipt and current binding. Both groups
+must have no live members and the owned Node must be reaped. Hosting takes
+the exclusive lock on the pinned directory and rechecks its path before
+SQLite restart and again at launch. The watch transfers ownership once.
+Use the same `PersistedStartup` sequence as above. The supervisor remains
+responsible for the dead Node's temporary deployment; never remove the
+persisted work directory as part of that cleanup.
+
 ### Persisted pair build
 
 `Profile::PersistedStatefulPair` requires explicit `HasPersistedState="true"`,

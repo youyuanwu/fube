@@ -39,6 +39,51 @@ async fn saved_node(store: &Store) -> Record {
 }
 
 #[tokio::test]
+async fn crashed_singleton_requires_exact_ready_row_before_reserving_or_fixing_up() {
+    let dir = private_directory();
+    let path = dir.0.join("ra.sqlite");
+    let binding = binding();
+    let store = binding.create_new(&path, Default::default()).await.unwrap();
+    let mut saved = persisted(1);
+    saved.body.replica.version = saved.body.service.version.clone();
+    saved.body.replica.up = true;
+    let ready = saved.body.clone();
+    insert(&store, record(saved)).await;
+    store.close().await.unwrap();
+    let settings = || Settings {
+        persisted_local_primary: true,
+        max_entities: 1,
+        ..Default::default()
+    };
+    let mut stale = ready.clone();
+    stale.replica.service_endpoint = "another-service".into();
+    assert!(matches!(
+        binding
+            .open_crashed_singleton(&path, &stale, 99, Default::default(), settings())
+            .await,
+        Err(Failure::Admission("persisted predecessor mismatch"))
+    ));
+    let (store, mut startup) = binding
+        .open_crashed_singleton(&path, &ready, 21, Default::default(), settings())
+        .await
+        .unwrap();
+    assert_eq!(startup.local_node().instance, 21);
+    assert!(startup.commit_reopen().await.is_err());
+    let fixed = rows(&store).await.pop().unwrap().body.replica;
+    assert_eq!(fixed.node, *startup.local_node());
+    assert_eq!(fixed.instance, ready.replica.instance);
+    assert!(!fixed.up);
+    assert_eq!(fixed.state, NativeReplicaState::StandBy);
+    assert_eq!((fixed.first_lsn, fixed.last_lsn), (-1, -1));
+    assert!(fixed.service_endpoint.is_empty() && fixed.replication_endpoint.is_empty());
+    store.close().await.unwrap();
+    assert!(binding
+        .open_crashed_singleton(&path, &ready, 22, Default::default(), settings())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
 async fn stateless_handoff_is_single_use_and_binds_the_exact_fixed_slot() {
     let dir = private_directory();
     let path = dir.0.join("ra.sqlite");

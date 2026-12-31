@@ -31,6 +31,41 @@ impl SavedNode {
 }
 
 impl RestartBinding {
+    /// The supervisor must first fence the old Node and application and retain
+    /// the surviving FM's exact Ready Primary description. No clean Close or
+    /// in-memory executor state is required. This is not a pair recovery path.
+    pub async fn open_crashed_singleton(
+        &self,
+        path: impl AsRef<Path>,
+        ready: &AddInstance,
+        now_ticks: u64,
+        node: NodeDescription,
+        settings: Settings,
+    ) -> Result<(store::Store, PersistedReopen)> {
+        if settings.max_entities != 1
+            || !settings.persisted_local_primary
+            || settings.persisted_pair
+            || ready.replica.node != self.local
+            || !ready_persisted_singleton(ready)
+        {
+            return Err(Failure::Unsupported(
+                "expected a stable persisted singleton",
+            ));
+        }
+        let (store, discovery) = self
+            .open_inventory(
+                path,
+                Default::default(),
+                now_ticks,
+                node,
+                settings,
+                Some(Predecessor::CrashedPrimary(ready)),
+            )
+            .await?;
+        let id = ready.unit.id.guid.0;
+        Ok((store, PersistedReopen { discovery, id }))
+    }
+
     pub async fn open_persisted_singleton(
         &self,
         path: impl AsRef<Path>,
@@ -92,7 +127,7 @@ impl RestartBinding {
                 now_ticks,
                 node,
                 settings,
-                Some(expected),
+                Some(Predecessor::Retired(&expected)),
             )
             .await?;
         Ok((store, PersistedReopen { discovery, id }))
@@ -542,7 +577,8 @@ impl RestartBinding {
                     return Err(Failure::Capacity);
                 }
                 let mut budget = settings.max_queued_bytes;
-                let (body, fixed) = fixup(record, &self.local, self.local.instance, &mut budget)?;
+                let (body, fixed) =
+                    fixup(record, &self.local, self.local.instance, &mut budget, None)?;
                 let Fixed::Closed { deleted } = fixed else {
                     return Err(Failure::Unsupported("expected closed restart inventory"));
                 };
@@ -628,7 +664,7 @@ impl RestartBinding {
         now_ticks: u64,
         node: NodeDescription,
         settings: Settings,
-        expected: Option<Record>,
+        expected: Option<Predecessor<'_>>,
     ) -> Result<(store::Store, StandbyDiscovery)> {
         let mut store = store::Store::open_existing(path, self.identity()?, limits)
             .await

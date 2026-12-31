@@ -1871,6 +1871,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R8. Live persisted execution | [R8a](#r8a-fresh-local-persisted-primary) through [R8e](#r8e-live-secondary-admission) open, restart, promote and build a live persisted pair. [R8f](#r8f-singleton-app-host-crash) through [R8k](#r8k-live-candidate-redirect) recover singleton and pair app hosts under explicit FM control. [R8l](#r8l-interrupted-live-progress) through [R8s](#r8s-repeated-and-redirected-interruptions) recover interrupted rounds through activation and End. | [Complete for bounded app-host recovery](#r8t-live-qualification). Independent Node process loss is outside this scope. |
 | R9. [Logical FM transport](ExternalRaDispatch.md#r9-logical-fm-transport) | [R9a-b](ExternalRaDispatch.md#r9a-b-typed-operations-on-configured-links) complete the configured FM, bootstrap and peer contract and native fixture checks. [R9c-d](ExternalRaDispatch.md#r9c-d-independent-progress-and-route-authority) cover bounded receipt scheduling and opt-in ordinary FM route recovery. | [R9e](ExternalRaDispatch.md#r9e-completed-copy-with-an-unsent-result) and [R9f-g](ExternalRaDispatch.md#r9f-g-later-recovery-cases) complete the live volatile scope: exact replacement build and late End replay, coordinated transfer and 3/2 failover with peer links intact. No implicit resend, FM discovery or Node restart. |
 | R10. [Replay after peer exit](#r10-replay-after-peer-exit) | R10a-c implement fenced replay, peer replacement and attach-before-start for the logical profile. | [R10d](ExternalRaDispatch.md#r10d-qualify-physical-loss) covers abrupt Primary or Secondary Node process loss, two embedded logical survivors, fresh Idle rebuild, admission and transfer to the replacement. |
+| R11. [Persisted Node restart](#r11a-b-persisted-singleton-node-loss) | R11a-b recover a stable persisted 1/1 Primary after abrupt Node process loss with the original supervisor and FM. | Reopen as StandBy, then require explicit promotion. Persisted Secondary rejoin, Primary failover and interrupted recovery remain separate. |
 
 For each increment, port native state-machine cases with the same starting
 state, inputs, timers, committed state and outgoing actions. Use a scripted
@@ -3632,6 +3633,36 @@ prove the exception for one held `DoReconfigurationReply`, expose fenced
 peer replacement and attach-before-start, then qualify process loss,
 survivor fencing, data continuity and cleanup. This does not recover the
 lost Node's state or extend persisted, configured-link or multi-loss recovery.
+
+#### R11a-b. Persisted singleton Node loss
+
+R8f cannot run after abrupt Node exit: there is no surviving executor to
+commit Down StandBy, drain Hosting or hand over its snapshot. For a stable
+persisted 1/1 Primary the original supervisor instead captures a
+[live watch](HostingLocalActivation.md#persisted-singleton-node-loss).
+The FM must survive and retire the exact old incarnation and route.
+
+**R11a.** After physical fencing, `RestartBinding::open_crashed_singleton`
+requires the saved Node incarnation and the one canonical Ready FT to match
+the observed Node and complete Primary description **before** reservation.
+Reject stale evidence, other memberships and unfinished operations. Follow
+[UpdateStateOnLFUMLoad][native-fixup]: reserve a fresh Node, commit Down
+StandBy with the old replica instance and epoch, and clear endpoints and
+progress. [SQLite tests](../../crates/libs/fube-ra/tests/entity/storage_load/restart.rs)
+check rejection before mutation, fixup and refusal to reuse the old proof.
+Do not retry a partially committed reservation with that proof.
+
+**R11b.** The [process case](../../crates/samples/rust-txn-app/tests/persisted_singleton/process.rs)
+launches the Node in a child test process with its own transactional
+ExeHost. Kill the Node after a TStore commit. The surviving supervisor
+hosts the fresh Node and drives the [R8f](#r8f-singleton-app-host-crash)
+activation, committed replica increment and Existing-mode reopen. Reads
+and writes fail until a new FM `DoReconfiguration`; then verify the
+original version, a later commit and exact reply replay.
+
+This does not recover a lost supervisor or FM, adopt an old app, restore a
+pair, or handle a second crash during startup. It is not power-loss or
+deployed NodeUp/ReplicaUp qualification.
 
 #### Action inventory and ownership
 

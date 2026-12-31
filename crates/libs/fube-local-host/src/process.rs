@@ -386,7 +386,8 @@ impl OwnedApp {
         Ok(Some(std::process::ExitStatus::from_raw(raw)))
     }
 
-    fn group_running(&self, deadline: Instant) -> Result<bool> {
+    /// Read-only observation of an original child group, never signal authority.
+    pub fn group_running(pid: u32, deadline: Instant) -> Result<bool> {
         for entry in std::fs::read_dir("/proc")? {
             if Instant::now() >= deadline {
                 return Err(HostError("owned-group cleanup deadline exceeded".into()));
@@ -414,8 +415,7 @@ impl OwnedApp {
                 .take(3)
                 .collect();
             require_stat(&fields)?;
-            if fields[2].parse::<u32>().ok() == Some(self.pid()) && !["Z", "X"].contains(&fields[0])
-            {
+            if fields[2].parse::<u32>().ok() == Some(pid) && !["Z", "X"].contains(&fields[0]) {
                 return Ok(true);
             }
         }
@@ -439,7 +439,7 @@ impl OwnedApp {
             // Check ownership before any numeric PGID signal. WNOWAIT keeps the
             // leader's identity reserved even if it exited during a callback.
             let _ = self.observed_exit()?;
-            let mut running = self.group_running(deadline)?;
+            let mut running = Self::group_running(self.pid(), deadline)?;
             self.cleanup_forced |= running;
             // Always signal while ownership is reserved, including when the
             // leader is a zombie: a helper may fork/exit during the proc scan.
@@ -450,7 +450,7 @@ impl OwnedApp {
                 }
             }
             self.termination_requested = true;
-            while self.group_running(deadline)? {
+            while Self::group_running(self.pid(), deadline)? {
                 running = true;
                 self.cleanup_forced = true;
                 if unsafe { libc::kill(-(self.pid() as i32), libc::SIGKILL) } != 0 {

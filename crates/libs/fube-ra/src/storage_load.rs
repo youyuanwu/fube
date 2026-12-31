@@ -6,6 +6,11 @@ use fubst::serde::{from_slice_with_budget, Inline, ObjectArray};
 #[path = "restart.rs"]
 mod restart;
 
+enum Predecessor<'a> {
+    Retired(&'a Record),
+    CrashedPrimary(&'a AddInstance),
+}
+
 enum Fixed {
     Closed { deleted: bool },
     Open(StandbyLoad),
@@ -261,6 +266,7 @@ fn fixup(
     local: &NodeInstance,
     previous: u64,
     budget: &mut usize,
+    crashed: Option<&AddInstance>,
 ) -> Result<(AddInstance, Fixed)> {
     #[derive(Deserialize)]
     struct Header {
@@ -340,6 +346,15 @@ fn fixup(
     };
     if canonical.map_err(|_| Failure::Capacity)? != record.value {
         return Err(Failure::Admission("noncanonical stored FT"));
+    }
+    // Compare before LFUM load rewrites the incarnation, roles and endpoints.
+    if let Some(ready) = crashed {
+        if saved.format != ENTITY_FORMAT
+            || saved.phase != Phase::Ready as i64
+            || saved.body != *ready
+        {
+            return Err(Failure::Admission("persisted predecessor mismatch"));
+        }
     }
     let mut body = saved.body;
     let id = body.unit.id.guid.0;
@@ -529,7 +544,7 @@ impl StandbyDiscovery {
         store: &mut store::Store,
         settings: Settings,
         now_ticks: Option<u64>,
-        expected: Option<Record>,
+        expected: Option<Predecessor<'_>>,
     ) -> Result<Self> {
         settings.validate()?;
         let stats = store.stats();
@@ -547,9 +562,18 @@ impl StandbyDiscovery {
         let Output::Snapshot(records) = &*snapshot else {
             return Err(Failure::Admission("expected LFUM snapshot"));
         };
-        if expected.is_some_and(|row| records.as_slice() != [row]) {
-            return Err(Failure::Admission("persisted predecessor mismatch"));
-        }
+        let crashed = match expected {
+            None => None,
+            Some(Predecessor::Retired(row)) if records.as_slice() == std::slice::from_ref(row) => {
+                None
+            }
+            Some(Predecessor::CrashedPrimary(ready))
+                if records.len() == 1 && previous == ready.replica.node.instance =>
+            {
+                Some(ready)
+            }
+            _ => return Err(Failure::Admission("persisted predecessor mismatch")),
+        };
         if records.len() > settings.max_entities {
             return Err(Failure::Capacity);
         }
@@ -567,7 +591,7 @@ impl StandbyDiscovery {
             bytes = bytes
                 .checked_sub(overhead + record.value.len())
                 .ok_or(Failure::Capacity)?;
-            let (body, load) = fixup(record, &local, previous, &mut budget)?;
+            let (body, load) = fixup(record, &local, previous, &mut budget, crashed)?;
             let id = body.unit.id.guid.0;
             if !seen.insert(id) {
                 return Err(Failure::Admission("duplicate stored FT"));

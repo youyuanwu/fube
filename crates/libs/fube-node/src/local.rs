@@ -36,7 +36,10 @@ mod rap_intake;
 mod restart;
 use rap_client::RapClient;
 use rap_intake::Incoming;
-pub use restart::{PersistedStartup, VolatileStartup, VolatileStartup as StatelessStartup};
+pub use restart::{
+    PersistedSingletonReport, PersistedSingletonWatch, PersistedStartup, VolatileStartup,
+    VolatileStartup as StatelessStartup,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
