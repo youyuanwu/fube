@@ -4960,6 +4960,11 @@ async fn fm_deletes_never_created_idle_before_peer_binding_and_publishes_separat
         until(&mut cluster, |cluster| cluster.status()["peer_idle"]["source"]["replica"].is_object()).await;
         assert!(cluster.delete_idle_replica_via_fm().await.is_err());
         cluster.remove_idle_replica_via_fm().await?;
+        // FM output can progress without the peer link. Withhold acceptance
+        // so the destination's absence proof cannot stand in for removal.
+        let removed = hold_peer_loss_frame(&mut cluster, 0, "RemoveReplicaReply", Duration::from_secs(12)).await?;
+        let (removed, owner) = decode_remove_replica_reply(&removed).map_err(err)?;
+        assert_eq!(owner, Owner::Fm);
         assert_eq!(cluster.delete_idle_replica_via_fm().await?["state"], "pending");
         until(&mut cluster, |cluster| cluster.ledger.idle_deletion_status()["complete"] == true
             && cluster.status()["peer_idle"]["target"]["open_token"] == 0).await;
@@ -4974,6 +4979,8 @@ async fn fm_deletes_never_created_idle_before_peer_binding_and_publishes_separat
         assert_eq!(before["nodes"][1]["retained_work"]["app_observation"]["provider_acquisitions"], 0);
         assert!(!cluster.children[1].launch.directory.join("retirement.json").exists());
         assert!(cluster.children[1].launch.directory.join("absence.json").exists());
+        cluster.ledger.idle_removal_reply(0, removed)?;
+        assert_eq!(cluster.ledger.idle_deletion_status()["pending_remove"], false);
         let address = cluster.children[1].metadata.as_ref().and_then(|metadata| metadata.peer_address)
             .ok_or("missing original target peer listener")?;
         let child = &cluster.manager.children[0];
