@@ -1,6 +1,7 @@
 //! Caller-driven configured transport. The host selects routes, not payloads.
 mod bindings;
 mod incoming;
+mod logical;
 #[cfg(test)]
 mod tests;
 
@@ -15,6 +16,7 @@ use crate::local::{self, Node, ReplicaHostReplacement};
 use bindings::{Binding, Handover};
 pub use bindings::{BindingId, PeerReplacementError, RebindPermit};
 use fube_ra::{entity as ra, protocol::*};
+pub use logical::{LogicalNode, RouteEvent, RoutePhase};
 use std::{
     collections::VecDeque,
     future::{poll_fn, Future},
@@ -249,11 +251,15 @@ impl ControlledNode {
             self.uploads
                 .advance(&self.node, &self.description, Some(&self.fm.link), now)?;
         }
-        if self.delivery.is_some() || self.fm_uncertain() {
+        if self.delivery.is_some()
+            || (self.fm_uncertain() && !matches!(self.handover, Handover::LogicalPaused))
+        {
             return Ok(());
         }
         if self.handover.ordinary() {
             self.core.fm_reply(&self.node);
+        }
+        if self.handover.peers_allowed() {
             if self.peers.iter().all(|p| p.uncertain.is_none()) {
                 self.core.peer_reply(&self.node);
             }
@@ -271,8 +277,8 @@ impl ControlledNode {
     /// Only native-eligible heads are exposed. Route authorization is checked at claim.
     pub fn offers(&self) -> Vec<PendingAction> {
         if self.delivery.is_some()
-            || !self.handover.ordinary()
-            || self.fm_uncertain()
+            || !self.handover.peers_allowed()
+            || (self.fm_uncertain() && !matches!(self.handover, Handover::LogicalPaused))
             || self.shutdown.is_some_and(|until| Instant::now() >= until)
         {
             return vec![];
@@ -359,7 +365,7 @@ impl ControlledNode {
             let now = Instant::now();
             if now >= send.until
                 || self.shutdown.is_some_and(|end| now >= end)
-                || !self.handover.ordinary()
+                || !self.handover.peers_allowed()
                 || (send.binding == self.fm.id && !self.fm_available())
                 || !self.bindings().any(|b| b.id == send.binding && b.live())
                 || self.core.claim(&self.node, id, now).is_err()
@@ -375,6 +381,7 @@ impl ControlledNode {
                 }
             }
         }
+        let fm_io = !matches!(self.handover, Handover::LogicalPaused) || self.fm.live();
         tokio::select! {
             biased;
             result = async { self.delivery.as_mut().unwrap().write.as_mut().await }, if self.delivery.is_some() => {
@@ -393,7 +400,7 @@ impl ControlledNode {
                 self.core.written(&mut self.node, action, Instant::now())?;
                 Ok(ControlEvent::Written(action))
             }
-            result = async { self.proposal.as_mut().unwrap().as_mut().await }, if self.proposal.is_some() => {
+            result = async { self.proposal.as_mut().unwrap().as_mut().await }, if fm_io && self.proposal.is_some() => {
                 self.proposal = None;
                 self.finish_proposal(result?)
             }
@@ -404,14 +411,18 @@ impl ControlledNode {
                     }
                 }
                 std::task::Poll::Pending
-            }) => {
+            }), if fm_io => {
                 drop(self.responses.swap_remove(result.0));
                 result.1?;
                 Ok(ControlEvent::GenerationReply)
             }
-            result = self.uploads.receive() => {
+            result = self.uploads.receive(), if fm_io => {
                 let id = result.0;
-                self.uploads.complete(&self.node, result, Instant::now())?;
+                let logical = matches!(self.handover, Handover::LogicalPaused);
+                if logical {
+                    self.fm.link.check_binding(&self.ingress.local.node, &self.ingress.fm, Role::Node)?;
+                }
+                self.uploads.settle(self.node.executor(), result, Instant::now(), logical)?;
                 Ok(ControlEvent::Upload(id))
             }
             result = bindings::closed(&mut self.fm, &mut self.peers) => {

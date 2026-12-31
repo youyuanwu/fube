@@ -35,6 +35,7 @@ pub(super) use one_way::Call as OneWayCall;
 pub(super) use peer_client::PeerClient;
 pub(super) use peer_intake::Incoming as PeerIncoming;
 pub use session::{Failure, Incoming, Session};
+pub(super) use targets::endpoint;
 pub use targets::{Target, Targets};
 
 #[derive(Clone, Copy, PartialEq, Eq)]

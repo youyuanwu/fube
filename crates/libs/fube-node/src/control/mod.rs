@@ -12,7 +12,7 @@ pub mod ingress;
 pub mod wire;
 
 use crate::local::Node;
-pub use controlled::ControlledNode;
+pub use controlled::{ControlledNode, LogicalNode};
 pub use dispatch::peer_target;
 use dispatch::{ActionId, Core, Head, PendingAction, Reservation};
 pub use dispatch::{Escrow, SemanticAck};
@@ -121,6 +121,15 @@ pub struct LfumUploadState {
 }
 
 impl LfumUploadState {
+    fn fm_joined(&mut self) {
+        for upload in &mut self.uploads {
+            if upload.owner == Owner::Fm {
+                upload.request = None;
+                upload.retry_at = Instant::now();
+            }
+        }
+    }
+
     pub fn is_pending(&self) -> bool {
         !self.uploads.is_empty()
     }
@@ -173,6 +182,16 @@ impl LfumUploadState {
         completed: (u64, Result<Option<GenerationHeader>>),
         now: Instant,
     ) -> Result<()> {
+        self.settle(executor, completed, now, false)
+    }
+
+    fn settle(
+        &mut self,
+        executor: &ra::Executor,
+        completed: (u64, Result<Option<GenerationHeader>>),
+        now: Instant,
+        current_fm: bool,
+    ) -> Result<()> {
         if !self
             .lifetime
             .as_ref()
@@ -196,9 +215,15 @@ impl LfumUploadState {
                     .max(1),
             );
         if let Some(generation) = reply? {
-            executor
-                .complete_lfum_upload(upload, &request.source, &generation)
-                .map_err(err)?;
+            if current_fm {
+                executor
+                    .complete_current_fm_upload(upload, &request.source, &generation)
+                    .map_err(err)?;
+            } else {
+                executor
+                    .complete_lfum_upload(upload, &request.source, &generation)
+                    .map_err(err)?;
+            }
             self.uploads.remove(index);
             if self.uploads.is_empty() {
                 self.lifetime = None;

@@ -41,7 +41,7 @@ impl ControlledNode {
             if self.shutdown.is_some()
                 || !matches!(
                     self.handover,
-                    Handover::Active | Handover::Negotiating { .. }
+                    Handover::Active | Handover::Negotiating { .. } | Handover::LogicalPaused
                 )
             {
                 return Err("generation exchange outside active or negotiating binding".into());
@@ -105,7 +105,9 @@ impl ControlledNode {
             Handover::Draining(_) if !self.handover.ordinary() || !completion => {
                 return Err("only completion traffic allowed during FM drain".into());
             }
-            Handover::Fenced { .. } | Handover::Prepared { .. } => return Err("fenced FM".into()),
+            Handover::Fenced { .. } | Handover::Prepared { .. } | Handover::LogicalPaused => {
+                return Err("fenced FM".into())
+            }
             _ => {}
         }
         if reject_deprecated(&self.node, &frame, &mut self.rejected)? {
@@ -142,6 +144,8 @@ impl ControlledNode {
     ) -> Result<ControlEvent> {
         if !self.fm.live()
             || self.shutdown.is_some()
+            || (matches!(self.handover, Handover::LogicalPaused)
+                && header != self.fm.link.generation())
             || matches!(&self.handover,
             Handover::Negotiating {target, ..} if header.number != target.generation)
         {
@@ -233,7 +237,7 @@ impl ControlledNode {
             self.held.push_back((binding, frame));
             return Ok(Admission::Accepted);
         }
-        if !self.handover.ordinary() {
+        if !self.handover.peers_allowed() {
             return Err("peer ingress paused during handover".into());
         }
         if !self.core.peer_room(&self.node) || !self.held.is_empty() {

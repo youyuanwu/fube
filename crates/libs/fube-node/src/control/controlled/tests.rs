@@ -12,6 +12,8 @@ use fube_ra_store::{Settings, Store};
 use std::sync::Arc;
 use tokio::time::timeout_at;
 
+mod logical;
+
 struct Fixture {
     owner: ControlledNode,
     local: Link,
@@ -45,6 +47,24 @@ impl Fixture {
         options: Options,
         executor_store: impl FnOnce(Arc<Store>) -> Arc<dyn fube_ra_store::KeyValueStore>,
     ) -> Self {
+        let (node, ingress, local, fm, store) =
+            Self::unattached(authority, options, executor_store).await;
+        let (owner, id) =
+            ControlledNode::new(node, ingress, NodeDescription::default(), &local).unwrap();
+        Self {
+            owner,
+            local,
+            fm,
+            id,
+            store,
+        }
+    }
+
+    async fn unattached(
+        authority: Option<Arc<dyn ra::FmAuthority>>,
+        options: Options,
+        executor_store: impl FnOnce(Arc<Store>) -> Arc<dyn fube_ra_store::KeyValueStore>,
+    ) -> (Node, Ingress, Link, Link, Arc<Store>) {
         let (local, fm) = links(false).await;
         let store = Arc::new(Store::memory(Settings::default()).await.unwrap());
         let node = Node::new_with_fm_authority(
@@ -81,15 +101,7 @@ impl Fixture {
             }],
         )
         .unwrap();
-        let (owner, id) =
-            ControlledNode::new(node, ingress, NodeDescription::default(), &local).unwrap();
-        Self {
-            owner,
-            local,
-            fm,
-            id,
-            store,
-        }
+        (node, ingress, local, fm, store)
     }
 
     async fn request(&self, sequence: i64) -> Incoming {
@@ -329,13 +341,7 @@ async fn held_fm_head_exposes_later_results_but_only_the_head_is_eligible() {
     f.finish().await;
 }
 
-#[tokio::test]
-async fn missing_get_lsn_uses_bound_peer_without_creating_a_local_replica() {
-    let mut options = Options::new(std::env::temp_dir());
-    options.profile = fube_hosting::local::Profile::VolatileStatefulLifecycle;
-    let mut f = Fixture::with_options(None, options).await;
-    let (link, remote) = links_to(true, peer()).await;
-    let binding = f.owner.register_peer(&peer(), link.clone()).unwrap();
+fn missing_get_lsn(local: &NodeInstance) -> GetLsn {
     let mut request = GetLsn::default();
     request.unit.target = 2;
     request.unit.minimum = 1;
@@ -344,9 +350,20 @@ async fn missing_get_lsn_uses_bound_peer_without_creating_a_local_replica() {
     request.service.partitions = 1;
     request.service.target = 2;
     request.service.minimum = 1;
-    request.replica.node = f.fm.remote().clone();
+    request.replica.node = local.clone();
     request.replica.id = 1;
     request.replica.instance = 1;
+    request
+}
+
+#[tokio::test]
+async fn missing_get_lsn_uses_bound_peer_without_creating_a_local_replica() {
+    let mut options = Options::new(std::env::temp_dir());
+    options.profile = fube_hosting::local::Profile::VolatileStatefulLifecycle;
+    let mut f = Fixture::with_options(None, options).await;
+    let (link, remote) = links_to(true, peer()).await;
+    let binding = f.owner.register_peer(&peer(), link.clone()).unwrap();
+    let request = missing_get_lsn(f.fm.remote());
     remote
         .send(get_lsn_message(&request, &remote.generation()).unwrap())
         .await

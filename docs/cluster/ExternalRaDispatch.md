@@ -5,7 +5,8 @@ Two-node Hosting/RAP qualification covers selected FM handovers and refusals.**
 The contract follows the [Fube RA port design](RustRaPort.md#native-reliability-message-preservation)
 and [native message catalog](NativeRaProtocol.md). The Rust sketches
 describe the target API, not a complete available implementation.
-[R9 logical FM transport](#r9-logical-fm-transport) is proposed, not enabled.
+[R9 logical FM transport](#r9-logical-fm-transport) is opt-in through
+`LogicalNode`. Held-result replay is not enabled.
 
 ## Decision
 
@@ -26,7 +27,7 @@ what counts as success.
        one transport profile per Node
           +-- configured links: Adapter or ControlledNode
           |      +-- host: discovery, authority, routing, supervision
-          +-- future logical routing adapter (not implemented)
+          +-- LogicalNode: owned ordinary FM route, configured peers
 ```
 
 The Failover Manager (FM) owns membership and intent. `local::Node` remains
@@ -758,7 +759,7 @@ and stale-request cases, not a dispatcher rewrite of the request.
 
 ## R9. Logical FM transport
 
-**Proposal for a second profile, selected only at fresh attachment.**
+**A second profile, selected only at fresh attachment.**
 [youyuanwu/kuberic#242](https://github.com/youyuanwu/kuberic/pull/242)
 exposes a circular wait: after FM loss a live Primary can finish copy,
 but its unsent `AddReplicaReply` needs an active route. The configured
@@ -857,18 +858,41 @@ The successful result follows all 30 original actions. Both hosts shut
 down without writing those replies. This tests an unsent FIFO head, not
 progress through an uncertain write or authority to move results.
 
-**R9d:** Keep one Node, one effect consumer and one dispatch core. The
-host supplies or revokes an exact session and route, observes progress
-and authorizes recovery intent and activation. Fube owns each binding,
-dial, join, frame and attempt. Start with ordinary FM only; never redirect
-FMM traffic. No Kubernetes state or host-controlled payload queue in Fube.
+**R9d implemented for ordinary FM routes.** Attach a fresh, bootstrapped
+Node with [`LogicalNode::new`](../../crates/libs/fube-node/src/control/controlled/logical.rs)
+instead of `ControlledNode::new`. It keeps the same Node, effect consumer
+and core. Give it the initial Node-side FM link and stop reading that
+link. Fube owns FM frames, including one retained admission, connection
+attempts and joins. Peers retain their configured exact bindings. FMM
+traffic is never redirected.
+
+Call `drive(now)` for local execution, collection and retries. Poll
+`next_event()` for FM input, sends, negotiation and closure. A `Received`
+event means ownership, not application. Use `control()` for read-only
+observations and eligible offers, `start_send` for a selected offer and
+`LogicalNode::pending()` for a drain check that includes the route.
+Discovery and the `FmAuthority` grant remain host responsibilities.
+
+1. `revoke_fm(id, until)` fences the exact lifetime. Keep polling for
+   `ControlEvent::Closed(id)` and any outstanding write outcome.
+2. `grant_fm(previous, session, address, until)` reserves a new binding ID
+   before dialing. The deadline covers connection through reconciliation.
+   Revoke by the new ID, even during dial. A revoked in-progress dial
+   finishes under its original deadline; a late successful link is fenced
+   and joined. A failed dial leaves the joined predecessor disconnected.
+3. On `Connected`, the candidate negotiates via the native generation
+   messages. `route()` exposes progress. `activate_fm(id)` requires
+   reconciliation, a current grant and no unresolved work. A held FM
+   result permits negotiation but **blocks activation**. R9e must prove
+   explicit replay before introducing any exception.
 
 | Route state | Permitted progress |
 |---|---|
 | Disconnected / resolving | Fence the old binding immediately. Join and settle its attempts by binding ID. Continue local work and eligible traffic to exact peer incarnations. Wait for discovery outside RA admission. |
 | Connecting | After confirmed closure, dial the authorized candidate. Recheck the grant after waits. Reject late completions, frames and revocations for another lifetime, even at the same address. |
-| Negotiating | Allow generation and inventory exchanges without draining logical results. A proposal does not switch authority. An accepted update changes receive authority; require the matching LFUM exchange, not just equal generations or a cleared flag. |
-| Reconciling | Admit only explicitly authorized recovery commands against current native state. Reconcile held work before ordinary control. |
+| Negotiating | A proposal does not switch authority. Defer an update during unresolved local execution. An accepted update changes receive authority without draining held logical results. |
+| Uploading | Require the matching LFUM exchange, not just equal generations or a cleared flag. After loss only the same exact session can retry an outstanding frozen inventory. |
+| Reconciling | Do not admit ordinary control or send held work. No recovery commands are enabled yet. |
 | Active | Enable ordinary control only for the revalidated binding. The FM still decides whether to accept a result. |
 
 Loss at any stage fences that binding without rolling back an accepted
@@ -876,9 +900,12 @@ update. Poll cancellation must not cancel an owned write or join. Never
 move an attempt to another route. A possibly submitted write blocks
 affected recovery until settled; a known write is not FM acceptance.
 Retry an eligible frozen request with fresh correlation, not by moving
-its response context. Preserve independent report ACKs. Exercise revocation
-during dial, delayed closure, stale LFUM ACK, negotiation loss and bounded
-timeout. Report missing evidence rather than reviving the predecessor.
+its response context. Preserve independent report ACKs. The
+[loopback cases](../../crates/libs/fube-node/src/control/controlled/tests/logical.rs)
+cover grant revocation during dial and LFUM completion, join ordering,
+stale and late ACKs, negotiation loss, timeout, uncertain write refusal,
+offline peer traffic and successful activation after a correlated retry.
+They do not qualify a running native FM or a live application takeover.
 
 ### R9e. Completed copy with an unsent result
 

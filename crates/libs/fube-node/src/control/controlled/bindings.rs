@@ -7,6 +7,12 @@ use uuid::Uuid;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct BindingId(Uuid);
 
+impl BindingId {
+    pub(super) fn fresh() -> Self {
+        Self(Uuid::new_v4())
+    }
+}
+
 /// A refusal before the peer binding or its queued work is changed.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum PeerReplacementError {
@@ -54,8 +60,12 @@ pub(super) struct Binding {
 
 impl Binding {
     pub fn new(link: Link) -> Self {
+        Self::with_id(BindingId::fresh(), link)
+    }
+
+    pub(super) fn with_id(id: BindingId, link: Link) -> Self {
         Self {
-            id: BindingId(Uuid::new_v4()),
+            id,
             link,
             uncertain: None,
             state: State::Open,
@@ -70,7 +80,11 @@ impl Binding {
         matches!(self.state, State::Closing(_))
     }
 
-    fn retire(&mut self, until: Instant) -> Result<()> {
+    pub(super) fn closed(&self) -> bool {
+        matches!(self.state, State::Closed)
+    }
+
+    pub(super) fn retire(&mut self, until: Instant) -> Result<()> {
         if !matches!(self.state, State::Open) {
             return Err("binding is already retired".into());
         }
@@ -110,6 +124,7 @@ pub struct RebindPermit {
 
 pub(super) enum Handover {
     Active,
+    LogicalPaused,
     Draining(Instant),
     Fenced {
         activation: Option<Box<Configuration>>,
@@ -126,6 +141,10 @@ pub(super) enum Handover {
 }
 
 impl Handover {
+    pub fn peers_allowed(&self) -> bool {
+        matches!(self, Self::LogicalPaused) || self.ordinary()
+    }
+
     pub fn ordinary(&self) -> bool {
         matches!(self, Self::Active)
             || matches!(self, Self::Draining(until) if Instant::now() < *until)
@@ -175,7 +194,7 @@ impl ControlledNode {
                 .iter()
                 .any(|p| p.link.remote() == peer && matches!(p.state, State::Closed));
         if self.shutdown.is_some()
-            || !(matches!(self.handover, Handover::Active) || reconnect)
+            || !(matches!(self.handover, Handover::Active | Handover::LogicalPaused) || reconnect)
             || !self.ingress.peers.iter().any(|p| &p.node == peer)
         {
             return Err("peer is outside the active topology".into());
