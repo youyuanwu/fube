@@ -21,6 +21,19 @@ impl Membership {
         let remote = &self.remote;
         let unit = &body.unit;
         let stable = unit.previous == Epoch::default();
+        // The former Primary remains Down in PC until End, not Dropped.
+        let failing_over = !stable
+            && recovery_round(unit.previous, unit.current) == 1
+            && local.previous_role == Secondary
+            && local.current_role == Primary
+            && matches!(local.state, Ready | StandBy)
+            && remote.previous_role == Primary
+            && remote.current_role == NativeReplicaRole::None
+            && !remote.up
+            && remote.state == Ready
+            && self.intermediate == Epoch::default()
+            && (self.history.epoch == unit.current
+                || !unit.previous.older_than(self.history.epoch));
         // Outside a reconfiguration the returning voter opens S/I with
         // PC == CC. The surviving Primary still has no PC.
         let reopening = unit.previous == unit.current
@@ -39,6 +52,7 @@ impl Membership {
             && remote.state == InBuild;
         let recovery = !stable
             && !reopening
+            && !failing_over
             && matches!(
                 (local.previous_role, remote.previous_role),
                 (Primary, Secondary) | (Secondary, Primary)
@@ -61,7 +75,7 @@ impl Membership {
                 return Err(Failure::Admission("invalid unconfirmed peer history"));
             }
         }
-        let roles = if reopening {
+        let roles = if reopening || failing_over {
             true
         } else if recovery {
             let intermediate = self.intermediate == unit.current;
@@ -148,7 +162,7 @@ impl Membership {
             || remote.id < 0
             || remote.id == local.id
             || remote.instance < 0
-            || !remote.up
+            || (!remote.up && !failing_over)
             || [local, remote]
                 .iter()
                 .any(|r| r.current_role != Primary && !r.service_endpoint.is_empty())

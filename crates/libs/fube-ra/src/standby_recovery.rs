@@ -23,6 +23,7 @@ fn recovered_member(view: &View) -> Result<&EntityState> {
     if !view.accepting
         || !view.node.activation.activated
         || !view.activation_seeded
+        || view.former_primary
         || !view.peers.is_empty()
         || view.stats.outstanding != 0
         || view.entities.len() != 1
@@ -223,6 +224,9 @@ impl Executor {
             || !view.node.activation.activated
             || view.stats.outstanding != 0
             || view.recovery_peer.is_some()
+            || view.persisted_failover.is_some()
+            || view.persisted_return.is_some()
+            || view.former_primary
             || view.lfum_sequence == 0
             || view.generations.upload_pending
             || view.generations.send != view.generations.receive

@@ -347,6 +347,23 @@ Drive both owners and dispatch FM `AddReplica` for the returned Secondary,
 not a fresh Idle allocation. The Primary receives one configuration update
 to exclude the old incarnation and a separate refresh after activation.
 
+### Persisted Primary Node loss
+
+For [R11d](RustRaPort.md#r11d-persisted-primary-node-loss), capture the
+same live watch on the admitted Primary. After FM records NodeDown and
+the supervisor reaps the Node, call `bind_persisted_primary_loss` on
+the surviving Secondary with that watch, process status and current
+binding. Hosting verifies both process groups have stopped without
+claiming the old work directory. Binding retires the peer but does not
+start promotion. Drive the exact FM reconfiguration to completion.
+
+Use `prepare_after_node_down` separately for the former Primary. It must
+still claim the pinned work directory and match the complete SQLite
+record before NodeUp. Reopen as StandBy, reconcile both acknowledged
+inventories with `bind_persisted_return` on each side, then build and
+admit the Idle under explicit FM control. Unlike R11c, the returning
+replica no longer belongs to the current configuration.
+
 ### Persisted pair host replacement
 
 After stable P/S admission, [R8g](RustRaPort.md#r8g-configured-pair-app-host-crashes)

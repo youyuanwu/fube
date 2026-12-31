@@ -99,8 +99,9 @@ impl PersistedHostWatch {
         })
     }
 
-    pub fn fence(&mut self, node: ProcessStatus) -> LocalResult<()> {
-        let next = self.successor.as_mut().ok_or(LocalError::Busy)?;
+    /// A surviving peer can fail over without opening the lost Node's storage.
+    pub fn verify_exit(&self, node: ProcessStatus) -> LocalResult<()> {
+        let next = self.successor.as_ref().ok_or(LocalError::Busy)?;
         let deadline = Instant::now() + next.options.cleanup_budget;
         if node.pid != self.node_pid
             || !node.exit_observed
@@ -111,6 +112,12 @@ impl PersistedHostWatch {
         {
             return Err(LocalError::Busy);
         }
+        Ok(())
+    }
+
+    pub fn fence(&mut self, node: ProcessStatus) -> LocalResult<()> {
+        self.verify_exit(node)?;
+        let next = self.successor.as_mut().ok_or(LocalError::Busy)?;
         if next.persisted_work.is_none() {
             next.persisted_work = Some(self.work.claim()?);
         }

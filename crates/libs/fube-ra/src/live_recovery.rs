@@ -204,6 +204,9 @@ impl EntityState {
         // fresh reports together can establish the next candidate and PC.
         let member = storage_load::live_membership(self).ok()?;
         member.validate(&self.body).ok()?;
+        if !member.remote.up {
+            return None;
+        }
         if self.body.unit.previous == Epoch::default() {
             return (member.remote.state == NativeReplicaState::Ready).then_some(member);
         }

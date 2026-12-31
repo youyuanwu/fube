@@ -4,7 +4,7 @@ use fube_ra_store::Store;
 use fubst::serde::Trailing;
 use h::local::{Options, PersistedHostReport, PersistedHostWatch, ProcessStatus};
 
-/// Private supervisor-channel evidence from a live singleton or Secondary.
+/// Private supervisor-channel evidence from a live persisted Node.
 #[derive(Serialize, Deserialize)]
 pub struct PersistedNodeReport {
     inventory: Vec<u8>,
@@ -41,7 +41,7 @@ impl PersistedNodeWatch {
                 inventory.peer.0.is_none() && ra::ready_persisted_singleton(&inventory.ready)
             }
             h::local::Profile::PersistedStatefulPair => {
-                inventory.peer.0.is_some() && ra::ready_persisted_secondary(&inventory.ready)
+                inventory.peer.0.is_some() && ra::ready_persisted_pair(&inventory.ready)
             }
             _ => false,
         };
@@ -69,6 +69,17 @@ impl PersistedNodeWatch {
         &self.ready
     }
 
+    fn check_down(&self, down: &ra::RestartBinding) -> Result<()> {
+        if down.local != self.binding.local
+            || down.deployment != self.binding.deployment
+            || down.fm.source != self.binding.fm.source
+            || down.fm.generation.older_than(&self.binding.fm.generation)
+        {
+            return Err(Error::Unsupported);
+        }
+        Ok(())
+    }
+
     /// The surviving FM must have retired this exact Node and its route.
     /// A reaped Node alone is insufficient: fence the app and storage too.
     pub async fn prepare_after_node_down(
@@ -80,17 +91,11 @@ impl PersistedNodeWatch {
         description: NodeDescription,
         mut settings: ra::Settings,
     ) -> Result<(PersistedStartup, Store)> {
-        if down.local != self.binding.local
-            || down.deployment != self.binding.deployment
-            || down.fm.source != self.binding.fm.source
-            || down.fm.generation.older_than(&self.binding.fm.generation)
-        {
-            return Err(Error::Unsupported);
-        }
+        self.check_down(down)?;
         self.host.fence(process)?;
         let (store, reopen) = if let Some(peer) = &self.peer {
             Node::limit_settings(&mut settings, h::local::Profile::PersistedStatefulPair);
-            down.open_crashed_secondary(path, &self.ready, peer, now_ticks, description, settings)
+            down.open_crashed_member(path, &self.ready, peer, now_ticks, description, settings)
                 .await?
         } else {
             Node::limit_settings(
@@ -112,6 +117,33 @@ pub struct PersistedStartup {
 }
 
 impl Node {
+    /// Retire the exact dead peer. The surviving FM still has to supply
+    /// DoReconfiguration; this call grants neither a role nor a vote.
+    pub fn bind_persisted_primary_loss(
+        &mut self,
+        watch: &PersistedNodeWatch,
+        process: ProcessStatus,
+        down: &ra::RestartBinding,
+    ) -> Result<()> {
+        self.check_pair_owner()?;
+        watch.check_down(down)?;
+        watch.host.verify_exit(process)?;
+        let peer = watch.peer.as_ref().ok_or(Error::Unsupported)?;
+        self.ra
+            .bind_persisted_primary_loss(&watch.ready, peer, &down.fm)?;
+        Ok(())
+    }
+
+    pub fn bind_persisted_return(
+        &mut self,
+        source: &NodeInstance,
+        inventory: &ra::LfumInventory,
+    ) -> Result<()> {
+        self.check_pair_owner()?;
+        self.ra.bind_persisted_return(source, inventory)?;
+        Ok(())
+    }
+
     /// Bind only after fencing the old Secondary. Neither inventory nor
     /// binding starts a Build; the surviving FM must send AddReplica.
     pub fn bind_persisted_rejoin(
@@ -120,6 +152,12 @@ impl Node {
         source: &NodeInstance,
         inventory: &ra::LfumInventory,
     ) -> Result<()> {
+        self.check_pair_owner()?;
+        self.ra.bind_persisted_rejoin(previous, source, inventory)?;
+        Ok(())
+    }
+
+    fn check_pair_owner(&mut self) -> Result<()> {
         if !self.persisted_pair()
             || self.failure_fenced
             || !self.live.load(Ordering::SeqCst)
@@ -129,7 +167,6 @@ impl Node {
         {
             return Err(Error::Busy);
         }
-        self.ra.bind_persisted_rejoin(previous, source, inventory)?;
         Ok(())
     }
 
@@ -148,7 +185,7 @@ impl Node {
             || snapshot.fenced
             || state.phase != ra::Phase::Ready
             || !(ra::ready_persisted_singleton(&state.body)
-                || (ra::ready_persisted_secondary(&state.body)
+                || (ra::ready_persisted_pair(&state.body)
                     && state.persisted_membership().is_some()))
             || state.runtime.is_none()
             || state.usage.is_none()
@@ -161,7 +198,7 @@ impl Node {
             generation: self.generation_state().receive,
             peer: Trailing(
                 self.persisted_pair()
-                    .then(|| state.persisted_secondary_peer())
+                    .then(|| state.persisted_pair_peer())
                     .transpose()?,
             ),
         };

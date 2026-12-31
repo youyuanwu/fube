@@ -131,7 +131,15 @@ async fn persisted_admission_waits_for_both_owners_and_replays_only_committed_re
     finish(&store, &primary).await;
 }
 
-async fn admitted(uncertain_end: bool) -> (Store, Executor, Arc<Hooks>) {
+type Member = (Store, Executor, Arc<Hooks>);
+
+async fn admitted(uncertain_end: bool) -> Member {
+    let (primary, (store, secondary, _)) = admitted_pair(uncertain_end).await;
+    finish(&store, &secondary).await;
+    primary
+}
+
+async fn admitted_pair(uncertain_end: bool) -> (Member, Member) {
     let timeout = Duration::from_millis(75);
     let (store, primary, hooks, add) = promoted(timeout).await;
     let (other_store, other_hooks) = controlled_store(timeout).await;
@@ -240,7 +248,7 @@ async fn admitted(uncertain_end: bool) -> (Store, Executor, Arc<Hooks>) {
         &secondary,
         &other_hooks,
         Command::CompleteConfiguration(Box::new(role)),
-        true,
+        uncertain_end,
     )
     .await;
     let [Effect::PeerActivateReply { body: ack, .. }] = &reply[..] else {
@@ -290,8 +298,124 @@ async fn admitted(uncertain_end: bool) -> (Store, Executor, Arc<Hooks>) {
     run(&primary, reconfigure(intent)).await;
     assert_eq!(effects(&primary), done);
     assert_eq!(operations(&hooks), writes);
-    finish(&other_store, &secondary).await;
-    (store, primary, hooks)
+    (
+        (store, primary, hooks),
+        (other_store, secondary, other_hooks),
+    )
+}
+
+#[tokio::test]
+async fn persisted_failover_requires_the_survivors_progress_and_both_configuration_commits() {
+    let ((store, primary, _), (other, survivor, hooks)) = admitted_pair(false).await;
+    let old = state(&primary);
+    let peer = old.persisted_pair_peer().unwrap();
+    let fm = primary.fm_session();
+    finish(&store, &primary).await;
+    let before = state(&survivor);
+    let mut intent = before.persisted_membership().unwrap().clone();
+    intent.unit.previous = intent.unit.current;
+    intent.unit.current.configuration += 0x1_0000_0001;
+    intent.replicas.0.swap(0, 1);
+    for r in &mut intent.replicas.0 {
+        r.first_lsn = -1;
+        r.last_lsn = -1;
+        r.service_endpoint.clear();
+        r.replication_endpoint.clear();
+        r.previous_role = r.current_role;
+        r.up = r.current_role == NativeReplicaRole::Secondary;
+        r.current_role = if r.up {
+            NativeReplicaRole::Primary
+        } else {
+            NativeReplicaRole::None
+        };
+    }
+    assert_eq!(
+        run(&survivor, reconfigure(intent.clone())).await,
+        Disposition::IgnoredStale
+    );
+    let mut wrong = (*old.body).clone();
+    wrong.replica.instance += 1;
+    assert!(survivor
+        .bind_persisted_primary_loss(&wrong, &peer, &fm)
+        .is_err());
+    survivor
+        .bind_persisted_primary_loss(&old.body, &peer, &fm)
+        .unwrap();
+    assert!(effects(&survivor).is_empty());
+    let actions = committed(&survivor, &hooks, reconfigure(intent.clone()), false).await;
+    let [Effect::QueryReplicaStatus { body, .. }] = &actions[..] else {
+        panic!("expected live status")
+    };
+    let mut progress = ConfigurationCompletion {
+        unit: body.unit.clone(),
+        local: body.replica.clone(),
+        replicas: Default::default(),
+        flags: NativeProxyFlags::NONE,
+        error: 0,
+    };
+    progress.local.first_lsn = 1;
+    progress.local.last_lsn = 41;
+    assert!(matches!(
+        survivor
+            .submit(Command::CompleteStatus(Box::new(progress.clone())))
+            .unwrap()
+            .wait(WAIT)
+            .await,
+        Err(Failure::Admission(_))
+    ));
+    assert!(effects(&survivor).is_empty());
+    progress.local.last_lsn = 60;
+    let actions = committed(
+        &survivor,
+        &hooks,
+        Command::CompleteStatus(Box::new(progress)),
+        false,
+    )
+    .await;
+    let mut catchup = configured(&actions);
+    assert_eq!(catchup.flags, NativeProxyFlags::CATCH_UP);
+    assert_eq!(catchup.replicas.0[1], intent.replicas.0[1]);
+    catchup.local.service_endpoint = "new-primary".into();
+    let mut stale = catchup.clone();
+    stale.replicas.0.pop();
+    assert_eq!(
+        run(&survivor, Command::CompleteConfiguration(Box::new(stale))).await,
+        Disposition::IgnoredStale
+    );
+    let actions = committed(
+        &survivor,
+        &hooks,
+        Command::CompleteConfiguration(Box::new(catchup)),
+        false,
+    )
+    .await;
+    let end = configured(&actions);
+    assert_eq!(end.flags, NativeProxyFlags::END_RECONFIGURATION);
+    let (entered, release) = hooks.pause(true);
+    let ticket = survivor
+        .submit(Command::CompleteConfiguration(Box::new(end.clone())))
+        .unwrap();
+    tokio::time::timeout(WAIT, entered).await.unwrap().unwrap();
+    release.send(()).unwrap();
+    assert!(ticket.wait(WAIT).await.is_err());
+    assert!(effects(&survivor).is_empty());
+    run(&survivor, reconfigure(intent)).await;
+    assert_eq!(effects(&survivor), actions);
+    let actions = committed(
+        &survivor,
+        &hooks,
+        Command::CompleteConfiguration(Box::new(end)),
+        true,
+    )
+    .await;
+    assert!(
+        matches!(&actions[..], [Effect::DoReconfigurationReply(reply)] if reply.replicas.0.len() == 1)
+    );
+    assert_eq!(
+        state(&survivor).primary_deactivation,
+        Some((body.unit.current, 60))
+    );
+    finish(&other, &survivor).await;
 }
 
 #[tokio::test]

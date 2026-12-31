@@ -515,7 +515,8 @@ impl EntityState {
             && self.usage.is_some()
             && self.peer_creation.is_none()
             && self.reconfiguration.as_ref().is_some_and(|c| {
-                c.stage == ConfigurationStage::Complete && c.request.replicas.0.len() == 1
+                c.stage == ConfigurationStage::Complete
+                    && (c.request.replicas.0.len() == 1 || self.persisted_failover_complete())
             })
     }
 
@@ -749,7 +750,8 @@ fn create_remote(
                     .any(|r| r.node == idle.target && r.current_role.is_active())
             })
     });
-    let repair = spare
+    let repair = current.persisted_failover_complete()
+        || spare
         || (completed_primary_failover(current)
             || reconfiguration::completed_secondary_removal(current))
             && current.body.replica.current_role == NativeReplicaRole::Primary

@@ -32,10 +32,17 @@ impl SavedNode {
 
 impl EntityState {
     pub fn persisted_secondary_peer(&self) -> Result<PersistedPeer> {
+        if !ready_persisted_secondary(&self.body) {
+            return Err(Failure::Admission("expected stable persisted Secondary"));
+        }
+        self.persisted_pair_peer()
+    }
+
+    pub fn persisted_pair_peer(&self) -> Result<PersistedPeer> {
         let member = self
             .reopenable_membership()
             .filter(|_| {
-                ready_persisted_secondary(&self.body)
+                ready_persisted_pair(&self.body)
                     && self.phase == Phase::Ready
                     && self.pair_recovery_stage().is_none()
                     && self
@@ -43,9 +50,9 @@ impl EntityState {
                         .as_ref()
                         .is_none_or(|r| r.stage == ConfigurationStage::Complete)
             })
-            .ok_or(Failure::Admission("expected stable persisted Secondary"))?;
+            .ok_or(Failure::Admission("expected stable persisted pair"))?;
         Ok(PersistedPeer {
-            primary: member.remote,
+            remote: member.remote,
             history: member.history,
         })
     }
@@ -87,6 +94,7 @@ impl RestartBinding {
             PersistedReopen {
                 discovery,
                 id: ready.unit.id.guid.0,
+                former_primary: false,
             },
         ))
     }
@@ -102,15 +110,35 @@ impl RestartBinding {
         node: NodeDescription,
         settings: Settings,
     ) -> Result<(store::Store, PersistedReopen)> {
+        if !ready_persisted_secondary(ready) {
+            return Err(Failure::Unsupported(
+                "expected a stable persisted Secondary",
+            ));
+        }
+        self.open_crashed_member(path, ready, peer, now_ticks, node, settings)
+            .await
+    }
+
+    /// Reopen only the observed stable membership. A former Primary has
+    /// no serving authority and must be rebuilt as an Idle.
+    pub async fn open_crashed_member(
+        &self,
+        path: impl AsRef<Path>,
+        ready: &AddInstance,
+        peer: &PersistedPeer,
+        now_ticks: u64,
+        node: NodeDescription,
+        settings: Settings,
+    ) -> Result<(store::Store, PersistedReopen)> {
         if settings.max_entities != 1
             || ready.replica.node != self.local
             || !settings.persisted_pair
-            || !ready_persisted_secondary(ready)
+            || !ready_persisted_pair(ready)
         {
             return Err(Failure::Unsupported("expected a stable persisted replica"));
         }
         let member = Membership {
-            remote: peer.primary.clone(),
+            remote: peer.remote.clone(),
             history: peer.history.clone(),
             intermediate: Epoch::default(),
             unconfirmed_peer: None,
@@ -127,14 +155,18 @@ impl RestartBinding {
                 now_ticks,
                 node,
                 settings,
-                Some(Predecessor::CrashedSecondary(
-                    &expected,
-                    self.local.instance,
-                )),
+                Some(Predecessor::CrashedMember(&expected, self.local.instance)),
             )
             .await?;
         let id = ready.unit.id.guid.0;
-        Ok((store, PersistedReopen { discovery, id }))
+        Ok((
+            store,
+            PersistedReopen {
+                discovery,
+                id,
+                former_primary: ready.replica.current_role == NativeReplicaRole::Primary,
+            },
+        ))
     }
 
     pub async fn open_persisted_singleton(
@@ -201,7 +233,14 @@ impl RestartBinding {
                 Some(Predecessor::Retired(&expected)),
             )
             .await?;
-        Ok((store, PersistedReopen { discovery, id }))
+        Ok((
+            store,
+            PersistedReopen {
+                discovery,
+                id,
+                former_primary: false,
+            },
+        ))
     }
 
     fn identity(&self) -> Result<store::Identity> {
@@ -291,13 +330,16 @@ impl PersistedReopen {
             // owner. Both members retain the last Primary's catch-up history.
             state.install_pair_membership((**member).clone());
         }
-        lock(&executor.shared.view).entities.insert(
+        let mut view = lock(&executor.shared.view);
+        view.former_primary = self.former_primary;
+        view.entities.insert(
             self.id,
             Snapshot {
                 committed: Some(Arc::new(state)),
                 fenced: false,
             },
         );
+        drop(view);
         Ok((executor, admission, body))
     }
 }

@@ -4,11 +4,13 @@ use fube_node::local::{Error, PersistedNodeWatch};
 use fubst::serde::{from_slice, to_vec};
 use std::path::Path;
 
+#[path = "failover.rs"]
+mod failover;
+
 const CHILD: &str = "FUBE_SECONDARY_CHILD";
 
-fn current_log(root: &Path, id: ra::EntityId) -> Uuid {
+fn current_log(root: &Path, id: ra::EntityId, replica: i64) -> Uuid {
     let partition = Uuid::from_bytes_le(id);
-    let replica = pair::idle().replica;
     let work = root.join("data");
     let log = fube_log::OverlayLog::resume(
         &work.join(format!("{partition}_{replica}.stlog")),
@@ -56,15 +58,20 @@ fn drive(node: &mut Node) -> Vec<ra::Effect> {
         .collect()
 }
 
-async fn child(root: PathBuf) {
+async fn secondary(
+    root: &Path,
+    control: &Path,
+    mut primary: Option<&mut OwnedApp>,
+) -> (Node, Arc<Store>) {
     let binding = binding();
     let store = binding
         .create_new(root.join("ra.sqlite"), Default::default())
         .await
         .unwrap();
+    let store = Arc::new(store);
     let mut node = Node::new(
-        Activation::new(options(&root)).unwrap(),
-        Arc::new(store),
+        Activation::new(options(root)).unwrap(),
+        store.clone(),
         binding.initial_admission(),
         Default::default(),
     )
@@ -81,14 +88,17 @@ async fn child(root: PathBuf) {
     let mut created = false;
     let mut activated = false;
     loop {
-        if !created && root.join("create").exists() {
-            let request = from_slice(&fs::read(root.join("create")).unwrap()).unwrap();
+        if let Some(child) = primary.as_deref_mut() {
+            assert!(child.check_alive().is_ok(), "{:?}", child.logs());
+        }
+        if !created && control.join("create").exists() {
+            let request = from_slice(&fs::read(control.join("create")).unwrap()).unwrap();
             node.create_replica_from_peer(request, &source, &header)
                 .unwrap();
             created = true;
         }
-        if !activated && root.join("activate").exists() {
-            let request = from_slice(&fs::read(root.join("activate")).unwrap()).unwrap();
+        if !activated && control.join("activate").exists() {
+            let request = from_slice(&fs::read(control.join("activate")).unwrap()).unwrap();
             node.activate_replica_from_peer(request, &source, &header)
                 .unwrap();
             activated = true;
@@ -96,7 +106,7 @@ async fn child(root: PathBuf) {
         for effect in drive(&mut node) {
             match effect {
                 ra::Effect::PeerCreateReplicaReply { body, .. } => {
-                    publish(&root, "created", to_vec(&body).unwrap())
+                    publish(control, "created", to_vec(&body).unwrap())
                 }
                 ra::Effect::PeerActivateReply { body, .. } => {
                     let logs = node.activation().logs();
@@ -105,12 +115,13 @@ async fn child(root: PathBuf) {
                         .find_map(|s| s.strip_prefix("LOCAL_TXN_IDLE "))
                         .unwrap();
                     publish(
-                        &root,
+                        root,
                         "host",
                         serde_json::to_vec(&(node.persisted_node_report().unwrap(), diagnostics))
                             .unwrap(),
                     );
-                    publish(&root, "activated", to_vec(&body).unwrap());
+                    publish(control, "activated", to_vec(&body).unwrap());
+                    return (node, store);
                 }
                 _ => {}
             }
@@ -123,7 +134,9 @@ async fn child(root: PathBuf) {
 #[tokio::test]
 async fn secondary_process_rejoins_the_surviving_primary() {
     if let Some(root) = std::env::var_os(CHILD) {
-        return child(root.into()).await;
+        let root = PathBuf::from(root);
+        let (mut node, _store) = secondary(&root, &root, None).await;
+        return drive_until(&mut node, |_| false).await;
     }
     singleton(Scenario::Rejoin).await;
 }
@@ -143,9 +156,31 @@ fn add(body: &AddInstance, placement: &Placement, role: NativeReplicaRole) -> Ad
     }
 }
 
+fn admission_intent(source: &AddInstance, ready: AddReplicaReply) -> DoReconfiguration {
+    let mut intent = DoReconfiguration::default();
+    let config = &mut intent.configuration;
+    config.service = source.service.clone();
+    config.unit = ready.unit;
+    config.unit.previous = config.unit.current;
+    config.unit.current.configuration += 1;
+    let mut p = source.replica.clone();
+    p.previous_role = NativeReplicaRole::Primary;
+    let mut s = ready.replica;
+    s.previous_role = NativeReplicaRole::Idle;
+    s.current_role = NativeReplicaRole::Secondary;
+    config.replicas.0 = vec![p, s];
+    for member in &mut config.replicas.0 {
+        member.first_lsn = -1;
+        member.last_lsn = -1;
+        member.service_endpoint.clear();
+        member.replication_endpoint.clear();
+    }
+    intent
+}
+
 async fn admit(
     primary: &mut Node,
-    child: &mut OwnedApp,
+    mut child: Option<&mut OwnedApp>,
     root: &Path,
     id: ra::EntityId,
     header: &GenerationHeader,
@@ -164,11 +199,10 @@ async fn admit(
     let mut created = false;
     let mut activated = false;
     loop {
-        assert!(
-            child.check_alive().is_ok() && Instant::now() < until,
-            "{:?}",
-            child.logs()
-        );
+        if let Some(child) = child.as_deref_mut() {
+            assert!(child.check_alive().is_ok(), "{:?}", child.logs());
+        }
+        assert!(Instant::now() < until);
         if !created && root.join("created").exists() {
             let reply = from_slice(&fs::read(root.join("created")).unwrap()).unwrap();
             primary
@@ -190,24 +224,7 @@ async fn admit(
                 }
                 ra::Effect::AddReplicaReply(ready) => {
                     assert_eq!(ready.error, 0);
-                    let mut intent = DoReconfiguration::default();
-                    let config = &mut intent.configuration;
-                    config.service = source.body.service.clone();
-                    config.unit = ready.unit;
-                    config.unit.previous = config.unit.current;
-                    config.unit.current.configuration += 1;
-                    let mut p = source.body.replica.clone();
-                    p.previous_role = NativeReplicaRole::Primary;
-                    let mut s = ready.replica;
-                    s.previous_role = NativeReplicaRole::Idle;
-                    s.current_role = NativeReplicaRole::Secondary;
-                    config.replicas.0 = vec![p, s];
-                    for member in &mut config.replicas.0 {
-                        member.first_lsn = -1;
-                        member.last_lsn = -1;
-                        member.service_endpoint.clear();
-                        member.replication_endpoint.clear();
-                    }
+                    let intent = admission_intent(&source.body, ready);
                     primary.reconfigure_from_fm(intent, &fm, header).unwrap();
                 }
                 ra::Effect::PeerActivate { body, .. } => {
@@ -238,7 +255,7 @@ pub(crate) async fn run(primary: &mut Node, id: ra::EntityId, header: &Generatio
     let mut child = None;
     OwnedApp::start(&mut child, command).unwrap();
     let mut child = child.unwrap();
-    admit(primary, &mut child, root, id, header).await;
+    admit(primary, Some(&mut child), root, id, header).await;
     let (report, diagnostics): (_, String) =
         serde_json::from_slice(&fs::read(root.join("host")).unwrap()).unwrap();
     let mut watch =
@@ -275,7 +292,7 @@ pub(crate) async fn run(primary: &mut Node, id: ra::EntityId, header: &Generatio
             Err(error) => panic!("{error:?}"),
         }
     };
-    let original_log = current_log(root, id);
+    let original_log = current_log(root, id, pair::idle().replica);
     let fm = primary.fm_session().source;
     startup
         .accept_node_up_ack(
@@ -349,7 +366,11 @@ pub(crate) async fn run(primary: &mut Node, id: ra::EntityId, header: &Generatio
     })
     .await;
     retire(&mut secondary, &store).await;
-    assert_eq!(current_log(root, id), original_log, "unexpected full copy");
+    assert_eq!(
+        current_log(root, id, pair::idle().replica),
+        original_log,
+        "unexpected full copy"
+    );
 }
 
 async fn rebuild(

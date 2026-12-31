@@ -6,7 +6,11 @@ use fube_ra::{
 };
 
 pub(super) fn peer_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
-    if (node.activation().is_persisted_successor()
+    if ((node.activation().is_persisted_successor()
+        && !node
+            .snapshot(reply.entity)
+            .committed
+            .is_some_and(|s| s.peer_creation.is_some()))
         || node
             .snapshot(reply.entity)
             .committed

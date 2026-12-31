@@ -69,6 +69,8 @@ mod admission;
 pub use admission::{FmAdmission, FmAuthority, FmMessage};
 #[path = "peer.rs"]
 mod peer;
+#[path = "persisted_failover.rs"]
+mod persisted_failover;
 #[path = "persisted_primary.rs"]
 mod persisted_primary;
 #[path = "reconfiguration.rs"]
@@ -128,9 +130,16 @@ pub fn ready_persisted_secondary(body: &AddInstance) -> bool {
         && body.replica.service_endpoint.is_empty()
 }
 
-#[derive(Serialize, Deserialize)]
+pub fn ready_persisted_pair(body: &AddInstance) -> bool {
+    ready_persisted_secondary(body)
+        || (ready_persisted(body, 2)
+            && body.replica.current_role == NativeReplicaRole::Primary
+            && !body.replica.service_endpoint.is_empty())
+}
+
+#[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct PersistedPeer {
-    primary: Replica,
+    remote: Replica,
     history: ReplicaDeactivationInfo,
 }
 
@@ -308,6 +317,7 @@ pub struct RestartBinding {
 pub struct PersistedReopen {
     discovery: StandbyDiscovery,
     id: EntityId,
+    former_primary: bool,
 }
 
 /// Profiles for the separate volatile handoff protocol.
@@ -1138,6 +1148,9 @@ struct View {
     reporting: reporting::Reports,
     peers: Vec<NodeInstance>,
     recovery_peer: Option<replica_upload::PairBinding>,
+    persisted_failover: Option<persisted_failover::Loss>,
+    persisted_return: Option<persisted_failover::Return>,
+    former_primary: bool,
     generations: GenerationState,
     fmm_generations: GenerationState,
     generations_touched: bool,
@@ -2432,6 +2445,9 @@ fn transition(
         return Ok(Transition::ignored(Disposition::IgnoredStale));
     }
     if let Some(current) = state.filter(|s| s.body.service.persisted) {
+        if let Some(result) = persisted_failover::transition(work, current, admission, view) {
+            return result;
+        }
         if let Some(result) = current.recover_pair(work, admission, view) {
             return result;
         }
