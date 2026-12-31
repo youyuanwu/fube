@@ -1,4 +1,5 @@
 use super::{decode, ipc, ra, rap, rap_client::RapClient, Error, Result, Work};
+use fube_hosting::local::Profile;
 use fube_ra::protocol::{AddInstance, FailoverUnit, Replica, ReportLoad, Service};
 use fube_ra::protocol::{NativeFaultType, NativeProxyFlags};
 use serde::Deserialize;
@@ -23,26 +24,37 @@ pub(super) struct Fault {
 }
 
 pub(super) enum Kind {
+    StandbyStatus,
     Status,
     CancelCatchup,
     Configuration,
     Built,
     Removed,
     Open,
+    Reopen,
     Closed,
     Unsupported,
 }
 
 impl Incoming {
-    pub(super) fn decode(client: &RapClient, reply: &ipc::LifecycleReply) -> Result<Self> {
+    pub(super) fn decode(
+        client: &RapClient,
+        reply: &ipc::LifecycleReply,
+        profile: Profile,
+    ) -> Result<Self> {
         if !client.owns(reply) {
             return Err(Error::Protocol);
         }
         let action = reply.action().map_err(|_| Error::Protocol)?;
-        Self::decode_action(&action, reply.body())
+        Self::decode_profile(&action, reply.body(), profile)
     }
 
+    #[cfg(test)]
     fn decode_action(action: &str, bytes: &[u8]) -> Result<Self> {
+        Self::decode_profile(action, bytes, Profile::Stateless)
+    }
+
+    fn decode_profile(action: &str, bytes: &[u8], profile: Profile) -> Result<Self> {
         match action {
             "RAReportFault" => Ok(Self::Proxy(ProxyInput::Fault(decode(bytes)?))),
             "RAPReportLoad" => {
@@ -73,20 +85,36 @@ impl Incoming {
             }
             _ => {
                 let kind = match action {
+                    "ReplicatorGetStatusReply" => Kind::StandbyStatus,
                     "ReplicatorUpdateEpochAndGetStatusReply" => Kind::Status,
                     "CancelCatchupReplicaSetReply" => Kind::CancelCatchup,
                     "UpdateConfigurationReply" => Kind::Configuration,
                     "ReplicatorBuildIdleReplicaReply" => Kind::Built,
                     "ReplicatorRemoveIdleReplicaReply" => Kind::Removed,
                     "ReplicaOpenReply" => Kind::Open,
+                    "StatefulServiceReopenReply" => Kind::Reopen,
                     "ReplicaCloseReply" => Kind::Closed,
                     _ => Kind::Unsupported,
                 };
                 let body: rap::Reply = decode(bytes)?;
                 let valid = match kind {
+                    Kind::StandbyStatus => {
+                        profile.persisted() && body.remote.0.is_empty() && body.flags.is_empty()
+                    }
                     Kind::CancelCatchup => body.remote.0.is_empty() && body.flags.is_empty(),
                     Kind::Built | Kind::Removed => {
                         body.remote.0.len() == 1 && body.flags.is_empty()
+                    }
+                    Kind::Configuration if profile.persisted() => {
+                        (body.remote.0.len() == 1
+                            || (profile == Profile::PersistedStatefulPair
+                                && body.remote.0.len() == 2))
+                            && matches!(
+                                body.flags,
+                                NativeProxyFlags::NONE
+                                    | NativeProxyFlags::CATCH_UP
+                                    | NativeProxyFlags::END_RECONFIGURATION
+                            )
                     }
                     Kind::Configuration => {
                         (2..=ra::MAX_CONFIGURATION_REPLICAS).contains(&body.remote.0.len())
@@ -139,7 +167,7 @@ impl ProxyInput {
             }
         };
         Ok(match kind {
-            Kind::Status | Kind::CancelCatchup | Kind::Configuration => {
+            Kind::StandbyStatus | Kind::Status | Kind::CancelCatchup | Kind::Configuration => {
                 let event = ra::ConfigurationCompletion {
                     unit: body.unit,
                     local: body.local,
@@ -148,6 +176,7 @@ impl ProxyInput {
                     error: body.error.error,
                 };
                 match kind {
+                    Kind::StandbyStatus => Work::StandbyStatus(event),
                     Kind::Status => Work::ReplicaStatus(event),
                     Kind::CancelCatchup => Work::CancelledCatchup(event, body.error.api.interface),
                     _ => Work::Configured(event, body.error.api.interface),
@@ -175,16 +204,23 @@ impl ProxyInput {
                     Work::Removed(event)
                 }
             }
-            Kind::Open => Work::Open(ra::OpenCompletion {
-                unit: body.unit,
-                replica: body.local,
-                error: body.error.error,
-                flags: body.flags,
-                detail: ra::ProxyErrorDetail {
-                    message: body.error.message,
-                    api: body.error.api,
-                },
-            }),
+            Kind::Open | Kind::Reopen => {
+                let event = ra::OpenCompletion {
+                    unit: body.unit,
+                    replica: body.local,
+                    error: body.error.error,
+                    flags: body.flags,
+                    detail: ra::ProxyErrorDetail {
+                        message: body.error.message,
+                        api: body.error.api,
+                    },
+                };
+                if matches!(kind, Kind::Reopen) {
+                    Work::Reopen(event)
+                } else {
+                    Work::Open(event)
+                }
+            }
             Kind::Closed => Work::Closed(ra::CloseCompletion {
                 unit: body.unit,
                 replica: body.local,
@@ -258,7 +294,9 @@ mod tests {
             ("ReplicatorUpdateEpochAndGetStatusReply", 0, 16),
             ("CancelCatchupReplicaSetReply", 0, 2),
             ("CancelCatchupReplicaSetReply", 1, 0),
+            ("ReplicatorGetStatusReply", 0, 0),
             ("UpdateConfigurationReply", 1, 0),
+            ("UpdateConfigurationReply", 1, 1),
             (
                 "UpdateConfigurationReply",
                 ra::MAX_CONFIGURATION_REPLICAS + 1,

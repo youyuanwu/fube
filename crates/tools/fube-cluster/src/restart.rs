@@ -562,6 +562,10 @@ impl Cluster {
                 proof,
             )?;
             if !ready.try_exists().map_err(err)? {
+                #[cfg(test)]
+                self.manager
+                    .pause_hosting(crate::manager::HostingGate::FencePeer(survivor))
+                    .await?;
                 let until = Instant::now() + Duration::from_secs(10);
                 while !ready.try_exists().map_err(err)? {
                     self.drive().await;

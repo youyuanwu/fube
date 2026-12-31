@@ -86,7 +86,11 @@ pub(super) fn role_transition(
         .ok_or(Failure::Capacity)?;
     let limits = config.policy(RetryState::ChangeRole);
     if i128::from(state.role_failures) == i128::from(limits.restart) {
-        *proposal = lifecycle::close_transition(state, CloseMode::Drop, work.id);
+        *proposal = if state.body.service.persisted {
+            lifecycle::restart(state, work.id)?
+        } else {
+            lifecycle::close_transition(state, CloseMode::Drop, work.id)
+        };
     } else if i128::from(state.role_failures) == i128::from(limits.error) {
         state.role_error = Some(completion.error);
     }
@@ -152,7 +156,10 @@ impl Reports {
         use HealthState::*;
         let id = state.body.unit.id.guid.0;
         let identity = (state.body.replica.id, state.body.replica.instance);
-        if state.phase == Phase::Ready && self.open.insert(id, identity) != Some(identity) {
+        if state.phase == Phase::Ready
+            && state.body.replica.up
+            && self.open.insert(id, identity) != Some(identity)
+        {
             self.record(state, Replica, Ok, 0, String::new());
         }
         if let Some(error) = state.role_error {
@@ -186,6 +193,8 @@ impl Reports {
         }
         let phase = if state.phase != Phase::Ready {
             None
+        } else if let Some(stage) = state.pair_recovery_stage() {
+            Some((format!("{stage:?}"), "persisted pair recovery".into()))
         } else if let Some(s) = state.swap.as_ref().filter(|s| s.stage.retry_pending()) {
             Some((
                 format!("{:?}", s.stage),

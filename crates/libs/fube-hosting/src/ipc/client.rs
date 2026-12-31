@@ -51,25 +51,29 @@ pub(super) struct LifecycleRequest<T>(Request<T>);
 #[derive(Clone, Copy)]
 pub(super) enum Method {
     Open,
+    Reopen,
     Close,
     UpdateService,
     BuildIdleReplica,
     RemoveIdleReplica,
     UpdateConfiguration,
     CancelCatchupReplicaSet,
+    GetStatus,
     UpdateEpochAndGetStatus,
     EndpointUpdatedReply,
 }
 
 impl Method {
-    const ALL: [Self; 9] = [
+    const ALL: [Self; 11] = [
         Self::Open,
+        Self::Reopen,
         Self::Close,
         Self::UpdateService,
         Self::BuildIdleReplica,
         Self::RemoveIdleReplica,
         Self::UpdateConfiguration,
         Self::CancelCatchupReplicaSet,
+        Self::GetStatus,
         Self::UpdateEpochAndGetStatus,
         Self::EndpointUpdatedReply,
     ];
@@ -83,12 +87,14 @@ impl Method {
     fn action(self) -> &'static str {
         match self {
             Self::Open => "ReplicaOpen",
+            Self::Reopen => "StatefulServiceReopen",
             Self::Close => "ReplicaClose",
             Self::UpdateService => "ProxyUpdateServiceDescription",
             Self::BuildIdleReplica => "ReplicatorBuildIdleReplica",
             Self::RemoveIdleReplica => "ReplicatorRemoveIdleReplica",
             Self::UpdateConfiguration => "UpdateConfiguration",
             Self::CancelCatchupReplicaSet => "CancelCatchupReplicaSet",
+            Self::GetStatus => "ReplicatorGetStatus",
             Self::UpdateEpochAndGetStatus => "ReplicatorUpdateEpochAndGetStatus",
             Self::EndpointUpdatedReply => "ProxyReplicaEndpointUpdatedReply",
         }

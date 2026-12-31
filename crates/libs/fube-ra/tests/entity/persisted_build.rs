@@ -1,0 +1,329 @@
+use super::*;
+
+async fn promoted(timeout: Duration) -> (Store, Executor, Arc<Hooks>, AddReplica) {
+    let (store, executor, hooks, intent) = fault::promotion_with_target(timeout, 2).await;
+    run(&executor, reconfigure(intent)).await;
+    effects(&executor);
+    let local = state(&executor);
+    let mut progress = ConfigurationCompletion {
+        unit: local.body.unit.clone(),
+        local: local.body.replica.clone(),
+        replicas: Default::default(),
+        flags: NativeProxyFlags::NONE,
+        error: 0,
+    };
+    progress.local.first_lsn = 1;
+    progress.local.last_lsn = 42;
+    run(
+        &executor,
+        Command::CompleteStandbyStatus(Box::new(progress)),
+    )
+    .await;
+    for _ in 0..2 {
+        let mut reply = configured(&effects(&executor));
+        let mut premature = fm_idle_request(&state(&executor));
+        premature.replica.first_lsn = -1;
+        premature.replica.last_lsn = -1;
+        assert_eq!(
+            run(&executor, fm_add_idle(premature)).await,
+            Disposition::IgnoredStale
+        );
+        reply.local.service_endpoint = "promoted".into();
+        run(&executor, Command::CompleteConfiguration(Box::new(reply))).await;
+    }
+    assert!(matches!(
+        &effects(&executor)[..],
+        [Effect::DoReconfigurationReply(_)]
+    ));
+    let mut add = fm_idle_request(&state(&executor));
+    add.replica.first_lsn = -1;
+    add.replica.last_lsn = -1;
+    (store, executor, hooks, add)
+}
+
+fn opened(add: &AddReplica) -> CreateReplicaReply {
+    let mut replica = add.replica.clone();
+    replica.replication_endpoint = "idle".into();
+    CreateReplicaReply {
+        unit: add.unit.clone(),
+        replica,
+        error: 0,
+    }
+}
+
+fn completion(executor: &Executor, add: &AddReplica, error: i64) -> Command {
+    Command::CompleteBuild(Box::new(BuildCompletion {
+        unit: add.unit.clone(),
+        local: state(executor).body.replica.clone(),
+        remote: opened(add).replica,
+        error,
+        detail: ProxyErrorDetail::default(),
+    }))
+}
+
+async fn committed(
+    executor: &Executor,
+    hooks: &Hooks,
+    command: Command,
+    uncertain: bool,
+) -> Vec<Effect> {
+    let before = state(executor);
+    let (entered, release) = hooks.pause(false);
+    let ticket = executor.submit(command).unwrap();
+    tokio::time::timeout(WAIT, entered).await.unwrap().unwrap();
+    if uncertain {
+        assert_eq!(ticket.wait(WAIT).await, Err(Failure::Unknown));
+        assert!(executor.snapshot([1; 16]).fenced);
+    }
+    assert_eq!(state(executor), before);
+    assert!(effects(executor).is_empty());
+    release.send(()).unwrap();
+    ticket.resolve(WAIT).await.unwrap();
+    effects(executor)
+}
+
+#[tokio::test]
+async fn persisted_idle_creation_copy_and_ready_are_separate_commits() {
+    let (store, executor, hooks, add) = promoted(Duration::from_millis(75)).await;
+    let mut changed = add.clone();
+    changed.replica.node.instance += 1;
+    assert!(executor
+        .submit(fm_add_idle(changed))
+        .unwrap()
+        .wait(WAIT)
+        .await
+        .is_err());
+    assert!(effects(&executor).is_empty());
+    let mut result = None;
+    for (i, command) in [
+        fm_add_idle(add.clone()),
+        peer_opened(opened(&add)),
+        completion(&executor, &add, 0),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let actions = committed(&executor, &hooks, command, i == 2).await;
+        match (i, &actions[..]) {
+            (0, [Effect::PeerCreateReplica { body, .. }]) => {
+                assert_eq!(body.deactivation.catchup_lsn, 42);
+                assert_eq!(body.deactivation.epoch, add.unit.current);
+            }
+            (1, [Effect::BuildIdle { replica, .. }]) => assert_eq!(**replica, opened(&add).replica),
+            (2, [Effect::AddReplicaReply(reply)]) => {
+                assert_eq!(reply.replica.state, NativeReplicaState::Ready);
+                assert_eq!(reply.replica.current_role, NativeReplicaRole::Idle);
+                result = Some(actions);
+            }
+            _ => panic!("unexpected build stage {i}: {actions:?}"),
+        }
+    }
+    let writes = operations(&hooks);
+    run(&executor, fm_add_idle(add)).await;
+    assert_eq!(effects(&executor), result.unwrap());
+    assert_eq!(operations(&hooks), writes);
+    finish(&store, &executor).await;
+}
+
+#[tokio::test]
+async fn persisted_admission_waits_for_both_owners_and_replays_only_committed_results() {
+    let timeout = Duration::from_millis(75);
+    let (store, primary, hooks, add) = promoted(timeout).await;
+    let (other_store, other_hooks) = controlled_store(timeout).await;
+    let secondary = Executor::new(
+        Arc::new(other_store.clone()),
+        Admission {
+            local_node: peer_source(),
+            ..admission()
+        },
+        Settings {
+            persisted_pair: true,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let source = admission().local_node;
+    secondary.bind_peer(source.clone()).unwrap();
+    let header = generation_header(7);
+    run(&primary, fm_add_idle(add.clone())).await;
+    let [Effect::PeerCreateReplica { body, .. }] = &effects(&primary)[..] else {
+        panic!("missing CreateReplica")
+    };
+    run(
+        &secondary,
+        Command::CreateReplica {
+            body: body.clone(),
+            source: source.clone(),
+            generation: header.clone(),
+        },
+    )
+    .await;
+    effects(&secondary);
+    let token = state(&secondary).open_token;
+    registered(&secondary, &add, token).await;
+    let mut open = complete(&add, token);
+    open.replica.service_endpoint.clear();
+    open.replica.replication_endpoint = "idle".into();
+    run(&secondary, Command::CompleteOpen(Box::new(open))).await;
+    let [Effect::PeerCreateReplicaReply { body, .. }] = &effects(&secondary)[..] else {
+        panic!("missing Idle Open reply")
+    };
+    run(&primary, peer_opened((**body).clone())).await;
+    effects(&primary);
+    let original = state(&primary);
+    let mut intent = secondary_configuration(&original.body, &body.replica);
+    intent.service = original.body.service.clone();
+    assert_eq!(
+        run(&primary, reconfigure(intent.clone())).await,
+        Disposition::IgnoredStale
+    );
+    run(&primary, completion(&primary, &add, 0)).await;
+    effects(&primary);
+    let mut foreign = intent.clone();
+    foreign.replicas.0[1].replication_endpoint = "foreign".into();
+    assert_eq!(
+        run(&primary, reconfigure(foreign)).await,
+        Disposition::IgnoredStale
+    );
+    let start = committed(&primary, &hooks, reconfigure(intent.clone()), false).await;
+    let catchup = configured(&start);
+    assert_eq!(catchup.flags, NativeProxyFlags::CATCH_UP);
+    assert!(state(&primary).remote_idles.is_empty());
+    assert!(state(&primary).intermediate_configuration.is_none());
+    let after = committed(
+        &primary,
+        &hooks,
+        Command::CompleteConfiguration(Box::new(catchup)),
+        false,
+    )
+    .await;
+    let [Effect::PeerActivate { body: activate, .. }] = &after[..] else {
+        panic!("missing Activate")
+    };
+    assert_eq!(
+        state(&primary).intermediate_configuration.as_ref(),
+        Some(&activate.configuration)
+    );
+    assert_eq!(
+        original.primary_deactivation,
+        Some((
+            activate.deactivation.epoch,
+            activate.deactivation.catchup_lsn
+        ))
+    );
+    let send = |body| Command::Activate {
+        body,
+        source: source.clone(),
+        generation: header.clone(),
+    };
+    let mut stale = activate.clone();
+    stale.deactivation.catchup_lsn += 1;
+    assert_eq!(
+        run(&secondary, send(stale)).await,
+        Disposition::IgnoredStale
+    );
+    let update = committed(&secondary, &other_hooks, send(activate.clone()), false).await;
+    let role = configured(&update);
+    assert!(role.flags.is_empty());
+    let mut failed = role.clone();
+    failed.error = -1;
+    run(&secondary, Command::CompleteConfiguration(Box::new(failed))).await;
+    assert!(effects(&secondary).is_empty());
+    run(&secondary, send(activate.clone())).await;
+    assert_eq!(effects(&secondary), update);
+    let reply = committed(
+        &secondary,
+        &other_hooks,
+        Command::CompleteConfiguration(Box::new(role)),
+        true,
+    )
+    .await;
+    let [Effect::PeerActivateReply { body: ack, .. }] = &reply[..] else {
+        panic!("missing ActivateReply")
+    };
+    let writes = operations(&other_hooks);
+    run(&secondary, send(activate.clone())).await;
+    assert_eq!(effects(&secondary), reply);
+    assert_eq!(operations(&other_hooks), writes);
+    let acknowledge = |body| Command::ActivateReply {
+        body,
+        source: peer_source(),
+        generation: header.clone(),
+    };
+    let mut changed = ack.clone();
+    changed.replica.replication_endpoint.clear();
+    assert_eq!(
+        run(&primary, acknowledge(changed)).await,
+        Disposition::IgnoredStale
+    );
+    let end = committed(&primary, &hooks, acknowledge(ack.clone()), false).await;
+    let final_update = configured(&end);
+    assert_eq!(final_update.flags, NativeProxyFlags::END_RECONFIGURATION);
+    assert_eq!(
+        run(&primary, acknowledge(ack.clone())).await,
+        Disposition::IgnoredStale
+    );
+    let done = committed(
+        &primary,
+        &hooks,
+        Command::CompleteConfiguration(Box::new(final_update)),
+        true,
+    )
+    .await;
+    assert!(
+        matches!(&done[..], [Effect::DoReconfigurationReply(r)] if r.error == 0 && r.replicas.0.len() == 2)
+    );
+    let stable = state(&primary);
+    assert!(stable.intermediate_configuration.is_none());
+    assert_eq!(stable.body.unit.previous, Epoch::default());
+    assert_eq!(
+        stable.persisted_membership(),
+        state(&secondary).persisted_membership()
+    );
+    assert!(stable.persisted_membership().is_some());
+    let writes = operations(&hooks);
+    run(&primary, reconfigure(intent)).await;
+    assert_eq!(effects(&primary), done);
+    assert_eq!(operations(&hooks), writes);
+    finish(&other_store, &secondary).await;
+    finish(&store, &primary).await;
+}
+
+#[tokio::test]
+async fn persisted_build_failure_waits_for_fm_and_already_exists_requires_refresh() {
+    let (store, executor, _, add) = promoted(WAIT).await;
+    run(&executor, fm_add_idle(add.clone())).await;
+    effects(&executor);
+    run(&executor, peer_opened(opened(&add))).await;
+    assert!(matches!(
+        &effects(&executor)[..],
+        [Effect::BuildIdle { .. }]
+    ));
+    for error in [-1, 0x8007_1bfd_u32 as i32 as i64] {
+        run(&executor, completion(&executor, &add, error)).await;
+        run(&executor, peer_opened(opened(&add))).await;
+        run(&executor, completion(&executor, &add, 0)).await;
+        assert!(effects(&executor).is_empty());
+        assert!(!state(&executor).remote_idle(&peer_source()).unwrap().ready);
+        run(&executor, fm_add_idle(add.clone())).await;
+        if error != -1 {
+            let refresh = configured(&effects(&executor));
+            assert!(refresh.flags.is_empty());
+            assert_eq!(refresh.replicas.0.len(), 1);
+            assert_eq!(refresh.replicas.0[0], state(&executor).body.replica);
+            run(&executor, Command::CompleteConfiguration(Box::new(refresh))).await;
+            assert!(effects(&executor).is_empty());
+            run(&executor, fm_add_idle(add.clone())).await;
+        }
+        assert!(matches!(
+            &effects(&executor)[..],
+            [Effect::BuildIdle { .. }]
+        ));
+    }
+    run(&executor, completion(&executor, &add, 0)).await;
+    assert!(matches!(
+        &effects(&executor)[..],
+        [Effect::AddReplicaReply(_)]
+    ));
+    finish(&store, &executor).await;
+}

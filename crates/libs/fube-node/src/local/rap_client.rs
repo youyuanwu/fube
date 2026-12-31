@@ -37,7 +37,16 @@ impl RapClient {
                 registration,
                 flags,
                 ..
-            } => ("ReplicaOpen", rap::request(registration, body, *flags)),
+            } => (
+                if body.service.persisted
+                    && body.replica.state == fube_ra::protocol::NativeReplicaState::StandBy
+                {
+                    "StatefulServiceReopen"
+                } else {
+                    "ReplicaOpen"
+                },
+                rap::request(registration, body, *flags),
+            ),
             ra::Effect::Close {
                 body,
                 registration,
@@ -60,6 +69,13 @@ impl RapClient {
             | ra::Effect::CancelCatchupReplicaSet { body, registration }
             | ra::Effect::AcknowledgeEndpoint { body, registration } => (
                 match effect {
+                    ra::Effect::QueryReplicaStatus { .. }
+                        if body.service.persisted
+                            && body.replica.state
+                                == fube_ra::protocol::NativeReplicaState::StandBy =>
+                    {
+                        "ReplicatorGetStatus"
+                    }
                     ra::Effect::QueryReplicaStatus { .. } => "ReplicatorUpdateEpochAndGetStatus",
                     ra::Effect::CancelCatchupReplicaSet { .. } => "CancelCatchupReplicaSet",
                     _ => "ProxyReplicaEndpointUpdatedReply",

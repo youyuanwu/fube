@@ -6,6 +6,33 @@ use fube_ra::{
 };
 
 pub(super) fn peer_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
+    if node.activation().is_persisted_successor()
+        && matches!(
+            reply.effect,
+            ra::Effect::PeerGetLsn { .. }
+                | ra::Effect::PeerGetLsnReply { .. }
+                | ra::Effect::PeerCreateReplica { .. }
+                | ra::Effect::PeerCreateReplicaReply { .. }
+                | ra::Effect::PeerDeactivate { .. }
+                | ra::Effect::PeerDeactivateReply { .. }
+                | ra::Effect::PeerActivate { .. }
+                | ra::Effect::PeerActivateReply { .. }
+        )
+    {
+        return recovery_obsolete(node, reply);
+    }
+    if let ra::Effect::PeerCreateReplica { target, body } = &reply.effect {
+        if body.replica.0.service.persisted {
+            let snapshot = node.snapshot(reply.entity);
+            return snapshot.fenced
+                || snapshot.committed.is_none_or(|state| {
+                    !state.persisted_build_primary()
+                        || state.remote_idle(target).is_none_or(|remote| {
+                            remote.body.as_ref() != body.as_ref() || remote.reply.is_some()
+                        })
+                });
+        }
+    }
     if let ra::Effect::PeerCreateReplicaReply { target, body } = &reply.effect {
         if body.error == 0 {
             let snapshot = node.snapshot(reply.entity);
@@ -62,6 +89,25 @@ pub(super) fn peer_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
                 }))
         }) {
             return true;
+        }
+    }
+    if let ra::Effect::PeerActivate { target, body } = &reply.effect {
+        if body.configuration.service.persisted {
+            let snapshot = node.snapshot(reply.entity);
+            return snapshot.fenced
+                || snapshot.committed.is_none_or(|state| {
+                    state.phase != ra::Phase::Ready
+                        || state
+                            .reconfiguration
+                            .as_ref()
+                            .is_none_or(|c| c.stage != ra::ConfigurationStage::Activate)
+                        || state.persisted_membership() != Some(&body.configuration)
+                        || state.primary_deactivation
+                            != Some((body.deactivation.epoch, body.deactivation.catchup_lsn))
+                        || !body.configuration.replicas.0.iter().any(|r| {
+                            r.node == *target && r.current_role == NativeReplicaRole::Secondary
+                        })
+                });
         }
     }
     let phase_request = match &reply.effect {
@@ -174,6 +220,16 @@ pub(super) fn peer_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
     false
 }
 
+fn recovery_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
+    let snapshot = node.snapshot(reply.entity);
+    snapshot.fenced
+        || snapshot.committed.is_none_or(|state| {
+            state
+                .pair_recovery_actions(&node.generation_state().receive)
+                .is_none_or(|effects| !effects.contains(&reply.effect))
+        })
+}
+
 pub(super) fn fm_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
     if let ra::Effect::DataLossReport(body) = &reply.effect {
         let snapshot = node.snapshot(reply.entity);
@@ -203,6 +259,9 @@ pub(super) fn fm_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
         }
     }
     if let ra::Effect::DoReconfigurationReply(body) = &reply.effect {
+        if node.activation().is_persisted_successor() && body.unit.target == 2 {
+            return recovery_obsolete(node, reply);
+        }
         let snapshot = node.snapshot(reply.entity);
         if snapshot.fenced
             || snapshot.committed.is_none_or(|state| {
@@ -229,6 +288,9 @@ pub(super) fn fm_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
         }
     }
     if let ra::Effect::ChangeConfiguration(body) = &reply.effect {
+        if body.service.persisted {
+            return recovery_obsolete(node, reply);
+        }
         let snapshot = node.snapshot(reply.entity);
         if snapshot.fenced
             || snapshot.committed.is_none_or(|s| {
@@ -249,7 +311,7 @@ pub(super) fn fm_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
         if snapshot.fenced
             || snapshot.committed.as_ref().is_none_or(|state| {
                 state.phase != ra::Phase::Ready
-                    || !state.fm_primary
+                    || (!state.fm_primary && (removing || !state.persisted_build_primary()))
                     || state
                         .remote_idle(&body.replica.node)
                         .and_then(|remote| {

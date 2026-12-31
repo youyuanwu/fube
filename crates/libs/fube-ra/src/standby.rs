@@ -7,6 +7,7 @@ mod mixed;
 #[path = "storage_load.rs"]
 mod storage_load;
 pub use mixed::MixedDiscovery;
+pub(in crate::entity) use storage_load::encode_live_pair;
 #[path = "standby_delete.rs"]
 mod delete;
 pub use delete::{StandbyDelete, StandbyDeleteStage};
@@ -17,11 +18,16 @@ pub use registration::StandbyRegistration;
 #[path = "standby_primary.rs"]
 mod primary;
 pub use primary::StandbyPrimaryAction;
+#[path = "live_recovery.rs"]
+mod live_recovery;
 #[path = "standby_membership.rs"]
 mod membership;
+pub(in crate::entity) use live_recovery::{PairBinding, PairRecovery};
+pub(in crate::entity) use membership::admit_idle;
 use membership::Membership;
 #[path = "standby_build.rs"]
 mod build;
+pub(in crate::entity) use build::valid_idle;
 pub use build::StandbyBuildAction;
 #[path = "standby_rebuild.rs"]
 mod rebuild;

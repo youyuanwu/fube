@@ -3,7 +3,7 @@ use super::*;
 use fubst::serde::ObjectArray;
 
 #[path = "standby_recovery.rs"]
-mod recovery;
+pub(super) mod recovery;
 
 /// Model work only. GetStatus is ReplicatorGetStatus on an open StandBy,
 /// not ReplicatorUpdateEpochAndGetStatus on an available replica.
@@ -20,8 +20,8 @@ pub enum StandbyPrimaryAction {
     Reply(Box<ConfigurationReply>),
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Default)]
-enum Stage {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(super) enum Stage {
     #[default]
     StandBy,
     Status,
@@ -156,34 +156,17 @@ impl StandbyDiscovery {
         if member.node != local.node || member.id != local.id || member.instance != local.instance {
             return Ok(Disposition::IgnoredStale);
         }
-        let mut expected = ft.body.unit.clone();
-        expected.previous = expected.current;
-        expected.current.configuration = expected
-            .current
-            .configuration
-            .checked_add(0x1_0000_0001)
-            .ok_or(Failure::Capacity)?;
         if ft.primary.stage != Stage::StandBy
             || ft.membership.is_some()
-            || request.phase0_duration != i64::MAX
-            || config.unit != expected
             || (config.unit.target != 1 && ft.build.is_none())
-            || config.unit.minimum != 1
-            || config.unit.consistency.kind != NativePartitionKind::Singleton
-            || config.service.partitions != 1
-            || config.service != ft.body.service
-            || member.version != local.version
-            || !member.up
-            || member.previous_role != NativeReplicaRole::Primary
-            || member.current_role != NativeReplicaRole::Primary
-            || member.state != NativeReplicaState::InBuild
         {
             return Err(Failure::Unsupported(
                 "not a persisted StandBy Primary promotion",
             ));
         }
+        persisted_primary::validate_intent(&ft.body, request)?;
         let mut body = ft.body.clone();
-        body.unit = expected;
+        body.unit = config.unit.clone();
         body.replica.previous_role = NativeReplicaRole::Primary;
         ft.primary.intent = Some(Box::new(request.clone()));
         ft.primary.propose(Stage::Status, body, None);
@@ -325,34 +308,14 @@ impl StandbyDiscovery {
         if reply.error != 0 {
             return Ok(Disposition::Applied);
         }
-        if r.first_lsn < 0
-            || r.last_lsn < 0
-            || (r.state != local.state && r.state != NativeReplicaState::Ready)
-            || (stage != Stage::Catchup
-                && (r.last_lsn != local.last_lsn
-                    || r.service_endpoint.is_empty()
-                    || r.replication_endpoint.is_empty()))
-            || (stage == Stage::Complete
-                && (r.service_endpoint != local.service_endpoint
-                    || r.replication_endpoint != local.replication_endpoint))
-        {
-            return Err(Failure::Admission(
-                "invalid persisted Primary progress or endpoint",
-            ));
-        }
         let mut body = ft.body.clone();
-        if stage == Stage::Catchup {
-            body.replica.state = NativeReplicaState::InBuild;
-            body.replica.first_lsn = r.first_lsn;
-            body.replica.last_lsn = r.last_lsn;
-        } else {
-            body.replica = r.clone();
-            body.replica.state = NativeReplicaState::Ready;
-            if stage == Stage::Complete {
-                body.replica.previous_role = NativeReplicaRole::None;
-                body.unit.previous = Epoch::default();
-            }
-        }
+        let next = match stage {
+            Stage::Catchup => ConfigurationStage::Catchup,
+            Stage::End => ConfigurationStage::End,
+            Stage::Complete => ConfigurationStage::Complete,
+            _ => unreachable!(),
+        };
+        persisted_primary::apply_result(&mut body, r, next)?;
         if to_vec(&body).map_err(|_| Failure::Capacity)?.len() > self.settings.max_command_bytes {
             return Err(Failure::Capacity);
         }

@@ -8,7 +8,11 @@ use fube_core::protocol::NativeApplicationHostType;
 use fube_core::protocol::NativeServicePackageActivationMode;
 pub use fube_local_host::manifest::Profile;
 pub use fube_local_host::process::{NativeRuntime, ProcessStatus};
-use fube_local_host::{deployment::Deployment, manifest::Package, process::OwnedApp};
+use fube_local_host::{
+    deployment::{Deployment, PersistedWork},
+    manifest::Package,
+    process::OwnedApp,
+};
 use fubst::serde::{Guid, ObjectArray, Pointer};
 use std::{
     net::{IpAddr, Ipv4Addr},
@@ -53,6 +57,9 @@ pub struct Options {
     pub run_parent: PathBuf,
     /// Stateless by default. Stateful registration and local lifecycle are separate opt-ins.
     pub profile: Profile,
+    /// Fresh caller-owned application work directory, outside deployment cleanup.
+    /// Required only for persisted profiles. Options never authorize reuse.
+    pub persisted_work_directory: Option<PathBuf>,
     pub registration_timeout: Duration,
     pub cleanup_budget: Duration,
     pub lease_duration: Duration,
@@ -80,6 +87,7 @@ impl Options {
         Self {
             run_parent,
             profile: Profile::Stateless,
+            persisted_work_directory: None,
             registration_timeout: Duration::from_secs(30),
             cleanup_budget: Duration::from_secs(10),
             lease_duration: ipc::LOCAL_LEASE_DURATION,
@@ -116,6 +124,8 @@ pub struct CleanupStatus {
 pub struct Activation {
     options: Options,
     package: Option<Package>,
+    predecessor_package: Option<Package>,
+    persisted_work: Option<PersistedWork>,
     deployment: Option<Deployment>,
     process: Option<OwnedApp>,
     server: Option<ipc::Server>,
@@ -152,7 +162,12 @@ impl Activation {
         }) {
             return Err(LocalError::InvalidOptions);
         }
-        if options.registration_timeout.is_zero()
+        if options.profile.persisted() != options.persisted_work_directory.is_some()
+            || (options.profile == Profile::PersistedStatefulPair && options.service_package_version_instance.is_none())
+            || options.persisted_work_directory.as_ref().is_some_and(|path| {
+                !path.is_absolute() || path.to_str().is_none() || options.native_runtime.is_some()
+            })
+            || options.registration_timeout.is_zero()
             || options.service_package_version_instance == Some(0)
             || options.run_parent.to_str().is_none()
             || options.registration_timeout > Duration::from_secs(30)
@@ -179,6 +194,8 @@ impl Activation {
         Ok(Self {
             options,
             package: None,
+            predecessor_package: None,
+            persisted_work: None,
             deployment: None,
             process: None,
             server: None,
@@ -228,6 +245,8 @@ impl Activation {
             self.options.profile,
             Profile::VolatileStatefulLifecycle
                 | Profile::VolatileStatefulPrimaryLifecycle
+                | Profile::PersistedStatefulPrimaryLifecycle
+                | Profile::PersistedStatefulPair
                 | Profile::VolatileStatefulFmPrimary
                 | Profile::VolatileStatefulExternalFm { .. }
         ) && self.consumer_gate.is_none()
@@ -243,6 +262,13 @@ impl Activation {
             parameters,
             self.options.profile,
         )?;
+        if self
+            .predecessor_package
+            .as_ref()
+            .is_some_and(|old| old != &package)
+        {
+            return Err(LocalError::InvalidOptions);
+        }
         self.package = Some(package);
         self.started = Some(Instant::now());
         let result = self.start_inner();
@@ -257,6 +283,15 @@ impl Activation {
         self.deployment = Some(Deployment::reserve(&self.options.run_parent, package)?);
         let deployment = self.deployment.as_ref().expect("reserved root");
         deployment.materialize(package)?;
+        if let Some(path) = &self.options.persisted_work_directory {
+            if self.persisted_work.is_none() {
+                self.persisted_work = Some(deployment.reserve_persisted_work(package, path)?);
+            }
+        }
+        let work = match &self.persisted_work {
+            Some(work) => work.path()?.to_owned(),
+            None => deployment.application.join("work"),
+        };
         fn fresh_sequence() -> i64 {
             // Random launch incarnation, not an RA incarnation or retry sequence.
             ((uuid::Uuid::new_v4().as_u128() as u64) & i64::MAX as u64).max(1) as i64
@@ -406,17 +441,18 @@ impl Activation {
                 format!("1.0:1.0:{}", code.version.instance),
             )
             .env("Fabric_ServicePackageActivationId", "")
-            .env(
-                "Fabric_Folder_App_Work",
-                deployment.application.join("work"),
-            )
+            .env("Fabric_Folder_App_Work", &work)
             .env("Fabric_Folder_App_Log", deployment.application.join("log"))
             .env(
                 "Fabric_Folder_App_Temp",
                 deployment.application.join("temp"),
             )
             .env("Fabric_NodeIPOrFQDN", node_ip)
-            .current_dir(&deployment.working_directory);
+            .current_dir(if package.working_folder == "Work" {
+                &work
+            } else {
+                &deployment.working_directory
+            });
         if let Some(native) = &self.options.native_runtime {
             native.configure(&mut command, &deployment.root, &deployment.application)?;
         }
@@ -447,6 +483,8 @@ impl Activation {
             Profile::Stateless
             | Profile::VolatileStatefulLifecycle
             | Profile::VolatileStatefulPrimaryLifecycle
+            | Profile::PersistedStatefulPrimaryLifecycle
+            | Profile::PersistedStatefulPair
             | Profile::VolatileStatefulFmPrimary
             | Profile::VolatileStatefulExternalFm { .. } => prepared.lease,
             Profile::VolatileStatefulRegistration => prepared.lease.registration_only(),
@@ -481,13 +519,16 @@ impl Activation {
     pub fn cleanup_status(&self) -> CleanupStatus {
         self.cleanup
     }
-    pub fn successor(&self, profile: Profile) -> LocalResult<Self> {
-        if !self.cleanup.directory_released
-            || !self.producers_stopped()
-            || !self.deliveries_drained()
-            || self
+    fn retired(&self) -> bool {
+        self.cleanup.directory_released
+            && self.producers_stopped()
+            && self.deliveries_drained()
+            && self
                 .process_status()
-                .is_none_or(|p| !p.reaped || !p.group_drained)
+                .is_some_and(|p| p.reaped && p.group_drained)
+    }
+    pub fn successor(&self, profile: Profile) -> LocalResult<Self> {
+        if !self.retired()
             || !matches!(
                 profile,
                 Profile::VolatileStatefulLifecycle | Profile::VolatileStatefulExternalFm { .. }
@@ -498,6 +539,41 @@ impl Activation {
         let mut options = self.options.clone();
         options.profile = profile;
         Self::new(options)
+    }
+    pub fn is_persisted_successor(&self) -> bool {
+        self.predecessor_package.is_some()
+    }
+    pub fn check_persisted_retirement(&self) -> LocalResult<()> {
+        if !self.profile().persisted() || !self.retired() {
+            return Err(LocalError::Busy);
+        }
+        self.persisted_work
+            .as_ref()
+            .ok_or(LocalError::Busy)?
+            .path()?;
+        Ok(())
+    }
+    /// Transfer the original directory exactly once, never by adopting a path.
+    pub fn take_persisted_successor(&mut self, node_instance: u64) -> LocalResult<Self> {
+        self.check_persisted_retirement()?;
+        let mut options = self.options.clone();
+        if let Some(node) = &mut options.node {
+            if node_instance <= node.instance {
+                return Err(LocalError::InvalidOptions);
+            }
+            node.instance = node_instance;
+        }
+        options.service_package_version_instance = Some(
+            self.premise
+                .as_ref()
+                .ok_or(LocalError::NotStarted)?
+                .version
+                .instance,
+        );
+        let mut next = Self::new(options)?;
+        next.predecessor_package = self.package.take();
+        next.persisted_work = self.persisted_work.take();
+        Ok(next)
     }
     pub fn residency(&self) -> &Residency {
         &self.residency
@@ -863,14 +939,15 @@ mod tests {
                 input.join("LocalService/ServiceManifest.xml"),
                 include_str!(
                     "../../../samples/hosting-local-app/pkg/LocalService/ServiceManifest.xml"
+                )
+                .replace(
+                    "<Program>hosting-local-app</Program>",
+                    "<Program>env</Program>",
                 ),
             )
             .unwrap();
-            std::fs::copy(
-                "/usr/bin/env",
-                input.join("LocalService/Code/hosting-local-app"),
-            )
-            .unwrap();
+            // Multicall coreutils selects the program by its executable name.
+            std::fs::copy("/usr/bin/env", input.join("LocalService/Code/env")).unwrap();
             let mut options = Options::new(parent.clone());
             if native {
                 options.native_runtime =
@@ -899,6 +976,10 @@ mod tests {
             assert!(logs.contains(&format!(
                 "Fabric_ApplicationHostId={}",
                 owner.identity().unwrap().host_id
+            )));
+            assert!(logs.contains(&format!(
+                "Fabric_Folder_App_Work={}",
+                root.join("deployment/HostingLocalApp_App1/work").display()
             )));
             assert_eq!(
                 logs.iter().any(|line| line.starts_with("LD_LIBRARY_PATH=")),

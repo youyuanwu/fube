@@ -81,6 +81,8 @@ pub enum CloseMode {
     Abort = 8,
     DeactivateNode = 9,
     Deactivate = 10,
+    /// In-memory ReportFault intent only. Never accepted as a local or stored Close.
+    Restart = 11,
 }
 impl Serialize for CloseMode {
     fn serialize<S: serde::Serializer>(
@@ -207,6 +209,8 @@ pub(super) fn closed_state(body: AddInstance, deleted: bool) -> EntityState {
         fm_primary: body.service.stateful,
         recovered_secondary: None,
         primary_deactivation: body.service.stateful.then_some((Epoch::default(), -2)),
+        unconfirmed_peer_history: None,
+        pair_recovery: None,
         body: Arc::new(body),
         peer_creation: None,
         remote_idles: vec![],
@@ -295,6 +299,60 @@ fn semantic_reply(state: &EntityState, mode: CloseMode, effects: &mut Vec<Effect
         });
     }
 }
+impl EntityState {
+    fn restart_waits_for_host(&self) -> bool {
+        self.close_mode == Some(CloseMode::Restart)
+            && self.last_retry_error == APPLICATION_HOST_CRASH
+    }
+
+    pub fn down_standby(&self) -> bool {
+        self.body.service.persisted
+            && self.phase == Phase::Ready
+            && !self.body.replica.up
+            && self.body.replica.state == NativeReplicaState::StandBy
+            && self.runtime.is_none()
+            && !self.local_deleted
+    }
+}
+
+pub(super) fn standby_replica(state: &EntityState) -> Replica {
+    let mut replica = canonical(state, true);
+    replica.state = NativeReplicaState::StandBy;
+    replica.first_lsn = -1;
+    replica.last_lsn = -1;
+    replica
+}
+
+// Retain committed PC/IC/CC, but never carry live addresses or progress into
+// another runtime lifetime. Unconfigured remote Idles have no membership.
+fn retire_persisted_runtime(state: &mut EntityState) {
+    state.pair_recovery = None;
+    state.reconfiguration = None;
+    if state.phase == Phase::Closed || state.persisted_membership().is_none() {
+        state.configuration = None;
+        state.intermediate_configuration = None;
+        return;
+    }
+    for config in state
+        .configuration
+        .iter_mut()
+        .chain(&mut state.intermediate_configuration)
+    {
+        for replica in &mut config.replicas.0 {
+            if replica.node == state.body.replica.node {
+                let role = replica.current_role;
+                *replica = state.body.replica.clone();
+                replica.current_role = role;
+            } else {
+                replica.first_lsn = -1;
+                replica.last_lsn = -1;
+                replica.service_endpoint.clear();
+                replica.replication_endpoint.clear();
+            }
+        }
+    }
+}
+
 fn finish_close(state: &mut EntityState, effects: &mut Vec<Effect>) {
     let mode = state.close_mode.expect("pending close mode");
     let health = state.phase != Phase::Closed && state.body.replica.up;
@@ -309,17 +367,36 @@ fn finish_close(state: &mut EntityState, effects: &mut Vec<Effect>) {
     state.close_warning = false;
     state.registration_warning = false;
     state.cleanup_pending = state.local_deleted;
-    let replica = canonical(state, true);
+    // A persisted non-drop Close retires the runtime, not the FT. Use the
+    // same Down StandBy representation as the startup store fixup.
+    let replica = if state.body.service.persisted
+        && matches!(
+            mode,
+            CloseMode::Close | CloseMode::DeactivateNode | CloseMode::AppHostDown
+        ) {
+        state.phase = Phase::Ready;
+        state.close_token = 0;
+        standby_replica(state)
+    } else {
+        canonical(state, true)
+    };
     mutate_body(state, |body| body.replica = replica);
+    if state.body.service.persisted {
+        retire_persisted_runtime(state);
+    }
     if let Some(registration) = state.runtime.take() {
         effects.push(Effect::ReleaseRegistration(registration));
     }
-    opening::release_usage(state, effects);
+    // OnReplicaDown releases registration only; OnReplicaClosed releases usage.
+    if !state.down_standby() {
+        opening::release_usage(state, effects);
+    }
     if state.body.service.stateful {
         if state.fm_primary {
             state.primary_deactivation = Some((Epoch::default(), -2));
         }
-        if (state.fm_primary || state.peer_terminal_report())
+        if !state.body.service.persisted
+            && (state.fm_primary || state.peer_terminal_report())
             && matches!(
                 mode,
                 CloseMode::Close
@@ -366,13 +443,20 @@ fn finish_close(state: &mut EntityState, effects: &mut Vec<Effect>) {
     }
 }
 pub(super) fn close_retry(state: &EntityState, effects: &mut Vec<Effect>) {
-    if state.phase != Phase::Closing || state.close_mode == Some(CloseMode::Obliterate) {
+    if state.phase != Phase::Closing
+        || state.close_mode == Some(CloseMode::Obliterate)
+        || state.restart_waits_for_host()
+    {
         return;
     }
     if let Some(registration) = &state.runtime {
         let body = AddInstance {
             unit: state.body.unit.clone(),
-            replica: canonical(state, false),
+            replica: if state.body.service.persisted {
+                reconfiguration::identity(&state.body.replica)
+            } else {
+                canonical(state, false)
+            },
             service: state.body.service.clone(),
         };
         effects.push(Effect::Close {
@@ -386,7 +470,7 @@ pub(super) fn close_retry(state: &EntityState, effects: &mut Vec<Effect>) {
                 NativeProxyFlags::ABORT
             } else if matches!(
                 state.close_mode,
-                Some(CloseMode::Close | CloseMode::DeactivateNode)
+                Some(CloseMode::Close | CloseMode::DeactivateNode | CloseMode::Restart)
             ) {
                 NativeProxyFlags::NONE
             } else {
@@ -498,6 +582,7 @@ fn start_close_inner(
     }
     state.phase = Phase::Closing;
     state.remote_idles.clear();
+    state.pair_recovery = None;
     state.progress_query = None;
     state.service_description_pending = false;
     state.close_mode = Some(mode);
@@ -659,6 +744,74 @@ pub(super) fn close_transition(current: &EntityState, mode: CloseMode, token: u6
     changed(state, effects, true)
 }
 
+pub(super) fn restart(current: &EntityState, token: u64) -> Result<Transition> {
+    if current.phase != Phase::Ready || current.usage.is_none() || current.runtime.is_none() {
+        return Ok(Transition::ignored(Disposition::IgnoredPending));
+    }
+    if current.body.replica.instance == i64::MAX {
+        return Err(Failure::Capacity);
+    }
+    // Restart is not InDrop. The first durable change is the successor instance.
+    let mut state = current.clone();
+    state.phase = Phase::Closing;
+    state.close_mode = Some(CloseMode::Restart);
+    state.pair_recovery = None;
+    state.remote_idles.clear();
+    state.reconfiguration = None;
+    state.role_failures = 0;
+    state.role_error = None;
+    state.close_token = token;
+    state.last_retry_error = 0;
+    let mut effects = vec![];
+    close_retry(&state, &mut effects);
+    Ok(changed(state, effects, false))
+}
+
+fn reopen(
+    mut state: EntityState,
+    token: u64,
+    mut effects: Vec<Effect>,
+    config: &NativeConfig,
+) -> Result<Transition> {
+    let registration = state
+        .runtime
+        .take()
+        .ok_or(Failure::Admission("restart without runtime"))?;
+    effects.push(Effect::ReleaseRegistration(registration));
+    let replica = standby_replica(&state);
+    mutate_body(&mut state, |body| body.replica = replica);
+    effects.push(Effect::StatefulClosePending {
+        body: state.body.clone(),
+        mode: CloseMode::Restart,
+    });
+    let next = state
+        .body
+        .replica
+        .instance
+        .checked_add(1)
+        .ok_or(Failure::Capacity)?;
+    let paired = state.persisted_membership().is_some();
+    mutate_body(&mut state, |body| {
+        if !paired {
+            body.unit.previous = Epoch::default();
+            body.replica.previous_role = NativeReplicaRole::None;
+        }
+        body.replica.instance = next;
+        body.replica.up = true;
+    });
+    state.phase = Phase::Opening;
+    retire_persisted_runtime(&mut state);
+    state.open_token = token;
+    state.close_token = 0;
+    state.close_mode = None;
+    state.close_failures = 0;
+    state.close_warning = false;
+    state.last_retry_error = 0;
+    state.retry_attempts = 0;
+    effects.push(opening::request(&state, config));
+    Ok(changed(state, effects, true))
+}
+
 pub(super) fn transition(
     work: &Submission,
     current: Option<&EntityState>,
@@ -695,9 +848,10 @@ pub(super) fn transition(
             let mode = match event.fault {
                 NativeFaultType::Permanent => CloseMode::Abort,
                 NativeFaultType::Transient if current.body.service.persisted => {
-                    return Err(Failure::Unsupported(
-                        "persisted ReportFault requires Restart",
-                    ));
+                    if !admission.node_activated || admission.fabric_upgrading {
+                        return Ok(Transition::ignored(Disposition::IgnoredNotReady));
+                    }
+                    return restart(current, work.id);
                 }
                 NativeFaultType::Transient => CloseMode::Drop,
                 _ => return Ok(Transition::ignored(Disposition::IgnoredStale)),
@@ -719,6 +873,9 @@ pub(super) fn transition(
             let Some(current) = current else {
                 return Ok(Transition::ignored(Disposition::IgnoredStale));
             };
+            if current.body.service.persisted && mode != CloseMode::Close {
+                return Err(Failure::Unsupported("persisted local removal is gated"));
+            }
             if mode == CloseMode::Abort && !current.fm_primary && !current.peer_opened_lifetime() {
                 return Err(Failure::Unsupported(
                     "local-only or unopened peer Abort is gated",
@@ -1037,6 +1194,7 @@ pub(super) fn transition(
             };
             if current.phase != Phase::Closing
                 || current.close_mode == Some(CloseMode::Obliterate)
+                || current.restart_waits_for_host()
                 || !current.body.replica.up
                 || event.replica.id != current.body.replica.id
                 || event.replica.instance != current.body.replica.instance
@@ -1047,7 +1205,12 @@ pub(super) fn transition(
             if current.body.service.stateful
                 && (event.unit != current.body.unit
                     || event.replica.node != current.body.replica.node
-                    || event.replica.current_role != current.body.replica.current_role)
+                    || event.replica.current_role
+                        != if current.body.service.persisted {
+                            NativeReplicaRole::None
+                        } else {
+                            current.body.replica.current_role
+                        })
             {
                 return Ok(Transition::ignored(Disposition::IgnoredStale));
             }
@@ -1075,11 +1238,17 @@ pub(super) fn transition(
                 {
                     effects.push(Effect::Health(HealthEvent::ClearCloseWarning));
                 }
+                if mode == CloseMode::Restart {
+                    return reopen(state, work.id, effects, config);
+                }
                 finish_close(&mut state, &mut effects);
                 semantic_reply(&state, mode, &mut effects);
                 return Ok(changed(state, effects, true));
             }
-            if event.error == APPLICATION_HOST_CRASH {
+            if event.error == APPLICATION_HOST_CRASH && mode == CloseMode::Restart {
+                // Retain the host identity until an independent Hosting event.
+                state.last_retry_error = APPLICATION_HOST_CRASH;
+            } else if event.error == APPLICATION_HOST_CRASH {
                 if let Some(registration) = state.runtime.take() {
                     effects.push(Effect::ReleaseRegistration(registration));
                 }
@@ -1099,6 +1268,11 @@ pub(super) fn transition(
             } else if matches!(action, opening::Action::Drop) {
                 // Native error helper calls StartClose directly, not the RA
                 // CanClose wrapper. RAP Abort is sent by the next close retry.
+                if state.restart_waits_for_host() {
+                    if let Some(registration) = state.runtime.take() {
+                        effects.push(Effect::ReleaseRegistration(registration));
+                    }
+                }
                 start_close_inner(
                     &mut state,
                     CloseMode::ForceAbort,

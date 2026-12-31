@@ -237,6 +237,145 @@ provider/service destructor receipts. Request-ledger retry/ambiguity semantics,
 mixed/config/data packages, FM/peer choreography, copy/build, recovery and native
 stateful/P4/M2 qualification remain outside this slice.
 
+### Fresh local persisted Primary
+
+`Profile::PersistedStatefulPrimaryLifecycle` is a separate trusted Rust
+ExeHost profile. Use `Options::persisted_work_directory` with an absolute,
+not-yet-created directory under an existing parent outside the code and
+deployment trees. Hosting reserves it exclusively for `Fabric_Folder_App_Work`
+and the `Work` working folder. The caller owns this directory even on
+partial startup failure. `terminate()` removes only the temporary deployment;
+never use the fresh profile to recover or reset an existing directory.
+
+The package must declare `HasPersistedState="true"`, one SharedProcess
+stateful singleton and target/minimum 1/1. Bind the original Node before
+launch. `Node::open_stateful_primary` requires a fresh Primary/InBuild
+description with matching package, no previous epoch, endpoints or progress.
+Volatile profiles still require explicit `false`.
+
+Use ordinary `Close` and drive until the [committed Down StandBy](RustRaPort.md#r8a-fresh-local-persisted-primary)
+and execution quiescence. Full `quiescent()` still waits for Hosting usage.
+Call `terminate`, drive and collect the release on `Ok(false)`, then retry
+termination before closing the executor and store. Ordinary Close does not
+authorize reopen, removal or promotion.
+
+An authenticated transient `RAReportFault` from an open replica instead
+drives [same-host Restart](RustRaPort.md#r8b-live-persisted-restart).
+Hosting carries `StatefulServiceReopen` and its distinct reply on the
+original IPC session. No new deployment or second usage acquisition is
+needed. The `rust-txn-app` fixture opts into `--local-restart` on persisted
+loopback only. Its diagnostic route observes recovery, not serving authority.
+
+The reopened singleton accepts [explicit FM promotion](RustRaPort.md#r8c-live-singleton-promotion)
+through `reconfigure_from_fm`. Hosting routes `ReplicatorGetStatus` and
+the singleton catch-up and final `UpdateConfiguration` calls to the same
+registered runtime. The ordinary volatile and peer profiles do not gain
+singleton promotion or persisted admission.
+
+### Persisted singleton host replacement
+
+For [R8f](RustRaPort.md#r8f-singleton-app-host-crash), create the original
+SQLite store with `RestartBinding::create_new`. Retain the owning Node
+after app-host loss. Drive the committed Down StandBy and explicit teardown
+as above, drain receipts and close the executor and store. Then call
+`Node::prepare_persisted_restart` with the original binding and current FM
+generation. It returns `PersistedStartup` and the reopened store.
+
+Hosting transfers the locked directory handle once, only after physical
+cleanup and delivery drain. Replacing the pathname, changing the package
+manifest, or passing the directory to a fresh `Activation` cannot authorize
+recovery. Keep the source package and caller-owned storage immutable during
+handoff. Loss of the supervising process is not covered.
+
+Use `local_node` and `registration` for the new NodeUp. After
+`accept_node_up_ack`, await `commit_reopen` on the same owner (including
+after cancellation). Only then call `into_node` and `start` with the same
+package. The package version stays fixed; the host, IPC session, registration
+and usage acquisition are new. Successful reopen grants no client access.
+
+### Persisted pair build
+
+`Profile::PersistedStatefulPair` requires explicit `HasPersistedState="true"`,
+target/minimum 2/1, a common nonzero `service_package_version_instance`,
+and a separate fresh `persisted_work_directory` for each application.
+Bind one original peer per Node before opening. The single voting Primary
+uses the same restart and promotion sequence as the 1/1 profile, without
+resizing. The destination opens only on an admitted peer `CreateReplica`.
+
+[FM-directed copy](RustRaPort.md#r8d-live-persisted-idle-build) uses the
+application replicators, not the control channel. A Ready Idle reported
+by the Primary remains an InBuild Idle at the destination until explicit
+[membership admission](RustRaPort.md#r8e-live-secondary-admission). The
+same owned runtime changes role to ActiveSecondary without another Open or
+copy. The fixture checks the replicated value through local diagnostics;
+the Secondary publishes no service endpoint and cannot accept writes.
+This profile does not enable live removal or automatic recovery.
+
+### Persisted pair host replacement
+
+After stable P/S admission, [R8g](RustRaPort.md#r8g-configured-pair-app-host-crashes)
+uses the [singleton teardown and restart sequence](#persisted-singleton-host-replacement)
+independently on each Node. Both original stores must have been created
+with their own `RestartBinding`. A replacement opens only its own directory,
+as StandBy, with no peer binding. Do not call `bind_peer` with saved metadata.
+
+After both reopens, call `Node::bind_persisted_recovery_peer` on each side
+with the other Node's independently verified incarnation and matching
+ordinary-FM inventory. This checks the local host registration and binds
+one route. It does not restore an IPC session, promote a Primary or resume
+replication. The supervising processes must survive both app-host losses.
+
+[R8h](RustRaPort.md#r8h-live-pair-progress) requires an explicit FM
+reconfiguration at the bound generation. Both StandBy hosts sample
+progress without updating the runtime epoch. If the original Primary is
+selected, RAP can change its role while writes remain
+`ReconfigurationPending`: the peer still needs a rebuild for quorum.
+The local role callback is not a successful FM reply.
+
+[R8i](RustRaPort.md#r8i-live-rebuild-during-catch-up) resumes Idle on
+the reopened Secondary through `ReplicaOpen`, without another service
+Open, registration or usage acquisition. Keep driving both Nodes while
+the candidate's RAP catch-up waits. The Phase 2 `DeactivateReply` permits
+a no-flags configuration refresh, not activation. Neither that refresh
+nor the eventual catch-up completion alone grants client writes.
+
+[R8j](RustRaPort.md#r8j-recovered-pair-activation) uses the same resumed
+runtime for the Idle-to-ActiveSecondary role change. The original Primary
+waits for the committed `ActivateReply` before issuing RAP End. RAP controls
+write access; the RA commits stable membership before replying to FM.
+An exact activation retry does not open the service or repeat a completed
+role change.
+
+[R8k](RustRaPort.md#r8k-live-candidate-redirect) keeps both hosts on
+StandBy across a redirect. A new FM selection and fresh progress on both
+hosts can reverse their roles. The former Primary resumes as Idle in the
+same runtime and cannot serve writes after becoming ActiveSecondary.
+
+[R8l](RustRaPort.md#r8l-interrupted-live-progress) repeats the handoff
+when both replacement hosts die during progress selection. Each supervisor
+must drain and reap its own replacement before transferring the original
+storage directory again. Neither the prior registration nor its status
+result authorizes work on the next host.
+
+[R8m](RustRaPort.md#r8m-interrupted-idle-rebuild) also reopens the
+destination after Idle open or completed copy, before Phase 2 deactivation.
+Its saved Idle role does not resume the runtime or grant access. A new
+`CreateReplica` after progress selection resumes Idle on the new host.
+
+[R8n](RustRaPort.md#r8n-lost-phase-2-deactivate-reply) retains the
+intermediate Secondary vote if the destination committed deactivation
+before host loss. The replacement still opens as StandBy. Neither the
+vote nor the previous copy restores an active runtime role.
+
+[R8o](RustRaPort.md#r8o-interrupted-ready-refresh) through
+[R8s](RustRaPort.md#r8s-repeated-and-redirected-interruptions) repeat the
+same fenced handoff before Ready refresh, during history transfer, and
+through Secondary activation and Primary End. A committed RA action does
+not prove RAP ran it. Even a previously activated Secondary reopens as
+StandBy. Both new hosts need fresh control and runtime work before the
+Primary can serve and replicate a new write. [R8 qualification](RustRaPort.md#r8t-live-qualification)
+requires surviving supervisors, not independent Node process recovery.
+
 ### FM-authorized fresh Primary
 
 `Profile::VolatileStatefulFmPrimary` separately admits the same strict volatile

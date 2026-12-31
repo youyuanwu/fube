@@ -245,28 +245,31 @@ fn configuration(state: Option<&EntityState>) -> Option<FailoverUnitInfo> {
             },
         )
     };
-    let reconfiguring = state.reconfiguration.as_ref().is_some_and(|configuration| {
-        matches!(
-            configuration.stage,
-            ConfigurationStage::Catchup
-                | ConfigurationStage::Deactivate
-                | ConfigurationStage::Activate
-                | ConfigurationStage::End
-        ) && configuration.request.unit == state.body.unit
-    }) || state.swap.as_ref().is_some_and(|swap| {
-        matches!(
-            swap.stage,
-            SwapStage::Demote
-                | SwapStage::AbortDemote
-                | SwapStage::GetLsn
-                | SwapStage::DataLoss
-                | SwapStage::DataLossDeclared
-                | SwapStage::Catchup
-                | SwapStage::Deactivate
-                | SwapStage::Activate
-                | SwapStage::End
-        ) && swap.body.unit == state.body.unit
-    });
+    let reconfiguring = state.pair_recovery_stage().is_some()
+        || state.reconfiguration.as_ref().is_some_and(|configuration| {
+            matches!(
+                configuration.stage,
+                ConfigurationStage::Status
+                    | ConfigurationStage::Catchup
+                    | ConfigurationStage::Deactivate
+                    | ConfigurationStage::Activate
+                    | ConfigurationStage::End
+            ) && configuration.request.unit == state.body.unit
+        })
+        || state.swap.as_ref().is_some_and(|swap| {
+            matches!(
+                swap.stage,
+                SwapStage::Demote
+                    | SwapStage::AbortDemote
+                    | SwapStage::GetLsn
+                    | SwapStage::DataLoss
+                    | SwapStage::DataLossDeclared
+                    | SwapStage::Catchup
+                    | SwapStage::Deactivate
+                    | SwapStage::Activate
+                    | SwapStage::End
+            ) && swap.body.unit == state.body.unit
+        });
     let local = &state.body.replica;
     let report_from_primary = !dropped
         && local.up
@@ -317,7 +320,15 @@ fn configuration(state: Option<&EntityState>) -> Option<FailoverUnitInfo> {
                         {
                             description.state = NativeReplicaState::InBuild;
                         }
-                        if state.runtime.is_none()
+                        // Registration does not complete StatefulServiceReopen.
+                        // Until RAP succeeds, FM still knows the prior instance.
+                        if state.phase == Phase::Opening
+                            && state.body.service.persisted
+                            && local.state == NativeReplicaState::StandBy
+                        {
+                            description.instance = local.instance - 1;
+                            description.up = false;
+                        } else if state.runtime.is_none()
                             && local.up
                             && description.state == NativeReplicaState::StandBy
                         {

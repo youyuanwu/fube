@@ -69,6 +69,8 @@ mod admission;
 pub use admission::{FmAdmission, FmAuthority, FmMessage};
 #[path = "peer.rs"]
 mod peer;
+#[path = "persisted_primary.rs"]
+mod persisted_primary;
 #[path = "reconfiguration.rs"]
 mod reconfiguration;
 #[path = "swap.rs"]
@@ -90,6 +92,36 @@ pub type Result<T> = std::result::Result<T, Failure>;
 pub const RA_NOT_READY: i64 = -2_147_017_447;
 pub const SERVICE_TYPE_NOT_REGISTERED: i64 = -2_147_017_448;
 pub const MAX_CONFIGURATION_REPLICAS: usize = 64;
+
+/// Extra constraints for a fresh persisted local Primary, not a reopen request.
+pub fn valid_persisted_primary(body: &AddInstance) -> bool {
+    valid_persisted_open(body, 1) && body.replica.current_role == NativeReplicaRole::Primary
+}
+
+pub fn valid_persisted_pair_open(body: &AddInstance) -> bool {
+    valid_persisted_open(body, 2)
+        && matches!(
+            body.replica.current_role,
+            NativeReplicaRole::Primary | NativeReplicaRole::Idle
+        )
+}
+
+fn valid_persisted_open(body: &AddInstance, target: i32) -> bool {
+    body.unit.previous == Epoch::default() && valid_persisted_replica(body, target)
+}
+
+fn valid_persisted_replica(body: &AddInstance, target: i32) -> bool {
+    body.service.persisted
+        && body.service.stateful
+        && body.service.target == target
+        && body.unit.target == target
+        && body.service.minimum == 1
+        && body.unit.minimum == 1
+        && body.unit.id.guid.0 != FM_SERVICE_ID
+        && body.replica.instance < i64::MAX
+        && body.replica.first_lsn == -1
+        && body.replica.last_lsn == -1
+}
 
 pub fn valid_stateful_sizes(service: &Service) -> bool {
     service.minimum >= 1
@@ -236,7 +268,13 @@ pub struct RestartBinding {
     pub fm: FmSession,
 }
 
-/// Only closed, single-slot volatile inventories can resume live dispatch.
+/// A single fixed, bound SQLite inventory awaiting activation by its ordinary FM.
+pub struct PersistedReopen {
+    discovery: StandbyDiscovery,
+    id: EntityId,
+}
+
+/// Profiles for the separate volatile handoff protocol.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RestartProfile {
     Stateless,
@@ -284,6 +322,10 @@ pub enum RestartProgress {
 
 #[derive(Debug, Clone)]
 pub struct Settings {
+    /// Fresh persisted 2/1 build profile with one pre-bound peer.
+    pub persisted_pair: bool,
+    /// Local lifecycle capability only; never enables FM or peer persisted admission.
+    pub persisted_local_primary: bool,
     /// Rust execution-profile capability, not a native dynamic property.
     pub allow_active_replica_delete: bool,
     pub max_entities: usize,
@@ -312,6 +354,8 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            persisted_pair: false,
+            persisted_local_primary: false,
             allow_active_replica_delete: false,
             max_entities: 32,
             max_outstanding: 64,
@@ -339,6 +383,9 @@ impl Default for Settings {
 }
 impl Settings {
     fn validate(&self) -> Result<()> {
+        if self.persisted_pair && self.persisted_local_primary {
+            return Err(Failure::Admission("conflicting persisted profiles"));
+        }
         if self.max_entities == 0
             || self.max_entities > 1024
             || self.max_outstanding == 0
@@ -393,6 +440,7 @@ pub enum Command {
         generation: GenerationHeader,
     },
     CompleteStatus(Box<ConfigurationCompletion>),
+    CompleteStandbyStatus(Box<ConfigurationCompletion>),
     CompleteCancelCatchup(Box<ConfigurationCompletion>),
     ProxyEndpoint(Box<AddInstance>),
     EndpointReply {
@@ -522,6 +570,7 @@ pub enum Command {
     /// Trusted local fresh 1/1 Primary Open, not promotion or FM AddPrimary admission.
     OpenLocalPrimary(Box<AddInstance>),
     CompleteOpen(Box<OpenCompletion>),
+    CompleteReopen(Box<OpenCompletion>),
     /// Explicit new retry work, not an automatic duplicate dispatch.
     RetryOpen(PartitionId),
     Remove {
@@ -548,6 +597,11 @@ pub enum Command {
     CloseLocal {
         unit: PartitionId,
         mode: CloseMode,
+    },
+    /// Terminal local Node teardown, not replica Drop or a restart command.
+    ReleaseStandbyUsage {
+        unit: PartitionId,
+        acquisition: u64,
     },
     HostingRegistered(Box<HostingRegistered>),
     HostingRuntimeClosed(Box<HostingRuntimeClosed>),
@@ -606,6 +660,7 @@ enum Kind {
         generation: GenerationHeader,
     },
     CompleteStatus,
+    CompleteStandbyStatus,
     CompleteCancelCatchup(NativeInterfaceName),
     ProxyEndpoint,
     EndpointReply {
@@ -696,6 +751,7 @@ enum Kind {
     OpenLocalStateful,
     OpenLocalPrimary,
     Complete,
+    CompleteReopen,
     Retry,
     Remove {
         source: NodeInstance,
@@ -715,6 +771,7 @@ enum Kind {
     ReportFault,
     HostDown,
     LocalClose,
+    ReleaseStandbyUsage(u64),
     HostingRegistered,
     HostingRuntimeClosed,
     HostingHostClosed,
@@ -760,24 +817,41 @@ impl Kind {
 #[repr(i64)]
 pub enum Phase {
     Opening = 0,
-    /// Open completed. A local stateful Idle remains native InBuild, not serving Ready.
+    /// Open FT, not serving authority. Includes InBuild Idle and Down StandBy.
     Ready = 1,
     Closing = 2,
     Closed = 3,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PairRecoveryStage {
+    Status,
+    GetLsn,
+    Catchup,
+    OpenIdle,
+    Build,
+    ConfirmBuild,
+    Refresh,
+    Deactivate,
+    Activate,
+    Secondary,
+    End,
 }
 #[derive(Debug, Clone, PartialEq)]
 pub struct EntityState {
     pub body: Arc<AddInstance>,
     /// Admitted creation package, distinct from Hosting's selected version.
-    /// Session-only: no restart/adoption loader is provided.
+    /// Reconstructed from the fixed service version on persisted reopen.
     pub requested_version: VersionInstance,
     /// Original reply responsibility survives async registration/Open and retries.
-    /// Session-only: there is no recovery/adoption loader.
+    /// Session-only: persisted reopen does not restore reply responsibility.
     pub fm_primary: bool,
     /// A closed inventory slot, never a live peer creation or Primary.
     pub recovered_secondary: Option<SecondaryRestart>,
     /// Native FM Primary deactivation info, including the dropped tombstone sentinel.
     pub primary_deactivation: Option<(Epoch, i64)>,
+    /// The peer still owns the old history until it confirms Phase 3.
+    pub unconfirmed_peer_history: Option<ReplicaDeactivationInfo>,
+    pair_recovery: Option<Box<replica_upload::PairRecovery>>,
     /// Session-only original peer responsibility; never restored by metadata.
     pub peer_creation: Option<PeerCreation>,
     /// Session-only remote Open/build observations, never active membership.
@@ -930,7 +1004,7 @@ pub enum Effect {
     PrimaryReply(Box<AddPrimaryReply>),
     /// Local observation only; never serialize this as AddInstance/CreateReplicaReply.
     LocalStatefulOpenReply(Box<AddInstanceReply>),
-    /// Retained terminal reporting for local-only stateful profiles.
+    /// Retained Down or terminal reporting for local-only stateful profiles.
     StatefulClosePending {
         body: Arc<AddInstance>,
         mode: CloseMode,
@@ -1027,6 +1101,7 @@ struct View {
     upgrades: upgrade::Table,
     reporting: reporting::Reports,
     peers: Vec<NodeInstance>,
+    recovery_peer: Option<replica_upload::PairBinding>,
     generations: GenerationState,
     fmm_generations: GenerationState,
     generations_touched: bool,
@@ -1349,6 +1424,11 @@ impl Executor {
             Command::CompleteStatus(body) => {
                 (body.unit.id.guid.0, Kind::CompleteStatus, to_vec(&body))
             }
+            Command::CompleteStandbyStatus(body) => (
+                body.unit.id.guid.0,
+                Kind::CompleteStandbyStatus,
+                to_vec(&body),
+            ),
             Command::CompleteCancelCatchup(body) => (
                 body.unit.id.guid.0,
                 Kind::CompleteCancelCatchup(NativeInterfaceName::Invalid),
@@ -1489,6 +1569,9 @@ impl Executor {
                 to_vec(&body),
             ),
             Command::CompleteOpen(body) => (body.unit.id.guid.0, Kind::Complete, to_vec(&body)),
+            Command::CompleteReopen(body) => {
+                (body.unit.id.guid.0, Kind::CompleteReopen, to_vec(&body))
+            }
             Command::OpenLocalStateful(body) => {
                 (body.unit.id.guid.0, Kind::OpenLocalStateful, to_vec(&body))
             }
@@ -1589,6 +1672,11 @@ impl Executor {
                 Kind::LocalClose,
                 to_vec(&lifecycle::LocalCloseRequest { unit, mode }),
             ),
+            Command::ReleaseStandbyUsage { unit, acquisition } => (
+                unit.guid.0,
+                Kind::ReleaseStandbyUsage(acquisition),
+                to_vec(&unit),
+            ),
             Command::HostingRegistered(body) => {
                 (body.unit.guid.0, Kind::HostingRegistered, to_vec(&body))
             }
@@ -1668,15 +1756,15 @@ impl Executor {
         // commands may release, clear warnings, report health, schedule FM work
         // and reply. Bounds are checked again before any persistence/effects.
         let reserved_effects = match &kind {
-            // Ready always owns an active runtime in this executor: Add can
-            // capture update + Close (or duplicate reply), but cannot release
-            // resources synchronously. Closed Add reports + stale-replies at most.
+            // Add can capture update + Close (or duplicate reply), but cannot
+            // release resources synchronously. Down StandBy rejects fresh Open.
             Kind::Add { .. }
             | Kind::AddPrimary { .. }
             | Kind::CreateReplica { .. }
             | Kind::OpenLocalStateful
             | Kind::OpenLocalPrimary => 2,
             Kind::Retry
+            | Kind::ReleaseStandbyUsage(_)
             | Kind::RetryReport
             | Kind::RetryServiceDescription
             | Kind::CheckFmReplica(_) => 1,
@@ -1689,6 +1777,7 @@ impl Executor {
             | Kind::ActivateReply { .. }
             | Kind::DeactivateReply { .. }
             | Kind::CompleteStatus
+            | Kind::CompleteStandbyStatus
             | Kind::GetLsnReply { .. }
             | Kind::RetryConfiguration => (view.peers.len() + 1).max(8),
             kind if kind.node_work() => 2,
@@ -1851,6 +1940,10 @@ impl Executor {
         view.stats.effects = view.effects.len();
         effects
     }
+    pub fn closed_cleanly(&self) -> bool {
+        matches!(&*self.closed.borrow(), Some(Ok(_)))
+    }
+
     /// Close only this executor, not the caller-owned shared store.
     pub async fn close(&self, budget: Duration) -> Result<Statistics> {
         self.stop_admission();
@@ -2222,8 +2315,9 @@ fn transition(
     state: Option<&EntityState>,
     admission: &Admission,
     config: &NativeConfig,
-    peers: &[NodeInstance],
+    view: &View,
 ) -> Result<Transition> {
+    let peers = &view.peers;
     let decode_error = |_| Failure::Admission("invalid native command payload");
     let peer = peer::selected_peer(work, peers)?;
     let epoch = match &work.kind {
@@ -2301,6 +2395,38 @@ fn transition(
     if state.is_some_and(|s| epoch.is_some_and(|epoch| epoch.older_than(s.body.unit.current))) {
         return Ok(Transition::ignored(Disposition::IgnoredStale));
     }
+    if let Some(current) = state.filter(|s| s.body.service.persisted) {
+        if let Some(result) = current.recover_pair(work, admission, view) {
+            return result;
+        }
+        if matches!(
+            work.kind,
+            Kind::Activate { .. } | Kind::ActivateReply { .. }
+        ) || (current.persisted_membership().is_some()
+            && matches!(
+                work.kind,
+                Kind::CompleteConfiguration(_) | Kind::RetryConfiguration
+            ))
+        {
+            return reconfiguration::transition(work, state, admission, peers, peer);
+        }
+        if matches!(work.kind, Kind::CompleteStatus) {
+            return Ok(Transition::ignored(Disposition::IgnoredStale));
+        }
+        if matches!(
+            work.kind,
+            Kind::DoReconfiguration { .. }
+                | Kind::CompleteStandbyStatus
+                | Kind::CompleteConfiguration(_)
+                | Kind::RetryConfiguration
+                | Kind::ProxyEndpoint
+        ) {
+            return persisted_primary::transition(work, current, admission);
+        }
+    }
+    if matches!(work.kind, Kind::CompleteStandbyStatus) {
+        return Ok(Transition::ignored(Disposition::IgnoredStale));
+    }
     if swap::handles(work, state)? {
         return swap::transition(work, state, admission, config, peers);
     }
@@ -2329,6 +2455,9 @@ fn transition(
         Kind::RemoveReplica { source, generation } => {
             peer::remove_from_fm(work, state, source, generation, admission, peer)
         }
+        Kind::BuildRemoteIdle if config.persisted_pair => Err(Failure::Unsupported(
+            "persisted build requires FM AddReplica",
+        )),
         Kind::BuildRemoteIdle => peer::start_build(state, admission, peer),
         Kind::CompleteBuild => peer::complete_build(work, state),
         Kind::RemoveRemoteIdle => peer::start_removal(state, admission, peer),
@@ -2342,6 +2471,40 @@ fn transition(
         | Kind::OpenLocalStateful
         | Kind::OpenLocalPrimary => {
             let body: AddInstance = from_slice(&work.bytes).map_err(decode_error)?;
+            if config.persisted_pair {
+                if peers.len() != 1 || !valid_persisted_pair_open(&body) {
+                    return Err(Failure::Unsupported(
+                        "persisted pair requires a bound 2/1 open",
+                    ));
+                }
+                match &work.kind {
+                    Kind::OpenLocalPrimary => {}
+                    Kind::CreateReplica {
+                        source,
+                        generation,
+                        deactivation,
+                    } => {
+                        if generation.number != admission.generation
+                            || deactivation.epoch != body.unit.current
+                            || deactivation.catchup_lsn < 0
+                            || state.is_some_and(|s| {
+                                !s.body.replica.up
+                                    || s.body.unit != body.unit
+                                    || s.body.service != body.service
+                                    || s.body.replica.id != body.replica.id
+                                    || s.body.replica.instance != body.replica.instance
+                                    || s.peer_creation.as_ref().is_none_or(|origin| {
+                                        origin.source != *source
+                                            || origin.deactivation != *deactivation
+                                    })
+                            })
+                        {
+                            return Err(Failure::Admission("changed persisted Idle creation"));
+                        }
+                    }
+                    _ => return Err(Failure::Unsupported("unsupported persisted pair creation")),
+                }
+            }
             let mut idle_retry = None;
             let peer_creation = match &work.kind {
                 Kind::CreateReplica {
@@ -2459,8 +2622,11 @@ fn transition(
             if !admission.node_open || !admission.owner_ready {
                 return Ok(Transition::ignored(Disposition::IgnoredNotReady));
             }
+            let persisted =
+                config.persisted_local_primary && matches!(work.kind, Kind::OpenLocalPrimary);
             if body.service.stateful != local_stateful
-                || body.service.persisted
+                || body.service.persisted != (persisted || config.persisted_pair)
+                || (persisted && !valid_persisted_primary(&body))
                 || body.service.group
                 || (body.replica.current_role != role && idle_retry != Some(peer::IdleRetry::Drop))
                 || body.replica.state != NativeReplicaState::InBuild
@@ -2470,7 +2636,7 @@ fn transition(
                 || body.replica.version != body.service.version
             {
                 return Err(Failure::Unsupported(if local_stateful {
-                    "not the admitted local volatile InBuild package profile"
+                    "not the admitted local stateful InBuild package profile"
                 } else {
                     "not the admitted stateless InBuild package profile"
                 }));
@@ -2498,7 +2664,7 @@ fn transition(
                     || !body.replica.replication_endpoint.is_empty())
             {
                 return Err(Failure::Unsupported(
-                    "only local volatile initial Open with valid configured sizes",
+                    "only local initial Open with valid configured sizes",
                 ));
             }
             if role == NativeReplicaRole::Primary
@@ -2611,7 +2777,8 @@ fn transition(
                         || current.body.replica.current_role != role
                         || current.body.service != body.service
                         || current.body.unit.current != body.unit.current
-                        || current.phase == Phase::Closed)
+                        || current.phase == Phase::Closed
+                        || !current.body.replica.up)
                 {
                     return Err(Failure::Unsupported(
                         "stateful replacement/reopen/configuration is disabled",
@@ -2709,7 +2876,11 @@ fn transition(
                     requested_version: body.service.version.clone(),
                     fm_primary,
                     recovered_secondary: None,
-                    primary_deactivation: fm_primary.then_some((body.unit.current, 0)),
+                    primary_deactivation: (fm_primary
+                        || (config.persisted_pair && peer_creation.is_none()))
+                    .then_some((body.unit.current, 0)),
+                    unconfirmed_peer_history: None,
+                    pair_recovery: None,
                     peer_creation,
                     remote_idles: vec![],
                     reconfiguration: None,
@@ -2749,7 +2920,17 @@ fn transition(
                 disposition: Disposition::Applied,
             })
         }
-        Kind::Complete => opening::complete(work, state, config),
+        Kind::Complete | Kind::CompleteReopen => opening::complete(work, state, config),
+        Kind::ReleaseStandbyUsage(acquisition) => {
+            let Some(current) = state.filter(|s| s.down_standby() && s.usage == Some(*acquisition))
+            else {
+                return Ok(Transition::ignored(Disposition::IgnoredStale));
+            };
+            let mut state = current.clone();
+            let mut effects = vec![];
+            opening::release_usage(&mut state, &mut effects);
+            Ok(lifecycle::changed(state, effects, false))
+        }
         Kind::CloseForNodeDeactivation => {
             let Some(current) = state.filter(|state| state.phase != Phase::Closed) else {
                 return Ok(Transition::ignored(Disposition::IgnoredStale));
@@ -2796,23 +2977,7 @@ fn transition(
                 .checked_add(1)
                 .ok_or(Failure::Capacity)?;
             Ok(Transition {
-                effects: vec![if let Some(registration) = &current.runtime {
-                    Effect::RuntimeOpen {
-                        token: current.open_token,
-                        body: current.body.clone(),
-                        registration: registration.clone(),
-                        flags: config
-                            .policy(RetryState::Opening)
-                            .flags(current.open_failures),
-                    }
-                } else {
-                    Effect::Open {
-                        token: current.open_token,
-                        lookup: 0,
-                        body: current.body.clone(),
-                        usage: current.usage,
-                    }
-                }],
+                effects: vec![opening::request(current, config)],
                 update: Update::Memory(proposed),
                 disposition: Disposition::Applied,
             })
@@ -2839,6 +3004,21 @@ struct Stored<T> {
     close_token: u64,
     fm_stage: i64,
 }
+fn encode_entity(state: &EntityState) -> Result<Vec<u8>> {
+    to_vec(&Stored {
+        format: ENTITY_FORMAT,
+        body: state.body.as_ref(),
+        phase: state.phase as i64,
+        open_token: state.open_token,
+        deleted: state.local_deleted,
+        cleanup_pending: state.cleanup_pending,
+        close_mode: state.close_mode.map_or(0, |mode| mode as i64),
+        close_token: state.close_token,
+        fm_stage: state.fm_stage as i64,
+    })
+    .map_err(|_| Failure::Capacity)
+}
+
 fn entity_key(entity: EntityId) -> RecordId {
     RecordId::new(
         ENTITY_RECORD_TYPE,
@@ -2856,18 +3036,16 @@ async fn persist(
     state: &EntityState,
     insert: bool,
 ) -> Result<()> {
-    let value = to_vec(&Stored {
-        format: ENTITY_FORMAT,
-        body: state.body.as_ref(),
-        phase: state.phase as i64,
-        open_token: state.open_token,
-        deleted: state.local_deleted,
-        cleanup_pending: state.cleanup_pending,
-        close_mode: state.close_mode.map_or(0, |mode| mode as i64),
-        close_token: state.close_token,
-        fm_stage: state.fm_stage as i64,
-    })
-    .map_err(|_| Failure::Capacity)?;
+    if state.close_mode == Some(CloseMode::Restart) {
+        return Err(Failure::Admission(
+            "restart close is not a durable FT state",
+        ));
+    }
+    let value = if state.body.service.persisted && state.body.unit.target == 2 {
+        replica_upload::encode_live_pair(state)?
+    } else {
+        encode_entity(state)?
+    };
     let record = Record {
         key: entity_key(work.entity),
         value,
@@ -3030,7 +3208,7 @@ async fn entity_worker(
                     committed.as_deref(),
                     &effective_admission,
                     &shared.config,
-                    &view.peers,
+                    &view,
                 )
                 .map(|mut proposal| {
                     view.upgrades.select_creation_version(&mut proposal);
@@ -3311,7 +3489,7 @@ mod tests {
                     reserved_effects: 8,
                     result,
                 };
-                let result = transition(&work, None, &admission, &config, &[]);
+                let result = transition(&work, None, &admission, &config, &View::default());
                 if matches!(mode, 4 | 5 | 7 | 8) {
                     let result = result.unwrap();
                     assert_eq!(
@@ -3332,7 +3510,7 @@ mod tests {
                 }
                 work.bytes = Box::new([]);
                 assert!(matches!(
-                    transition(&work, None, &admission, &config, &[]),
+                    transition(&work, None, &admission, &config, &View::default()),
                     Err(Failure::Admission("invalid native lifecycle payload"))
                 ));
             }
@@ -3472,9 +3650,10 @@ mod tests {
             reserved_effects: 2,
             result,
         };
-        let Update::Durable(mut state) = transition(&work, None, &admission, &config, &[])
-            .unwrap()
-            .update
+        let Update::Durable(mut state) =
+            transition(&work, None, &admission, &config, &View::default())
+                .unwrap()
+                .update
         else {
             panic!("creation");
         };
@@ -3489,7 +3668,8 @@ mod tests {
             for upgrading in [false, true] {
                 admission.node_activated = false;
                 admission.fabric_upgrading = upgrading;
-                let result = transition(&work, Some(&state), &admission, &config, &[]).unwrap();
+                let result =
+                    transition(&work, Some(&state), &admission, &config, &View::default()).unwrap();
                 assert_eq!(result.disposition, Disposition::IgnoredPending);
                 assert!(matches!(result.update, Update::None));
                 assert!(result.effects.is_empty());

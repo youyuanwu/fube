@@ -10,7 +10,7 @@ pub(super) struct Membership {
     pub(super) remote: Replica,
     pub(super) intermediate: Epoch,
     pub(super) history: ReplicaDeactivationInfo,
-    // Kept separately in format 6 until the peer acknowledges Deactivate.
+    // Kept separately in format 6 until the peer's history is confirmed.
     #[serde(skip)]
     pub(super) unconfirmed_peer: Option<ReplicaDeactivationInfo>,
 }
@@ -30,7 +30,10 @@ impl Membership {
             if !recovery
                 || local.current_role != Primary
                 || remote.current_role != Secondary
-                || remote.state != InBuild
+                || !(remote.state == InBuild
+                    || (remote.state == Ready
+                        && self.history.epoch == unit.current
+                        && self.intermediate == unit.current))
                 || recovery_round(unit.previous, self.history.epoch) == 0
                 || !rebuild::valid_history(old, self.history.epoch)
                 || (unit.previous.older_than(old.epoch)
@@ -60,17 +63,33 @@ impl Membership {
                     | (Idle, StandBy | Ready, Ready, true, true)
                     | (Secondary, StandBy | Ready, Ready, true, false)
             );
+            // Phase 2 Deactivate records IC on the destination
+            // before the candidate refreshes its quorum, both on old history.
+            let confirming = !promoted
+                && matches!(
+                    (
+                        local.current_role,
+                        local.state,
+                        remote.current_role,
+                        remote.state,
+                        intermediate
+                    ),
+                    (Idle, StandBy | Ready, Primary, InBuild, true)
+                        | (Primary, StandBy | InBuild, Secondary, Ready, false)
+                );
             let prior_catchup = recovery_round(unit.previous, self.history.epoch) > 0
                 && recovery_round(self.history.epoch, unit.current) > 0;
             // A new DoReconfiguration clears the Primary's IC. A GetLSN
             // does not clear the destination's previous Deactivate evidence.
-            let retained_ic = prior_catchup
+            let retained_ic = (prior_catchup
                 && local.current_role == Idle
-                && self.intermediate == self.history.epoch;
+                && self.intermediate == self.history.epoch)
+                || (self.history.epoch.older_than(self.intermediate)
+                    && phase2_vote(unit, self.intermediate, local, remote));
             self.valid_recovery_roles(body, promoted)
                 && (self.intermediate == Epoch::default() || intermediate || retained_ic)
                 && (promoted || prior_catchup || !unit.previous.older_than(self.history.epoch))
-                && phase
+                && (phase || confirming)
         } else {
             let (primary, secondary) = match (local.current_role, remote.current_role) {
                 (Primary, Secondary) => (local, remote),
@@ -137,6 +156,11 @@ impl Membership {
             (Secondary, Primary, Secondary) => round >= 2,
             // CreateReplica changes only the local role until Deactivate.
             (Primary, Idle, Secondary) => round >= 2 && !promoted,
+            // Live Phase 2 can confirm the former Primary before catch-up.
+            (Primary, Idle, Primary) if !promoted && self.remote.state == InBuild => {
+                phase2_vote(unit, self.intermediate, local, &self.remote)
+                    || recovery_round(unit.previous, self.history.epoch) >= 2
+            }
             (Primary, Idle | Secondary, Primary) => {
                 recovery_round(unit.previous, self.history.epoch) >= 2
             }
@@ -214,7 +238,27 @@ fn recovery_round(pc: Epoch, cc: Epoch) -> i64 {
     }
 }
 
-fn reopened_from(local: &Replica, saved: &Replica) -> bool {
+// A live Phase 2 Deactivate can precede catch-up. A later GetLSN advances
+// CC but leaves the original intermediate vote at its own epoch.
+fn phase2_vote(
+    unit: &FailoverUnit,
+    intermediate: Epoch,
+    local: &Replica,
+    remote: &Replica,
+) -> bool {
+    let first_build = match (local.previous_role, remote.previous_role) {
+        (Secondary, Primary) => 1,
+        (Primary, Secondary) => 2,
+        _ => return false,
+    };
+    local.current_role == Idle
+        && remote.current_role == Primary
+        && remote.state == InBuild
+        && recovery_round(unit.previous, intermediate) >= first_build
+        && (intermediate == unit.current || recovery_round(intermediate, unit.current) > 0)
+}
+
+pub(super) fn reopened_from(local: &Replica, saved: &Replica) -> bool {
     local.node.id == saved.node.id
         && local.node.instance >= saved.node.instance
         && saved.node.instance != 0
@@ -236,6 +280,14 @@ pub(super) enum PairHistory {
 }
 
 pub(super) fn interrupted_pair(p: &FailoverUnitInfo, s: &FailoverUnitInfo) -> Option<PairHistory> {
+    compare_reports(p, s, false)
+}
+
+pub(super) fn live_pair(p: &FailoverUnitInfo, s: &FailoverUnitInfo) -> Option<PairHistory> {
+    compare_reports(p, s, true)
+}
+
+fn compare_reports(p: &FailoverUnitInfo, s: &FailoverUnitInfo, live: bool) -> Option<PairHistory> {
     use PairHistory::{PrimaryAdvanced, Shared};
     let ([primary, old_s], [secondary, old_p]) = (p.replicas.0.as_slice(), s.replicas.0.as_slice())
     else {
@@ -287,16 +339,30 @@ pub(super) fn interrupted_pair(p: &FailoverUnitInfo, s: &FailoverUnitInfo) -> Op
         && old_p.intermediate_role == Primary;
     let prior_view = destination == (pc.1, pc.0)
         || (destination == (Idle, pc.0)
-            && (p.intermediate == p.unit.current || round > first_build))
+            && (live || p.intermediate == p.unit.current || round > first_build))
         || (pc.0 == Secondary && round >= 3 && matches!(destination, (Idle | Secondary, Primary)));
     let querying = same_pc
         && old_s.description.state == InBuild
         && old_p.description.state == InBuild
         && (retained_ic || (no_secondary_ic && prior_view));
+    // Live copy precedes catch-up. The destination votes first; only its
+    // acknowledgment lets the candidate list a Ready voter. Neither proves
+    // that the new Primary history has reached the destination.
+    let phase2 = live
+        && same_pc
+        && s.intermediate == s.unit.current
+        && secondary.intermediate_role == Secondary
+        && old_p.intermediate_role == Primary
+        && phase2_vote(
+            &s.unit,
+            s.intermediate,
+            &secondary.description,
+            &old_p.description,
+        );
     if p.intermediate == Epoch::default() {
         // Neither side passed catch-up. The unfinished CC is an epoch fence,
         // not an activated configuration that can replace the original PC.
-        return (querying
+        return ((querying || (phase2 && matches!(old_s.description.state, InBuild | Ready)))
             && [primary, old_s]
                 .iter()
                 .all(|r| r.intermediate_role == NativeReplicaRole::None))
@@ -309,7 +375,14 @@ pub(super) fn interrupted_pair(p: &FailoverUnitInfo, s: &FailoverUnitInfo) -> Op
     {
         return None;
     }
-    if querying {
+    if live {
+        if old_s.description.state != Ready {
+            return None;
+        }
+        if phase2 {
+            return Some(PrimaryAdvanced);
+        }
+    } else if querying {
         return Some(PrimaryAdvanced);
     }
     if old_p.description.state != Ready || old_p.description.current_role != Primary {
@@ -335,7 +408,8 @@ pub(super) fn interrupted_pair(p: &FailoverUnitInfo, s: &FailoverUnitInfo) -> Op
     // The Secondary cleared PC on activation while the Primary still
     // reports IC. Only their shared CC can now be the next FM baseline.
     let admission = pc == (Primary, Idle)
-        && p.unit.previous.configuration.checked_add(1) == Some(p.unit.current.configuration);
+        && p.unit.previous.configuration.checked_add(1) == Some(p.unit.current.configuration)
+        && p.unit.previous.primary() == p.unit.current.primary();
     ((admission || recovery)
         && s.unit.previous == Epoch::default()
         && secondary.description.previous_role == NativeReplicaRole::None
@@ -404,7 +478,6 @@ pub(super) fn admission(
     request: &DoReconfiguration,
     limit: usize,
 ) -> Result<(AddInstance, Membership)> {
-    let config = &request.configuration;
     let build = ft
         .build
         .as_ref()
@@ -412,36 +485,12 @@ pub(super) fn admission(
     let idle = build.ready_idle().ok_or(Failure::Admission(
         "admission requires committed Ready Idle",
     ))?;
-    let mut expected = ft.body.unit.clone();
-    expected.previous = expected.current;
-    expected.current.configuration = expected
-        .current
-        .configuration
-        .checked_add(1)
-        .ok_or(Failure::Capacity)?;
-    if !ft.primary.complete()
-        || ft.membership.is_some()
-        || request.phase0_duration != i64::MAX
-        || config.unit != expected
-        || config.service != ft.body.service
-        || config.replicas.0.len() != 2
-        || !config
-            .replicas
-            .0
-            .iter()
-            .any(|r| matches_owner(r, &ft.body.replica))
-        || !config.replicas.0.iter().any(|r| matches_owner(r, idle))
-    {
+    if !ft.primary.complete() || ft.membership.is_some() {
         return Err(Failure::Admission(
-            "admission changed the epoch, service or replica owners",
+            "admission requires a sole promoted Primary",
         ));
     }
-    let mut local = ft.body.clone();
-    local.unit = expected;
-    local.replica.previous_role = Primary;
-    let mut remote = idle.clone();
-    remote.previous_role = Idle;
-    remote.current_role = Secondary;
+    let (local, remote) = admit_idle(&ft.body, idle, request)?;
     // Reserve space for the largest row before accepting the FM intent:
     // the intermediate epoch is populated only after catch-up commits.
     let mut membership = Membership {
@@ -454,4 +503,42 @@ pub(super) fn admission(
     membership.intermediate = Epoch::default();
     membership.check_size(&local, limit)?;
     Ok((local, membership))
+}
+
+pub(in crate::entity) fn admit_idle(
+    primary: &AddInstance,
+    idle: &Replica,
+    request: &DoReconfiguration,
+) -> Result<(AddInstance, Replica)> {
+    let config = &request.configuration;
+    let mut expected = primary.unit.clone();
+    expected.previous = expected.current;
+    expected.current.configuration = expected
+        .current
+        .configuration
+        .checked_add(1)
+        .ok_or(Failure::Capacity)?;
+    if request.phase0_duration != i64::MAX
+        || config.unit != expected
+        || expected.previous.primary() != expected.current.primary()
+        || config.service != primary.service
+        || config.replicas.0.len() != 2
+        || !config
+            .replicas
+            .0
+            .iter()
+            .any(|r| matches_owner(r, &primary.replica))
+        || !config.replicas.0.iter().any(|r| matches_owner(r, idle))
+    {
+        return Err(Failure::Admission(
+            "admission changed the epoch, service or replica owners",
+        ));
+    }
+    let mut local = primary.clone();
+    local.unit = expected;
+    local.replica.previous_role = Primary;
+    let mut remote = idle.clone();
+    remote.previous_role = Idle;
+    remote.current_role = Secondary;
+    Ok((local, remote))
 }

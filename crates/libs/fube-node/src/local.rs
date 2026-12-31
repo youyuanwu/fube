@@ -36,7 +36,7 @@ mod rap_intake;
 mod restart;
 use rap_client::RapClient;
 use rap_intake::Incoming;
-pub use restart::{VolatileStartup, VolatileStartup as StatelessStartup};
+pub use restart::{PersistedStartup, VolatileStartup, VolatileStartup as StatelessStartup};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -166,6 +166,7 @@ enum Work {
     GetLsn(Arc<GetLsn>, NodeInstance, GenerationHeader),
     GetLsnReply(Arc<GetLsnReply>, NodeInstance, GenerationHeader),
     ReplicaStatus(ra::ConfigurationCompletion),
+    StandbyStatus(ra::ConfigurationCompletion),
     CancelledCatchup(
         ra::ConfigurationCompletion,
         fube_ra::protocol::NativeInterfaceName,
@@ -206,8 +207,10 @@ enum Work {
     RemoveReplica(Arc<RemoveReplica>, NodeInstance, GenerationHeader),
     Fm(FmWork),
     Close(PartitionId, ra::CloseMode),
+    ReleaseStandbyUsage(PartitionId, u64),
     Registered(ra::RegistrationCompletion),
     Open(ra::OpenCompletion),
+    Reopen(ra::OpenCompletion),
     Closed(ra::CloseCompletion),
     Event(ipc::Delivery, ra::EntityId),
     Retry(PartitionId, bool),
@@ -510,6 +513,10 @@ pub struct Node {
     hold_replies: bool,
 }
 impl Node {
+    fn persisted_pair(&self) -> bool {
+        self.activation.profile() == h::local::Profile::PersistedStatefulPair
+    }
+
     fn fm_primary_profile(&self) -> bool {
         matches!(
             self.activation.profile(),
@@ -547,6 +554,7 @@ impl Node {
     ) -> Result<Self> {
         if activation.profile() == h::local::Profile::VolatileStatefulRegistration
             || activation.identity().is_some()
+            || activation.is_persisted_successor()
             || !admission.owner_ready
             || !admission.node_open
             || !admission.node_activated
@@ -566,6 +574,9 @@ impl Node {
 
     fn limit_settings(settings: &mut ra::Settings, profile: h::local::Profile) {
         settings.max_entities = 1;
+        settings.persisted_pair = profile == h::local::Profile::PersistedStatefulPair;
+        settings.persisted_local_primary =
+            profile == h::local::Profile::PersistedStatefulPrimaryLifecycle;
         settings.allow_active_replica_delete = matches!(
             profile,
             h::local::Profile::VolatileStatefulExternalFm { .. }
@@ -1128,6 +1139,34 @@ impl Node {
             Work::BuildIdle(unit)
         })
     }
+    fn recovery_peer_state(
+        &self,
+        unit: &PartitionId,
+        source: &NodeInstance,
+        generation: &GenerationHeader,
+    ) -> Result<Arc<ra::EntityState>> {
+        let snapshot = self.snapshot(unit.guid.0);
+        if !self.persisted_pair()
+            || !self.activation.is_persisted_successor()
+            || !self.live.load(Ordering::SeqCst)
+            || !self.ra.consumer_lifetime().is_accepting()
+            || generation.for_fm_replica
+            || generation.number != self.generation_state().receive
+            || !self.ra.is_peer(source)
+            || snapshot.fenced
+        {
+            return Err(Error::Unsupported);
+        }
+        snapshot
+            .committed
+            .filter(|s| {
+                s.phase == ra::Phase::Ready
+                    && s.body.replica.up
+                    && s.persisted_membership().is_some()
+            })
+            .ok_or(Error::Unsupported)
+    }
+
     pub fn create_replica_from_peer(
         &mut self,
         body: CreateReplica,
@@ -1135,8 +1174,31 @@ impl Node {
         generation: &GenerationHeader,
     ) -> Result<u64> {
         let base = &body.replica.0;
+        if self.activation.is_persisted_successor() {
+            let state = self.recovery_peer_state(&base.unit.id, source, generation)?;
+            if !state.accepts_recovery_create(&body) {
+                return Err(Error::Unsupported);
+            }
+            return self.enqueue(Work::PeerCreate(
+                Arc::new(body),
+                source.clone(),
+                generation.clone(),
+            ));
+        }
         let snapshot = self.ra.snapshot(base.unit.id.guid.0);
         let current = snapshot.committed;
+        if self.persisted_pair()
+            && (generation.number != self.generation_state().receive
+                || base.replica.current_role != NativeReplicaRole::Idle
+                || body.deactivation.epoch != base.unit.current
+                || body.deactivation.catchup_lsn < 0
+                || self
+                    .selected
+                    .as_ref()
+                    .is_some_and(|selected| selected != base))
+        {
+            return Err(Error::Unsupported);
+        }
         let lost_host = !snapshot.fenced
             && self.activation_plan.is_some()
             && self
@@ -1170,7 +1232,9 @@ impl Node {
                 && state.body.unit == base.unit
         });
         if self.failure_fenced
-            || (!self.peer_profile() && !(self.fm_primary_profile() && (lost_host || activating)))
+            || (!self.peer_profile()
+                && !self.persisted_pair()
+                && !(self.fm_primary_profile() && (lost_host || activating)))
             || !self.ra.is_peer(source)
             || generation.for_fm_replica
             || (!self.live.load(Ordering::SeqCst) && !retired_original && !activating)
@@ -1263,16 +1327,23 @@ impl Node {
         source: &NodeInstance,
         generation: &GenerationHeader,
     ) -> Result<u64> {
-        if (!self.fm_primary_profile()
-            && !self
-                .ra
-                .snapshot(body.unit.id.guid.0)
-                .committed
-                .is_some_and(|s| {
-                    s.fm_primary
-                        && s.body.replica.current_role == NativeReplicaRole::Primary
-                        && ra::completed_primary_change(&s)
-                }))
+        if self.activation.is_persisted_successor() {
+            let state = self.recovery_peer_state(&body.unit.id, source, generation)?;
+            if !state.owns_pair_progress(&generation.number) {
+                return Err(Error::Unsupported);
+            }
+        } else if (self.persisted_pair() && generation.number != self.generation_state().receive)
+            || (!self.fm_primary_profile()
+                && !self
+                    .ra
+                    .snapshot(body.unit.id.guid.0)
+                    .committed
+                    .is_some_and(|s| {
+                        s.persisted_build_primary()
+                            || s.fm_primary
+                                && s.body.replica.current_role == NativeReplicaRole::Primary
+                                && ra::completed_primary_change(&s)
+                    }))
             || !self.ra.is_peer(source)
             || generation.for_fm_replica
         {
@@ -1703,9 +1774,14 @@ impl Node {
         }
         self.authorize_open(body, NativeReplicaRole::Idle, None)
     }
-    /// One fresh volatile 1/1 Primary lifetime, never promotion/adoption or FM authority.
+    /// One fresh local Primary lifetime, never promotion/adoption or FM authority.
     pub fn open_stateful_primary(&mut self, body: AddInstance) -> Result<u64> {
-        if self.activation.profile() != h::local::Profile::VolatileStatefulPrimaryLifecycle {
+        if !matches!(
+            self.activation.profile(),
+            h::local::Profile::VolatileStatefulPrimaryLifecycle
+                | h::local::Profile::PersistedStatefulPrimaryLifecycle
+                | h::local::Profile::PersistedStatefulPair
+        ) {
             return Err(Error::Unsupported);
         }
         self.authorize_open(body, NativeReplicaRole::Primary, None)
@@ -1767,7 +1843,16 @@ impl Node {
         source: &NodeInstance,
         generation: &GenerationHeader,
     ) -> Result<u64> {
-        if !(self.peer_profile() || self.fm_primary_profile())
+        if self.persisted_pair() {
+            if !self.live.load(Ordering::SeqCst)
+                || generation.for_fm_replica
+                || generation.number != self.generation_state().receive
+                || !self.ra.is_peer(source)
+                || !self.ra.accepts_pair_query(&body)
+            {
+                return Err(Error::Unsupported);
+            }
+        } else if !(self.peer_profile() || self.fm_primary_profile())
             || !self.ra.is_peer(source)
             || generation.for_fm_replica
             || self
@@ -1796,7 +1881,20 @@ impl Node {
         source: &NodeInstance,
         generation: &GenerationHeader,
     ) -> Result<u64> {
-        if !self.ra.is_peer(source)
+        if self.persisted_pair() {
+            let snapshot = self.snapshot(body.replica.unit.id.guid.0);
+            if !self.live.load(Ordering::SeqCst)
+                || generation.for_fm_replica
+                || generation.number != self.generation_state().receive
+                || !self.ra.is_peer(source)
+                || snapshot.fenced
+                || snapshot
+                    .committed
+                    .is_none_or(|s| !s.owns_pair_progress(&generation.number))
+            {
+                return Err(Error::Unsupported);
+            }
+        } else if !self.ra.is_peer(source)
             || generation.for_fm_replica
             || self
                 .ra
@@ -1832,6 +1930,27 @@ impl Node {
         generation: &GenerationHeader,
     ) -> Result<u64> {
         self.admit_fm(source, generation)?;
+        if self.activation.profile().persisted() {
+            let config = &body.configuration;
+            let snapshot = self.ra.snapshot(config.unit.id.guid.0);
+            if !self.live.load(Ordering::SeqCst)
+                || !self.ra.consumer_lifetime().is_accepting()
+                || generation.number != self.ra.generation_state().receive
+                || snapshot.fenced
+                || snapshot.committed.is_none_or(|s| {
+                    !s.accepts_persisted_promotion(&body) && !self.ra.accepts_pair_recovery(&body)
+                })
+                || to_vec(&body).map_err(|_| Error::Protocol)?.len() > ADD_BODY
+            {
+                return Err(Error::Unsupported);
+            }
+            return self.enqueue(Work::Reconfigure(
+                Arc::new(body),
+                source.clone(),
+                generation.clone(),
+                ra::ReconfigurationOrigin::Fm,
+            ));
+        }
         // Host loss must not turn a former Primary's old FM work into link loss.
         let closed_replay = self.peer_profile()
             && self
@@ -1881,7 +2000,33 @@ impl Node {
         source: &NodeInstance,
         generation: &GenerationHeader,
     ) -> Result<u64> {
-        self.admit_peer_configuration(&body.configuration, source, generation, &body)?;
+        if self.activation.is_persisted_successor() {
+            let state =
+                self.recovery_peer_state(&body.configuration.unit.id, source, generation)?;
+            if !state.accepts_recovery_activation(&body)
+                || to_vec(&body).map_err(|_| Error::Protocol)?.len() > ADD_BODY
+            {
+                return Err(Error::Unsupported);
+            }
+        } else if self.persisted_pair() {
+            self.admit_configuration(&body.configuration)?;
+            let snapshot = self.ra.snapshot(body.configuration.unit.id.guid.0);
+            if generation.for_fm_replica
+                || generation.number != self.generation_state().receive
+                || !self.ra.is_peer(source)
+                || snapshot.fenced
+                || snapshot.committed.is_none_or(|s| {
+                    s.peer_creation
+                        .as_ref()
+                        .is_none_or(|p| p.source != *source || p.deactivation != body.deactivation)
+                })
+                || to_vec(&body).map_err(|_| Error::Protocol)?.len() > ADD_BODY
+            {
+                return Err(Error::Unsupported);
+            }
+        } else {
+            self.admit_peer_configuration(&body.configuration, source, generation, &body)?;
+        }
         self.enqueue(Work::Activate(
             Arc::new(body),
             source.clone(),
@@ -1894,7 +2039,24 @@ impl Node {
         source: &NodeInstance,
         generation: &GenerationHeader,
     ) -> Result<u64> {
-        self.admit_peer_configuration(&body.configuration, source, generation, &body)?;
+        if self.activation.is_persisted_successor() {
+            let state =
+                self.recovery_peer_state(&body.configuration.unit.id, source, generation)?;
+            // A delayed Phase 3 message can arrive after Activate. Let the
+            // serialized RA retire it as stale on the same owned channel.
+            let late = state.body.replica.current_role == NativeReplicaRole::Secondary
+                && state.body.replica.state == NativeReplicaState::Ready
+                && body.configuration.unit.current == state.body.unit.current;
+            if body.force
+                || (state.body.replica.current_role != NativeReplicaRole::Idle && !late)
+                || body.configuration.replicas.0.len() != 2
+                || to_vec(&body).map_err(|_| Error::Protocol)?.len() > ADD_BODY
+            {
+                return Err(Error::Unsupported);
+            }
+        } else {
+            self.admit_peer_configuration(&body.configuration, source, generation, &body)?;
+        }
         self.enqueue(Work::Deactivate(
             Arc::new(body),
             source.clone(),
@@ -1942,7 +2104,12 @@ impl Node {
         source: &NodeInstance,
         generation: &GenerationHeader,
     ) -> Result<u64> {
-        if (!self.fm_primary_profile()
+        if self.activation.is_persisted_successor() {
+            let state = self.recovery_peer_state(&body.unit.id, source, generation)?;
+            if !state.owns_pair_progress(&generation.number) {
+                return Err(Error::Unsupported);
+            }
+        } else if (!self.fm_primary_profile()
             && !self.active_stateful_configuration(body.unit.id.guid.0)
             && !self
                 .ra
@@ -1970,17 +2137,23 @@ impl Node {
         source: &NodeInstance,
         generation: &GenerationHeader,
     ) -> Result<u64> {
-        let swapping = self
-            .ra
-            .snapshot(body.unit.id.guid.0)
-            .committed
-            .is_some_and(|s| s.swap.is_some());
-        if (!swapping
-            && !self.fm_primary_profile()
-            && !self.active_stateful_configuration(body.unit.id.guid.0))
-            || !self.ra.is_peer(source)
-            || generation.for_fm_replica
-        {
+        let snapshot = self.ra.snapshot(body.unit.id.guid.0);
+        let authorized = if self.activation.is_persisted_successor() {
+            self.recovery_peer_state(&body.unit.id, source, generation)?
+                .owns_pair_progress(&generation.number)
+        } else if self.persisted_pair() {
+            generation.number == self.generation_state().receive
+                && !snapshot.fenced
+                && snapshot.committed.is_some_and(|s| {
+                    s.persisted_membership().is_some()
+                        && s.body.replica.current_role == NativeReplicaRole::Primary
+                })
+        } else {
+            snapshot.committed.is_some_and(|s| s.swap.is_some())
+                || self.fm_primary_profile()
+                || self.active_stateful_configuration(body.unit.id.guid.0)
+        };
+        if !authorized || !self.ra.is_peer(source) || generation.for_fm_replica {
             return Err(Error::Unsupported);
         }
         self.enqueue(Work::Activated(
@@ -2027,6 +2200,9 @@ impl Node {
         source: &NodeInstance,
         generation: &GenerationHeader,
     ) -> Result<u64> {
+        if self.persisted_pair() {
+            return Err(Error::Unsupported);
+        }
         self.admit_remote_control(&body, source, generation)?;
         self.enqueue(Work::RemoveReplica(
             Arc::new(body),
@@ -2041,6 +2217,21 @@ impl Node {
         generation: &GenerationHeader,
     ) -> Result<()> {
         self.admit_fm(source, generation)?;
+        if self.persisted_pair() {
+            let snapshot = self.ra.snapshot(body.unit.id.guid.0);
+            if !self.live.load(Ordering::SeqCst)
+                || snapshot.fenced
+                || !self.ra.is_peer(&body.replica.node)
+                || generation.number != self.generation_state().receive
+                || snapshot
+                    .committed
+                    .is_none_or(|s| !s.accepts_persisted_build(body))
+                || to_vec(body).map_err(|_| Error::Protocol)?.len() > ADD_BODY
+            {
+                return Err(Error::Unsupported);
+            }
+            return Ok(());
+        }
         if (!self.fm_primary_profile()
             && !self
                 .ra
@@ -2087,7 +2278,13 @@ impl Node {
             || body.service.name != premise.service_name
             || body.replica.node != self.admission.local_node
             || body.service.stateful != stateful
-            || body.service.persisted
+            || body.service.persisted != self.activation.profile().persisted()
+            || (body.service.persisted
+                && if self.persisted_pair() {
+                    self.ra.peer_count() != 1 || !ra::valid_persisted_pair_open(body)
+                } else {
+                    !ra::valid_persisted_primary(body)
+                })
             || body.service.group
             || body.service.activation_mode != NativeServicePackageActivationMode::SharedProcess
             || !body.service.scaling.0.is_empty()
@@ -2186,9 +2383,9 @@ impl Node {
                 .selected
                 .as_ref()
                 .is_some_and(|selected| selected != &body)
-                || current
-                    .as_ref()
-                    .is_some_and(|state| state.phase == ra::Phase::Closed))
+                || current.as_ref().is_some_and(|state| {
+                    state.phase == ra::Phase::Closed || !state.body.replica.up
+                }))
         {
             return Err(Error::Unsupported);
         }
@@ -2278,6 +2475,9 @@ impl Node {
         Ok(id)
     }
     pub fn close(&mut self, unit: PartitionId, mode: ra::CloseMode) -> Result<u64> {
+        if self.activation.profile().persisted() && mode != ra::CloseMode::Close {
+            return Err(Error::Unsupported);
+        }
         // Withdrawal forbids new serving work, not the existing owner's native
         // Drop after matching host retirement. Never decrement on process exit.
         let cleanup = mode == ra::CloseMode::Drop
@@ -2314,7 +2514,10 @@ impl Node {
     }
     /// Explicit local retry uses current committed RA policy/identity.
     pub fn retry(&mut self, unit: PartitionId) -> Result<u64> {
-        if !self.live.load(Ordering::SeqCst) || !self.ra.consumer_lifetime().is_accepting() {
+        if !self.live.load(Ordering::SeqCst)
+            || !self.ra.consumer_lifetime().is_accepting()
+            || (self.activation.is_persisted_successor() && self.activation.identity().is_none())
+        {
             return Err(Error::Busy);
         }
         let state = self
@@ -2340,6 +2543,7 @@ impl Node {
                 generation: generation.clone(),
             },
             Work::ReplicaStatus(body) => ra::Command::CompleteStatus(Box::new(body.clone())),
+            Work::StandbyStatus(body) => ra::Command::CompleteStandbyStatus(Box::new(body.clone())),
             Work::CancelledCatchup(body, interface) | Work::Configured(body, interface) => {
                 ra::Command::CompleteRole {
                     body: Box::new(body.clone()),
@@ -2505,8 +2709,13 @@ impl Node {
                 unit: unit.clone(),
                 mode: *mode,
             },
+            Work::ReleaseStandbyUsage(unit, acquisition) => ra::Command::ReleaseStandbyUsage {
+                unit: unit.clone(),
+                acquisition: *acquisition,
+            },
             Work::Registered(v) => ra::Command::Registered(Box::new(v.clone())),
             Work::Open(v) => ra::Command::CompleteOpen(Box::new(v.clone())),
+            Work::Reopen(v) => ra::Command::CompleteReopen(Box::new(v.clone())),
             Work::Closed(v) => ra::Command::CompleteClose(Box::new(v.clone())),
             Work::Retry(unit, true) => ra::Command::RetryClose(unit.clone()),
             Work::Retry(unit, false) => ra::Command::RetryOpen(unit.clone()),
@@ -2572,6 +2781,43 @@ impl Node {
         match front.ticket.as_ref().unwrap().observation() {
             ra::TicketObservation::OwnerLost => return Err(Error::OwnerLost),
             ra::TicketObservation::Status(ra::Status::Complete(result)) => {
+                // A definite store refusal can retry the frozen completion, not
+                // the RAP callback. Unknown stays on its original ticket.
+                if let Err(ra::Failure::Store(error)) = &result {
+                    use fube_ra_store::ErrorKind;
+                    let retryable = match &front.work {
+                        Work::Reopen(_) | Work::StandbyStatus(_) => true,
+                        Work::Configured(..) | Work::Reconfigure(..) => {
+                            self.activation.profile().persisted()
+                        }
+                        Work::GetLsn(..)
+                        | Work::GetLsnReply(..)
+                        | Work::Deactivate(..)
+                        | Work::Deactivated(..)
+                        | Work::Activate(..)
+                        | Work::Activated(..)
+                        | Work::AddReplica(..)
+                        | Work::PeerCreate(..)
+                        | Work::PeerReply(..)
+                        | Work::Built(..)
+                        | Work::Open(..) => self.persisted_pair(),
+                        Work::Closed(event) => self
+                            .ra
+                            .snapshot(event.unit.id.guid.0)
+                            .committed
+                            .is_some_and(|s| s.close_mode == Some(ra::CloseMode::Restart)),
+                        _ => false,
+                    };
+                    if retryable
+                        && matches!(
+                            error.kind,
+                            ErrorKind::Busy | ErrorKind::Capacity | ErrorKind::NotExecuted
+                        )
+                    {
+                        self.pending.front_mut().unwrap().ticket = None;
+                        return Ok(());
+                    }
+                }
                 // Rejected native control and faults own no registration offer.
                 // Surface failure without stranding unrelated cleanup callbacks.
                 if let Err(error) = &result {
@@ -2842,6 +3088,7 @@ impl Node {
         }
         if self.live.load(Ordering::SeqCst)
             && self.pending.is_empty()
+            && (!self.activation.is_persisted_successor() || self.activation.identity().is_some())
             && Instant::now() >= self.retry_at
         {
             self.retry_at = Instant::now() + RETRY;
@@ -2852,6 +3099,7 @@ impl Node {
                     if matches!(state.phase, ra::Phase::Opening | ra::Phase::Closing) {
                         self.retry(unit)?;
                     } else if state.swap.as_ref().is_some_and(|s| s.stage.retry_pending())
+                        || state.pair_recovery_stage().is_some()
                         || state.reconfiguration.as_ref().is_some_and(|config| {
                             config.request.unit.current == state.body.unit.current
                                 && config.stage != ra::ConfigurationStage::Complete
@@ -3429,7 +3677,7 @@ impl Node {
         let Some(reply) = &self.held_reply else {
             return Ok(());
         };
-        let proxy = match Incoming::decode(&route.client, reply)? {
+        let proxy = match Incoming::decode(&route.client, reply, self.activation.profile())? {
             Incoming::Command(work) => {
                 self.enqueue(work)?;
                 self.held_reply = None;
@@ -3607,6 +3855,20 @@ impl Node {
     /// retains this owner; drive HostClosed/exact release and retry.
     pub fn terminate(&mut self) -> Result<bool> {
         self.stop_admission();
+        if let Some(body) = self.selected.as_ref().filter(|b| b.service.persisted) {
+            let snapshot = self.ra.snapshot(body.unit.id.guid.0);
+            if let Some(acquisition) = snapshot
+                .committed
+                .as_ref()
+                .filter(|s| !snapshot.fenced && s.down_standby())
+                .and_then(|s| s.usage)
+            {
+                if self.pending.is_empty() && self.room() {
+                    self.enqueue(Work::ReleaseStandbyUsage(body.unit.id.clone(), acquisition))?;
+                }
+                return Ok(false);
+            }
+        }
         self.activation.terminate().map_err(Into::into)
     }
     pub async fn close_executor(&self, budget: Duration) -> Result<()> {

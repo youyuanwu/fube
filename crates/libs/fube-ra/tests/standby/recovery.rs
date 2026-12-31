@@ -213,9 +213,10 @@ async fn failed_reopen_waits_for_original_drop_write_and_old_down_ack_cannot_cle
     assert!(!retry.last);
     dropped(&retry, 51);
     reply(&mut model, &retry).unwrap();
-    // The original ticket can resolve, but timeout fenced new store admission.
+    // The late result is published before backend close finishes. Neither
+    // state admits another write after the timeout.
     assert!(matches!(model.submit_delete(ID, encode_delete),
-        Err(Failure::Store(error)) if error.kind == ErrorKind::Closed));
+        Err(Failure::Store(error)) if matches!(error.kind, ErrorKind::Fenced | ErrorKind::Closed)));
     assert_eq!(model.delete_stage(ID), Some(Dropped));
     assert_eq!(model.delete_updates().collect::<Vec<_>>(), [ID]);
     assert!(model.take_delete_reply().is_none());

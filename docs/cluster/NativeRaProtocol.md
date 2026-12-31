@@ -61,7 +61,56 @@ using that same schema. They model committed instance increments, deferred
 reporting, activation after deactivated startup and `ReplicaUpReply`
 dropped-list `QueuedDelete`/`ForceDelete`, restored `InDrop` close modes
 and retryable or terminal registration, reopen and close failures. Trusted
-outcomes do not enable persisted replica execution through Hosting/RAP.
+outcomes do not enable persisted reopen through Hosting/RAP. The separate
+[R8a profile](RustRaPort.md#r8a-fresh-local-persisted-primary) exercises
+a fresh local persisted singleton Open and shutdown, and
+[R8b](RustRaPort.md#r8b-live-persisted-restart) exercises same-host
+transient Restart, not deployed startup. [R8c](RustRaPort.md#r8c-live-singleton-promotion)
+uses the ordinary FM `DoReconfiguration` and reply codecs to promote
+that reopened singleton without a peer election.
+[R8f](RustRaPort.md#r8f-singleton-app-host-crash) reuses the ordinary
+`NodeUpAck` and `StatefulServiceReopen` boundaries for a fenced singleton
+app-host replacement. [R8g](RustRaPort.md#r8g-configured-pair-app-host-crashes)
+applies this separately to both members of a stable 2/1 pair. The fixture
+uses ordinary-FM LFUM evidence for local peer binding, not a new peer
+message or deployed persisted startup.
+[R8h](RustRaPort.md#r8h-live-pair-progress) uses the existing FM
+`DoReconfiguration`, peer `GetLSN`/`GetLSNReply` and local
+`ReplicatorGetStatus` contracts. The committed decision emits either
+`ChangeConfiguration` or concurrent Phase 2 catch-up and `CreateReplica`,
+not a final `DoReconfigurationReply`.
+[R8i](RustRaPort.md#r8i-live-rebuild-during-catch-up) distinguishes the
+Phase 2 `Deactivate` carrying prior history after copy from the Phase 3
+`Deactivate` carrying the new catch-up history. The identity-only peer
+reply is not a RAP refresh or `CATCH_UP` completion.
+[R8j](RustRaPort.md#r8j-recovered-pair-activation) retains that same
+`DeactivateReply` schema. `Activate` carries the new history even if the
+earlier reply was delayed. The stable `ActivateReply` and successful RAP
+End are separate prerequisites for the final FM reply.
+[R8k](RustRaPort.md#r8k-live-candidate-redirect) requires a new FM
+`DoReconfiguration` after `ChangeConfiguration`, not a peer continuation
+or `ChangeConfigurationReply`. The next `GetLSN` round retains PC and
+advances the Primary epoch, including when FM selects the original owner again.
+[R8l](RustRaPort.md#r8l-interrupted-live-progress) retains the same PC
+after both app hosts die during `GetLSN`. Fresh LFUM reports identify
+the replacement lifetimes; the interrupted CC fences the new FM epoch
+but does not supply a completed configuration or a progress vote.
+[R8m](RustRaPort.md#r8m-interrupted-idle-rebuild) distinguishes the
+destination's S/I `GetLSNReply` from the S/S InBuild description in FM
+intent and `CreateReplica`. A lost create reply or a completed copy does
+not substitute for the next round's build and `DeactivateReply`.
+[R8n](RustRaPort.md#r8n-lost-phase-2-deactivate-reply) retains the
+destination's S/S/I report when the Phase 2 reply is lost. Its IC can
+precede CC after another `GetLSN`; it does not prove that the candidate
+processed the reply or completed catch-up.
+[R8o](RustRaPort.md#r8o-interrupted-ready-refresh) through
+[R8s](RustRaPort.md#r8s-repeated-and-redirected-interruptions) reconcile
+the two fresh LFUM views without adding a wire action or history field.
+`GetLSNReply` must match the peer's confirmed history. `CreateReplica`
+and Phase 2 `Deactivate` carry the candidate's prior history; Phase 3
+carries the newly completed catch-up. Only the Secondary's stable report
+permits using the activated CC as PC after host loss before End.
+
 The [same-Primary configuration increment](MinimalFmCluster.md#same-primary-active-configuration-stage-5-increment)
 adds DoReconfiguration/Reply and peer Activate/Reply, including inherited
 configuration bodies, exact actors/generation/priority and action dispatch.

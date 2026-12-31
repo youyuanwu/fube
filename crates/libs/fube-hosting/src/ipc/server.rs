@@ -72,12 +72,14 @@ impl Incoming {
             if !matches!(
                 action.as_str(),
                 "ReplicaOpenReply"
+                    | "StatefulServiceReopenReply"
                     | "ReplicaCloseReply"
                     | "ProxyUpdateServiceDescriptionReply"
                     | "ReplicatorBuildIdleReplicaReply"
                     | "ReplicatorRemoveIdleReplicaReply"
                     | "UpdateConfigurationReply"
                     | "CancelCatchupReplicaSetReply"
+                    | "ReplicatorGetStatusReply"
                     | "ReplicatorUpdateEpochAndGetStatusReply"
                     | "ProxyReplicaEndpointUpdated"
                     | "RAPReportLoad"

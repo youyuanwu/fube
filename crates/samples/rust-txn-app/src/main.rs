@@ -56,6 +56,7 @@ struct Server {
 }
 struct Route {
     native: NativeRuntimeIntegration,
+    local_restart: bool,
     node: String,
     host: String,
     base: String,
@@ -159,8 +160,12 @@ impl IStatefulServiceReplica for Replica {
                 upper,
             )?;
             let control = replicator.into_service_replicator();
+            let local_restart = self.persisted
+                && self.rpc.ip().is_loopback()
+                && std::env::args().nth(1).as_deref() == Some("--local-restart");
             let route = Arc::new(Route {
                 native: self.native.clone(),
+                local_restart,
                 node: self.node.clone(),
                 host: self.host.clone(),
                 base: format!("http://{}/txn/{incarnation}", listener.local_addr()?),
@@ -174,6 +179,11 @@ impl IStatefulServiceReplica for Replica {
             if server.is_some() || cancel.is_cancelled() {
                 return Err(Error::Closed);
             }
+            if local_restart && mode == OpenMode::Existing {
+                // StandBy has no published service endpoint. The fixture observes
+                // recovery notifications on this private loopback route only.
+                println!("LOCAL_TXN_REOPEN {}/service", route.base);
+            }
             let task = tokio::spawn(route.clone().serve(listener));
             *server = Some(Server { route, task });
             Ok(control)
@@ -184,16 +194,24 @@ impl IStatefulServiceReplica for Replica {
         Box::pin(async move {
             let server = self.server.lock().unwrap();
             let route = &server.as_ref().ok_or(Error::Closed)?.route;
-            if let Providers::Store(factory) = &route.providers {
-                factory.finish_recovery();
-            }
             if role != ReplicaRole::Primary {
                 route.dispose_pending()?;
+            }
+            if route.local_restart && role == ReplicaRole::IdleSecondary {
+                // Keep collecting copy notifications; Idle has no service endpoint.
+                println!("LOCAL_TXN_IDLE {}/service", route.base);
+                return Ok(String::new());
+            }
+            if let Providers::Store(factory) = &route.providers {
+                factory.finish_recovery();
             }
             println!(
                 "ROLE node={} role={role:?} endpoint={}",
                 self.node, route.base
             );
+            if route.local_restart && role == ReplicaRole::ActiveSecondary {
+                return Ok(String::new());
+            }
             Ok(format!("{}/service", route.base))
         })
     }
@@ -254,7 +272,7 @@ impl Route {
             Providers::Markers(factory) => factory.current().map(|p| p.diagnostics()),
             Providers::Store(factory) => Some(factory.diagnostics(root.as_ref()).await?),
         };
-        Ok(json!({
+        let mut result = json!({
             "profile":"fube-txn-v2", "node":self.node, "host":self.host, "pid":std::process::id(),
             "service":id.service_name, "partition":id.partition_id.to_string(), "replica":id.replica_id,
             "incarnation":id.incarnation, "service_address":format!("{}/service",self.base),
@@ -264,7 +282,12 @@ impl Route {
             "epoch":[epoch.data_loss_number, epoch.configuration_number], "settings":self.settings,
             "pending":self.pending.lock().unwrap().as_ref().map(|t|t.get_transaction_id()),
             "provider":provider,
-        }))
+        });
+        if self.local_restart {
+            let (read, write) = self.native.access_status()?;
+            result["access"] = json!([format!("{read:?}"), format!("{write:?}")]);
+        }
+        Ok(result)
     }
 
     async fn command(&self, path: &str) -> Result<Value> {
@@ -443,6 +466,10 @@ impl Route {
         let (status, body) = match (method, path) {
             ("GET", Some("diagnostics")) => (200, self.diagnostics().await?),
             ("GET", Some("service")) if self.writable()? => (200, self.diagnostics().await?),
+            ("POST", Some("transient")) if self.local_restart && self.writable()? => {
+                self.native.report_fault(FaultType::Transient).await?;
+                (200, json!({"reported":"Transient"}))
+            }
             ("POST", Some(action)) if self.writable()? => match self.command(action).await {
                 Ok(body) if self.writable()? => (200, body),
                 Ok(_) => (503, json!({"outcome":"uncertain"})),

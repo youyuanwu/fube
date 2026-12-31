@@ -29,6 +29,26 @@ fn require_outside_source(directory: &Path, package: &Package) -> Result<()> {
     )
 }
 
+/// Kept across physical host replacement. A matching pathname alone is not
+/// proof that this is the directory reserved by the original launcher.
+pub struct PersistedWork {
+    path: PathBuf,
+    directory: fs::File,
+}
+
+impl PersistedWork {
+    pub fn path(&self) -> Result<&Path> {
+        use std::os::unix::fs::MetadataExt;
+        let owned = self.directory.metadata()?;
+        let current = self.path.symlink_metadata()?;
+        require(
+            current.is_dir() && (current.dev(), current.ino()) == (owned.dev(), owned.ino()),
+            "persisted work directory changed",
+        )?;
+        Ok(&self.path)
+    }
+}
+
 impl Deployment {
     pub fn reserve(parent: &Path, package: &Package) -> Result<Self> {
         let parent = parent.canonicalize()?;
@@ -58,6 +78,31 @@ impl Deployment {
         // Last fallible operation: once the root exists the caller gets its owner.
         fs::create_dir(&value.root)?;
         Ok(value)
+    }
+
+    /// Reserve fresh application storage that `release` must never remove.
+    pub fn reserve_persisted_work(&self, package: &Package, path: &Path) -> Result<PersistedWork> {
+        use std::os::unix::fs::DirBuilderExt;
+        let parent = path
+            .parent()
+            .ok_or_else(|| HostError("missing work parent".into()))?
+            .canonicalize()?;
+        require_outside_source(&parent, package)?;
+        require(
+            !parent.starts_with(&self.root),
+            "persisted work must outlive the deployment",
+        )?;
+        let work = parent.join(
+            path.file_name()
+                .ok_or_else(|| HostError("missing work directory name".into()))?,
+        );
+        fs::DirBuilder::new().mode(0o700).create(&work)?;
+        let directory = fs::File::open(&work)?;
+        directory.try_lock().map_err(std::io::Error::from)?;
+        Ok(PersistedWork {
+            path: work,
+            directory,
+        })
     }
 
     pub fn materialize(&self, package: &Package) -> Result<()> {

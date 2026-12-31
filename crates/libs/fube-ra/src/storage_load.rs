@@ -129,6 +129,92 @@ pub(super) fn encode_rebuild(
     rebuild_record(stored(body, phase, None, false), history.clone())
 }
 
+pub(in crate::entity) fn encode_live_pair(state: &EntityState) -> Result<Vec<u8>> {
+    let mut body = state.body.as_ref();
+    let mut phase = state.phase;
+    let down;
+    if state.phase == Phase::Closed {
+        return encode(body, state.phase, None, state.local_deleted);
+    }
+    if state.phase == Phase::Closing {
+        // An interrupted ordinary Close is not InDrop. Preserve the prior
+        // history and recover Down, without restoring a remote Idle session.
+        if !matches!(
+            state.close_mode,
+            Some(CloseMode::Close | CloseMode::DeactivateNode)
+        ) {
+            return encode(body, state.phase, state.close_mode, state.local_deleted);
+        }
+        down = AddInstance {
+            replica: lifecycle::standby_replica(state),
+            ..body.clone()
+        };
+        body = &down;
+        phase = Phase::Ready;
+    }
+    if state.persisted_membership().is_some() {
+        return encode_membership(body, phase, &live_membership(state)?);
+    }
+    if let Some(origin) = &state.peer_creation {
+        return encode_rebuild(body, phase, &origin.deactivation);
+    }
+    let (epoch, catchup_lsn) = state
+        .primary_deactivation
+        .ok_or(Failure::Admission("missing persisted Primary history"))?;
+    let idle = match state.remote_idles.as_slice() {
+        [] => None,
+        [remote] if remote.creation_failed() => None,
+        [remote] => {
+            let mut replica = remote
+                .reply
+                .as_ref()
+                .map_or(&remote.body.replica.0.replica, |r| &r.replica)
+                .clone();
+            if remote.ready {
+                replica.state = NativeReplicaState::Ready;
+            }
+            Some(replica)
+        }
+        _ => return Err(Failure::Capacity),
+    };
+    encode_build(
+        body,
+        phase,
+        &ReplicaDeactivationInfo { epoch, catchup_lsn },
+        idle.as_ref(),
+    )
+}
+
+pub(super) fn live_membership(state: &EntityState) -> Result<Membership> {
+    let remote = state
+        .persisted_membership()
+        .and_then(|c| {
+            c.replicas
+                .0
+                .iter()
+                .find(|r| r.node != state.body.replica.node)
+        })
+        .ok_or(Failure::Admission("missing persisted peer"))?;
+    let history = match &state.peer_creation {
+        Some(origin) => origin.deactivation.clone(),
+        None => {
+            let (epoch, catchup_lsn) = state
+                .primary_deactivation
+                .ok_or(Failure::Admission("missing persisted Primary history"))?;
+            ReplicaDeactivationInfo { epoch, catchup_lsn }
+        }
+    };
+    Ok(Membership {
+        remote: remote.clone(),
+        intermediate: state
+            .intermediate_configuration
+            .as_ref()
+            .map_or(Epoch::default(), |ic| ic.unit.current),
+        history,
+        unconfirmed_peer: state.unconfirmed_peer_history.clone(),
+    })
+}
+
 fn store_error(error: store::Error) -> Failure {
     if error.kind == store::ErrorKind::Unknown {
         Failure::Unknown
@@ -433,7 +519,7 @@ impl StandbyDiscovery {
         store: &mut store::Store,
         settings: Settings,
     ) -> Result<Self> {
-        Self::load_inventory(local, owner, node, store, settings, None).await
+        Self::load_inventory(local, owner, node, store, settings, None, None).await
     }
 
     async fn load_inventory(
@@ -443,6 +529,7 @@ impl StandbyDiscovery {
         store: &mut store::Store,
         settings: Settings,
         now_ticks: Option<u64>,
+        expected: Option<Record>,
     ) -> Result<Self> {
         settings.validate()?;
         let stats = store.stats();
@@ -460,6 +547,9 @@ impl StandbyDiscovery {
         let Output::Snapshot(records) = &*snapshot else {
             return Err(Failure::Admission("expected LFUM snapshot"));
         };
+        if expected.is_some_and(|row| records.as_slice() != [row]) {
+            return Err(Failure::Admission("persisted predecessor mismatch"));
+        }
         if records.len() > settings.max_entities {
             return Err(Failure::Capacity);
         }
