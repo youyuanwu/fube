@@ -1869,6 +1869,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R6. Remaining RA dependencies | [R6a](#r6a-independent-fm-and-fmm-generations) separates generations and LFUM uploads. [R6b](#r6b-independent-node-registration-and-initial-uploads) separates startup readiness. [R6c](#r6c-remote-fm-service-epoch-check) checks remote FM epochs. [R6d](#r6d-live-manager-routing) binds live manager links. [R6e](#r6e-application-and-fabric-upgrades) covers upgrades and cancellation, [R6f](#r6f-partition-notifications-and-servicebusy) partition status, [R6g](#r6g-client-queries-and-faults) client operations and [R6h](#r6h-health-and-resource-reporting) reporting. | Complete for the bounded RA endpoints. Deployment adapters, persisted service execution and native handler/interoperability qualification are separate gates. |
 | R7. Persisted lifecycle | [R7a restart](#r7a-persisted-singleton-restart) and [R7b StandBy promotion](#r7b-persisted-standby-primary-promotion) extend the singleton store model. [R7c rebuild](#r7c-persisted-idle-and-secondary-rebuild) and [R7d activation](#r7d-persisted-secondary-activation) cover a 2/1 destination. [R7e build](#r7e-persisted-primary-idle-build) and [R7f removal](#r7f-persisted-primary-idle-removal) cover its Primary. [R7g admission](#r7g-persisted-secondary-admission) joins them. [R7h recovery](#r7h-persisted-pair-recovery) and [R7i redirect](#r7i-persisted-candidate-redirect) reconfigure a reopened pair. [R7j](#r7j-interrupted-pair-recovery) through [R7m](#r7m-repeated-redirects-and-recovery) cover interrupted and repeated rounds. | [Complete for the bounded RA/store model](#r7n-model-qualification). |
 | R8. Live persisted execution | [R8a](#r8a-fresh-local-persisted-primary) through [R8e](#r8e-live-secondary-admission) open, restart, promote and build a live persisted pair. [R8f](#r8f-singleton-app-host-crash) through [R8k](#r8k-live-candidate-redirect) recover singleton and pair app hosts under explicit FM control. [R8l](#r8l-interrupted-live-progress) through [R8s](#r8s-repeated-and-redirected-interruptions) recover interrupted rounds through activation and End. | [Complete for bounded app-host recovery](#r8t-live-qualification). Independent Node process loss is outside this scope. |
+| R9. [Logical FM transport](ExternalRaDispatch.md#r9-logical-fm-transport) | [R9a-b](ExternalRaDispatch.md#r9a-b-typed-operations-on-configured-links) complete the configured FM, bootstrap and peer contract and native fixture checks. [R9c-d](ExternalRaDispatch.md#r9c-d-independent-progress-and-route-authority) cover bounded receipt scheduling and opt-in ordinary FM route recovery. | [R9e](ExternalRaDispatch.md#r9e-completed-copy-with-an-unsent-result) and [R9f-g](ExternalRaDispatch.md#r9f-g-later-recovery-cases) complete the live volatile scope: exact replacement build and late End replay, coordinated transfer and 3/2 failover. No implicit resend, FM discovery or Node restart. |
 
 For each increment, port native state-machine cases with the same starting
 state, inputs, timers, committed state and outgoing actions. Use a scripted
@@ -3601,6 +3602,20 @@ per lifetime and no data loss. The wire progress variations do not create
 divergent application logs. Mid-copy storage failure, missing members,
 independent Node or FM process loss, power loss, deployed Federation and
 native handler interoperability are not qualified by R8.
+
+#### R9. Logical FM transport
+
+R9 changes which component can fail: keep the Node, RA and application
+alive while the ordinary FM route disappears. Start with the volatile
+replacement Idle, not combined FM and R8 app-host loss. Follow the
+[native recovery trace](NativeRaProtocol.md#fm-route-loss-and-recovery)
+and [R9a-R9g acceptance order](ExternalRaDispatch.md#r9-logical-fm-transport).
+The FM still supplies explicit intent. A new route neither starts a build
+nor makes an Idle a voter. The [live recovery matrix](../../crates/tools/fube-cluster/src/node/report_tests/controlled/logical.rs)
+uses `LogicalNode` with a host barrier before generation updates, then
+correlated inventory and an exact retry before activation. Configured
+links keep their original drain requirements. This is not a port of FM
+rebuild or Federation.
 
 #### Action inventory and ownership
 

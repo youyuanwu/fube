@@ -622,6 +622,34 @@ impl Executor {
         header: &GenerationHeader,
     ) -> Result<bool> {
         let mut view = lock(&self.shared.view);
+        Self::finish_lfum_upload(&mut view, upload, source, header)
+    }
+
+    /// A logical FM route needs current authority, not just retirement of a
+    /// correlated request. Check the grant and publish send under the same lock.
+    pub fn complete_current_fm_upload(
+        &self,
+        upload: u64,
+        source: &NodeInstance,
+        header: &GenerationHeader,
+    ) -> Result<()> {
+        let mut view = lock(&self.shared.view);
+        if header.for_fm_replica
+            || header.number != view.generations.receive
+            || source != &self.shared.fm_authority.source()
+        {
+            return Err(Failure::Admission("LFUM reply outside current FM session"));
+        }
+        self.admit_generation(&view, source, header, FmMessage::LfumUploadReply)?;
+        Self::finish_lfum_upload(&mut view, upload, source, header).map(drop)
+    }
+
+    fn finish_lfum_upload(
+        view: &mut View,
+        upload: u64,
+        source: &NodeInstance,
+        header: &GenerationHeader,
+    ) -> Result<bool> {
         if !view.accepting {
             return Err(Failure::Closed);
         }
@@ -635,7 +663,7 @@ impl Executor {
                 "LFUM reply requires its original owner, source, generation and completed upload",
             ));
         }
-        let advanced = Self::acknowledge_lfum(&mut view, header);
+        let advanced = Self::acknowledge_lfum(view, header);
         view.lfum.remove(&upload);
         Ok(advanced)
     }

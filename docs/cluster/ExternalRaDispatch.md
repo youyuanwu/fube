@@ -5,6 +5,9 @@ Two-node Hosting/RAP qualification covers selected FM handovers and refusals.**
 The contract follows the [Fube RA port design](RustRaPort.md#native-reliability-message-preservation)
 and [native message catalog](NativeRaProtocol.md). The Rust sketches
 describe the target API, not a complete available implementation.
+[R9 logical FM transport](#r9-logical-fm-transport) is opt-in through
+`LogicalNode`. Only an explicit exact retry can supersede a qualified
+unsent build or final configuration result.
 
 ## Decision
 
@@ -25,7 +28,7 @@ what counts as success.
        one transport profile per Node
           +-- configured links: Adapter or ControlledNode
           |      +-- host: discovery, authority, routing, supervision
-          +-- future logical routing adapter (not implemented)
+          +-- LogicalNode: owned ordinary FM route, configured peers
 ```
 
 The Failover Manager (FM) owns membership and intent. `local::Node` remains
@@ -346,19 +349,23 @@ queues turns; do not impose a global order across destinations.
 Preserve native dependencies such as a report retry waiting for its command
 receipt and a service notification write preceding work completion.
 
-`Adapter::capture` takes up to 32 effect receipts only when **both** reply
-FIFOs are empty. A missing peer can strand an `Activate` at the head,
-prevent collection of later FM replies and eventually stall local effects.
-Rebinding is not an escape if the RA still needs configuration completion.
-The same limit applies to a stalled FM. Report the blocked target, age and
-buffer occupancy. At the host's drain or shutdown deadline, report failure
-and outstanding work rather than claiming progress or discarding a head.
+The [shared core](../../crates/libs/fube-node/src/control/dispatch/core.rs)
+collects an ordered prefix. Each reply FIFO holds up to 32 actions. Check
+the destination before removing each receipt. A held FM reply does not
+block peer or local receipts, or hide another FM result if it fits.
+At a full destination, leave that receipt and the suffix on the Node.
+External actions cannot pass their uncollected observations. Neither
+route loss nor a down flag authorizes discarding a native action.
 
-Keep the whole-batch reservation initially. A later bounded prefix drain
-must reserve destination slots before removal and leave the suffix intact.
-Independent local capacity or per-peer queues require separate ordering
-and shutdown tests. Neither route loss nor a down flag alone authorizes
-discarding a native action.
+`ControlledNode` backpressures ordinary FM admission at 30 occupied
+positions and peer admission at 31, leaving room for peer and local
+progress. Charge the destination FIFO plus pending Node commands and the
+larger of completed commands or uncollected effects (including RA output
+and the current RAP write). A command can emit multiple effects: admission
+is not permission to overflow a FIFO. Generation exchanges use separate
+capacity; completion traffic and authorized recovery replay do not compete
+for ordinary FM admission. Configured replay still requires its drain.
+At the shutdown deadline report remaining obligations, not a false drain.
 
 ### Send lifecycle
 
@@ -560,8 +567,8 @@ variant and entire typed result, including replica order. A remove result
 can have the same body type as an add result. Neither `ChangeConfiguration`
 nor `DataLossReport` is a successful configuration reply. These checks
 are evidence only, not native replay, FM acceptance or authority to retire
-a reply. A sole visible result can hide later receipts: collection waits
-for **both** response queues to empty before transferring another batch.
+a reply. A sole visible result can still hide later receipts before
+collection or behind a full destination. Check both receipt counts.
 
 A drain is not proof of origin. `Dispatched` does not identify an FM
 session, and `fm_session()` at collection time cannot identify who caused
@@ -751,7 +758,251 @@ processing, without comparing the entire original request. Widening the
 accepted differences requires a separate `fube-ra` change with positive
 and stale-request cases, not a dispatcher rewrite of the request.
 
+## R9. Logical FM transport
+
+**A second profile, selected only at fresh attachment.**
+[youyuanwu/kuberic#242](https://github.com/youyuanwu/kuberic/pull/242)
+exposes a circular wait: after FM loss a live Primary can finish copy,
+but its unsent `AddReplicaReply` needs an active route. The configured
+[rebind checks](../../crates/libs/fube-node/src/control/controlled/bindings.rs#L292-L423)
+require the reply to drain before installing that route. A longer timeout
+or reusing the generation cannot break the cycle.
+
+Keep configured links as the default, including their refusal cases.
+Do not weaken `rebind_fm`, switch profiles during an outage, or expose
+reply deletion. Follow [SF's logical destination and independent RA
+execution](NativeRaProtocol.md#fm-route-loss-and-recovery), **not** its
+permission to lose a one-way send during resolution. R9 retains bounded
+volatile work and requires explicit reconciliation. It promises neither
+durability across Node loss nor exactly-once network delivery.
+
+### R9a-b. Typed operations on configured links
+
+**R9a complete for configured links:** the [wire contract](../../crates/libs/fube-node/src/control/wire/contract.rs)
+generates request constructors and intake for 20 FM commands, plus typed
+sends and `FmReport` or `ManagerReport` decoding for 24 one-way results
+and reports. The same rows drive bounded raw body checks. All configured roles share
+route definitions between router registration and envelope validation,
+including the narrower FMM allowlists. Existing `NodeRequest` constructors
+and `FmReport` variants are unchanged.
+
+Application and Fabric upgrade requests and cancellations have distinct
+rows even when their bodies are identical. Only Fabric uses high priority
+among these upgrades. Hosting progress is not a reply. Upgrade and partition
+operations check headers before decoding the body and remain FM-only.
+`NodeClient::service_busy` sends an empty, high-priority notification for
+either manager with no semantic reply. It cannot clear a partition retry;
+only the current `PartitionNotificationReply` can do that. The scripted
+counterpart does not resolve the [native FM endpoint gap](NativeRaProtocol.md#required-boundary-exchange-inventory).
+
+`NodeUp`, `LFUMUpload` and `GenerationProposal` have explicit
+[client codecs](../../crates/libs/fube-node/src/control/wire/bootstrap.rs)
+and [server handlers](../../crates/libs/fube-node/src/control/wire/bootstrap/server.rs).
+The contract pairs each method with its reply actor and action. Immediate
+handlers use the same consuming reply slot as deferred handlers.
+`Incoming::bootstrap_method()`
+and `is_generation_update()` identify the original admitted route, even
+if the raw message view changes. Neither grants reply authority. Only the
+original consuming slot can answer; the typed client checks the exact
+method, source and generation. `GenerationUpdate` remains one-way with
+an epoch body from FM and no body from FMM.
+
+Nine peer rows bind each RA effect to its wire action, body and typed
+receiver. Peer sends require the original peer link, exact target
+`NodeInstance` and ordinary RA send generation, not the link's latest
+generation. `DoReconfiguration` has two directions: an FM command and a
+peer swap continuation. Identical bytes cannot authorize crossing links.
+Shutdown admits only typed peer replies. The deprecated
+`ChangeConfigurationReply` has a codec and rejection path, not a command
+handler. The registry check covers all 60 selected actions, both directions
+of `DoReconfiguration` and that single rejection. It does not prove native
+handler interoperability or enable logical handover.
+
+These ordinary-FM operations all use high priority:
+
+| Action | Receiver and body | Generation | Invocation |
+|---|---|---|---|
+| `AddReplica` | RA, `AddReplica` | FM header | One-way command |
+| `AddReplicaReply` | FM, `AddReplicaReply` | None | New one-way result |
+| `NodeUp` | FM, `NodeUp` | None on send | Request; `NodeUpAck` to RS with generation header |
+| `LFUMUpload` | FM, `LfumUpload` | In body | Request; only its original response context can return `LFUMUploadReply` to RA with empty body and generation header |
+| `GenerationProposal` | RA, empty | FM header | Request; `GenerationProposalReply` to FM without generation header. The reply actor stays FM even for an FMM proposal. |
+
+Use existing [protocol bodies](../../crates/libs/fube-ra/src/protocol.rs),
+`fubst` and `furpc`. Check rows against the [native registry](NativeRaRegistry.csv)
+and [header contracts](NativeRaProtocol.md#header-contracts); a catalog
+entry is not permission to enable a handler. Distinguish Add from Remove
+despite shared Rust types, and FM from peer `DoReconfiguration` despite
+the shared action. Keep source, binding and generation available to
+admission. Neither a decoded variant nor an action named `Reply` grants
+authority to answer a correlated call.
+
+**R9b complete for configured links.** The
+[native fixture gate](../../tests/ra_protocol/README.md#configured-node-wire-qualification-r9b)
+exercises every configured one-way route and both sides of all three
+correlated methods. It supplements the independent factory, malformed
+input and role tests. The raw decoder now distinguishes the empty FMM
+`GenerationUpdate` from FM's required epoch body. A cancelled LFUM
+caller's late reply cannot complete a newer upload on the same link.
+These are wire and correlation checks, not FM takeover evidence.
+
+### R9c-d. Independent progress and route authority
+
+**R9c complete for configured links.** [Bounded prefix collection](#ordering-and-capacity)
+preserves [committed order and barriers](#ordering-and-ownership). Node
+tests cover mixed batches, hidden receipts, exact retry and generation
+negotiation through LFUM completion with held FM results. The
+[two-app pressure case](../../crates/tools/fube-cluster/src/node/report_tests/controlled.rs)
+withholds 30 activation replies, observes backpressure, waits past the
+Primary's initial lease and completes peer creation and one RAP build.
+The successful result follows all 30 original actions. Both hosts shut
+down without writing those replies. This tests an unsent FIFO head, not
+progress through an uncertain write or authority to move results.
+
+**R9d implemented for ordinary FM routes.** Attach a fresh, bootstrapped
+Node with [`LogicalNode::new`](../../crates/libs/fube-node/src/control/controlled/logical.rs)
+instead of `ControlledNode::new`. It keeps the same Node, effect consumer
+and core. Give it the initial Node-side FM link and stop reading that
+link. Fube owns FM frames, including one retained admission, connection
+attempts and joins. Peers retain their configured exact bindings. FMM
+traffic is never redirected.
+
+Call `drive(now)` for local execution, collection and retries. Poll
+`next_event()` for FM input, sends, negotiation and closure. A `Received`
+event means ownership, not application. Use `control()` for read-only
+observations and eligible offers, `start_send` for a selected offer and
+`LogicalNode::pending()` for a drain check that includes the route.
+Discovery and the `FmAuthority` grant remain host responsibilities.
+
+1. `revoke_fm(id, until)` fences the exact lifetime. Keep polling for
+   `ControlEvent::Closed(id)` and any outstanding write outcome.
+2. `grant_fm(previous, session, address, until)` reserves a new binding ID
+   before dialing. The deadline covers connection through reconciliation.
+   Revoke by the new ID, even during dial. A revoked in-progress dial
+   finishes under its original deadline; a late successful link is fenced
+   and joined. A failed dial leaves the joined predecessor disconnected.
+3. On `Connected`, the candidate negotiates via the native generation
+   messages. `route()` exposes progress. `activate_fm(id)` requires
+   reconciliation and a current grant. A held FM result permits
+   negotiation but **blocks activation** unless the exact replay below
+   has completed. Never activate on submission alone.
+
+| Route state | Permitted progress |
+|---|---|
+| Disconnected / resolving | Fence the old binding immediately. Join and settle its attempts by binding ID. Continue local work and eligible traffic to exact peer incarnations. Wait for discovery outside RA admission. |
+| Connecting | After confirmed closure, dial the authorized candidate. Recheck the grant after waits. Reject late completions, frames and revocations for another lifetime, even at the same address. |
+| Negotiating | A proposal does not switch authority. Defer an update during unresolved local execution. An accepted update changes receive authority without draining held logical results. |
+| Uploading | Require the matching LFUM exchange, not just equal generations or a cleared flag. After loss only the same exact session can retry an outstanding frozen inventory. |
+| Reconciling | No ordinary control or sends to FM. After the host probe, `authorize_replay(binding, action)` permits one matching retry. |
+| Active | Enable ordinary control only for the revalidated binding. The FM still decides whether to accept a result. |
+
+Loss at any stage fences that binding without rolling back an accepted
+update. Poll cancellation must not cancel an owned write or join. Never
+move an attempt to another route. A possibly submitted write blocks
+affected recovery until settled; a known write is not FM acceptance.
+Retry an eligible frozen request with fresh correlation, not by moving
+its response context. Preserve independent report ACKs. The
+[loopback cases](../../crates/libs/fube-node/src/control/controlled/tests/logical.rs)
+cover grant revocation during dial and LFUM completion, join ordering,
+stale and late ACKs, negotiation loss, timeout, uncertain write refusal,
+offline peer traffic and successful activation after a correlated retry.
+They do not qualify a running native FM or a live application takeover.
+
+### R9e. Completed copy with an unsent result
+
+**Implemented for a live volatile Primary.** The
+[replay gate](../../crates/libs/fube-node/src/control/controlled/logical/replay.rs)
+accepts exactly one successful held result, not a prefix of a mixed
+queue. Keep polling `drive` and `next_event` during recovery.
+
+1. Lose the FM during a volatile replacement build. Let the same Primary
+   finish it. Hold the **unsubmitted** successful result with its original
+   action ID, scope and order. Track the original `AddReplica` admission
+   through peer creation and RAP completion; the callback's operation ID
+   alone does not identify the FM command. Collect the result before and
+   after confirmed closure in separate runs. Never flush it on reconnect.
+2. Connect independently of copy. For this recovery case, wait for the
+   original successful build before applying the update that captures the
+   Primary's inventory. Bound that wait separately from wire I/O. Do not
+   freeze an incomplete view and reinterpret it after a late callback.
+3. Require the successor's fresh round, correlated uploads and recovery
+   probe. Kuberic checks both voters' agreement, the Primary's Ready Idle
+   and the matching opened InBuild Idle self-report. Unlike native full
+   rebuild, this is **not sufficient**: the FM must retry the exact retained
+   `AddReplica` from committed intent.
+4. Revalidate the candidate, Primary, partition, epoch, service, target
+   Node and replica lifetimes, retained request, successful build and
+   absence of removal. Call `authorize_replay` with the candidate binding
+   and original `ActionId`, then send the retry on that FM link. The
+   [RA replay branch](../../crates/libs/fube-ra/src/peer.rs#L945-L985)
+   can regenerate the reply without another `BuildIdle`. Never submit an
+   incomplete build as a replay: other branches can start work again.
+5. Only the core may supersede the held action. Bind the admitted retry
+   (source, generation, binding and Node command ID) to its RA ticket and
+   match the [emitted operation ID](../../crates/libs/fube-ra/src/entity.rs#L3324-L3332)
+   to that ticket. Require an applied command and a successful result for
+   the same native obligation.
+   `Retained`, matching bytes or the FM session at collection prove none
+   of this. Until `activate_fm`, both receipts remain observable and
+   neither is eligible. Activation rechecks the binding, grant, committed
+   snapshot and command evidence. The [core](../../crates/libs/fube-node/src/control/dispatch/core.rs)
+   removes only the proven predecessor, exposing one fresh action for
+   `start_send`. On ambiguity keep the work and refuse recovery.
+
+The [live cases](../../crates/tools/fube-cluster/src/node/report_tests/controlled/logical.rs)
+remove and delete the original Idle, verify disposal and build its fresh
+replacement. They collect the result on either side of FM closure, hold
+copy past a wire deadline, and check one copy per lifetime, one accepted
+result, **no vote** until separate admission, data through promotion and
+normal teardown. Changed instance, duplicate retry, revocation and two
+identical replies from different operations fail closed. The configured
+profile still refuses takeover during copy or with a late reply.
+
+### R9f-g. Later recovery cases
+
+**R9f implemented:** the same protocol handles late final `End` during
+Secondary retirement, admission and planned transfer. Wait for the
+successful RAP completion and compare the full stable configuration,
+including endpoints and progress. A retired Secondary participates only
+after confirmed close and acknowledged deletion; its LFUM omits the local
+tombstone. An LFUM ACK does not replace the report ACK. For a transfer,
+match the old Primary's original intent and committed forwarded
+configuration to the promoted Primary's completed swap. Retry that
+configuration as FM intent (`phase0_duration = i64::MAX`), not the earlier
+admission or a fresh demotion. Direct writes survive while advertised
+routing is withdrawn, with no repeated role change or allocation.
+
+**R9g implemented with a host-coordinated barrier:** connect and propose
+in either order, but wait for `inventory_ready()` on **all** participants
+and drain transport-owned peer input before sending **any** generation
+update. A local check cannot see a remote frame in transit. Complete the
+original peer phases on their exact bindings at the old generation, then
+negotiate inventories and explicitly replay the final result. Do not
+relabel an old frame or infer completion from a role.
+
+Live 3/2 failover interrupts the two survivors at unsent `GetLSNReply`,
+`DeactivateReply` and `ActivateReply`, each in both arrival orders. A
+healthy two-node planned transfer skips deactivation and covers the
+other two interruptions. These are loopback sessions with real application
+children and a test FM ledger, not native FM, Federation or Kubernetes
+qualification. Mixed-generation phase rescue and Node restart are outside
+this profile.
+
 ## Downstream integration: Kuberic
+
+For R9, migrate typed operations on configured links before opting fresh
+pairs into logical routing. Preserve Kuberic's exact successor, fresh
+generation, parent rechecks and inventory policy. Its
+[serial negotiation](https://github.com/youyuanwu/kuberic/blob/4c36c3ff20e9ea0cd9c65211162e018aa38eecc0/kuberic-fm/src/recovery.rs#L572-L652)
+waits for LFUM immediately after sending `GenerationUpdate`, with a
+[three-second receive deadline](../../crates/libs/fube-node/src/control/wire.rs#L190-L192)
+inside a [45-second recovery budget](https://github.com/youyuanwu/kuberic/blob/4c36c3ff20e9ea0cd9c65211162e018aa38eecc0/kuberic-fm/src/runtime.rs#L315-L319).
+Coordinate readiness before starting that exchange or explicitly budget
+the wait for copy. Delay discovery and copy independently, including a
+copy that outlasts one receive deadline. These are integration constraints,
+not SF constants.
+
+### Configured links
 
 [youyuanwu/kuberic#238](https://github.com/youyuanwu/kuberic/pull/238)
 is a use case for `ControlledNode`, not the specification for the core.

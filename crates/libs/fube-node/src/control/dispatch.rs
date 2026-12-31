@@ -229,7 +229,7 @@ impl Queue {
         }
     }
 
-    fn entries(&self) -> impl Iterator<Item = (ActionId, &ra::Dispatched)> {
+    pub(crate) fn entries(&self) -> impl Iterator<Item = (ActionId, &ra::Dispatched)> {
         self.ids.iter().copied().zip(&self.payloads)
     }
 

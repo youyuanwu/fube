@@ -8,6 +8,8 @@ use fube_node::control::{
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub(crate) mod logical;
+
 // Only the one preconfigured successor may negotiate; ordinary control changes
 // source at the RA's accepted generation update, not when its socket connects.
 struct Authority {
@@ -60,6 +62,7 @@ fn successor(launch: &Launch) -> ra::FmSession {
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Interruption {
+    FmPressure,
     Copy,
     BuildReply,
     Activation,
@@ -71,9 +74,9 @@ pub(crate) enum Interruption {
     Serving,
 }
 
-struct Host {
+struct Host<O = ControlledNode> {
     launch: Launch,
-    owner: ControlledNode,
+    owner: O,
     store: Arc<Store>,
     profile: ActualProfile,
     fm: Link,
@@ -81,20 +84,26 @@ struct Host {
     fm_id: BindingId,
     peer: Link,
     peer_id: BindingId,
+    extra_peer: Option<(BindingId, Link)>,
     traffic: Traffic,
     creates: usize,
     failed: bool,
 }
 
-impl Host {
-    async fn new(launch: &Launch, peer: Link) -> Result<Self> {
+impl<O> Host<O> {
+    async fn attach(
+        launch: &Launch,
+        peer: Link,
+        lease: Option<Duration>,
+        attach: impl FnOnce(Node, &Link, &Link) -> Result<(O, BindingId, BindingId)>,
+    ) -> Result<Self> {
         let (fm, local) = links(launch).await?;
         let authority = Arc::new(Authority {
             original: launch.fm.clone(),
             successor: successor(launch),
             changed: AtomicBool::new(false),
         });
-        let (mut node, store) = create_node_with_authority(launch, 32, authority).await?;
+        let (mut node, store) = create_node_with_authority(launch, 32, authority, lease).await?;
         let arguments = if launch.placement == 1 {
             "--stateful-primary"
         } else {
@@ -107,10 +116,7 @@ impl Host {
         )
         .map_err(err)?;
         let profile = actual_profile(&node)?;
-        let (mut owner, fm_id) =
-            ControlledNode::new(node, launch.ingress()?, NodeDescription::default(), &local)
-                .map_err(err)?;
-        let peer_id = owner.register_peer(peer.remote(), peer.clone())?;
+        let (owner, fm_id, peer_id) = attach(node, &local, &peer)?;
         Ok(Self {
             launch: launch.clone(),
             owner,
@@ -121,10 +127,30 @@ impl Host {
             fm_id,
             peer,
             peer_id,
+            extra_peer: None,
             traffic: Traffic::default(),
             creates: 0,
             failed: false,
         })
+    }
+
+    fn work(&self) -> std::path::PathBuf {
+        self.profile
+            .runtime_root
+            .join("deployment/HostingLocalStatefulApp_App1/work")
+    }
+}
+
+impl Host {
+    async fn new(launch: &Launch, peer: Link, lease: Option<Duration>) -> Result<Self> {
+        Self::attach(launch, peer, lease, |node, local, peer| {
+            let (mut owner, fm_id) =
+                ControlledNode::new(node, launch.ingress()?, NodeDescription::default(), local)
+                    .map_err(err)?;
+            let peer_id = owner.register_peer(peer.remote(), peer.clone())?;
+            Ok((owner, fm_id, peer_id))
+        })
+        .await
     }
 
     async fn command(&mut self, message: furpc::Message) -> Result<()> {
@@ -267,12 +293,6 @@ impl Host {
             return Err("matching upload did not advance send generation".into());
         }
         Ok(())
-    }
-
-    fn work(&self) -> std::path::PathBuf {
-        self.profile
-            .runtime_root
-            .join("deployment/HostingLocalStatefulApp_App1/work")
     }
 
     fn observed(&self, role: &str, last: i64) -> bool {
@@ -422,6 +442,105 @@ async fn until(
         }
         if let Some(offer) = secondary.owner.offers().into_iter().next() {
             secondary.send(offer, primary).await?;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+const PRESSURE_LEASE: Duration = Duration::from_secs(2);
+
+async fn build_under_fm_pressure(
+    primary: &mut Host,
+    secondary: &mut Host,
+    build: &AddReplica,
+) -> Result<()> {
+    let generation = primary.launch.generation.clone();
+    let activate = |sequence| {
+        node_activate_request_message(
+            &NodeActivationRequest {
+                sequence,
+                from_fmm: false,
+            },
+            &generation,
+        )
+        .map_err(err)
+    };
+    for sequence in 1..=29 {
+        primary.command(activate(sequence)?).await?;
+    }
+    let end = Instant::now() + Duration::from_secs(12);
+    for message in [
+        add_replica_message(build, &generation).map_err(err)?,
+        activate(30)?,
+    ] {
+        primary.command(message).await?;
+        while primary.owner.pending().executing {
+            primary.drive()?;
+            if Instant::now() >= end {
+                return Err("FM pressure fixture did not settle".into());
+            }
+            tokio::task::yield_now().await;
+        }
+    }
+    primary.fm.send(activate(31)?).await?;
+    let frame = primary
+        .local
+        .receive(end)
+        .await?
+        .ok_or("missing FM input")?;
+    let Admission::Retained(_input) = primary.owner.admit_fm(primary.fm_id, frame)? else {
+        return Err("ordinary FM work consumed completion capacity".into());
+    };
+    let held: Vec<_> = primary
+        .owner
+        .pending_fm_replies()
+        .map(|r| r.action())
+        .collect();
+    if held.len() != 30 || held.iter().any(|r| r.kind != ActionKind::NodeActivateReply) {
+        return Err("missing held FM responses".into());
+    }
+
+    // A successful RAP build after the original lease would expire requires renewal.
+    tokio::time::sleep(PRESSURE_LEASE + Duration::from_millis(100)).await;
+    loop {
+        primary.drive()?;
+        secondary.drive()?;
+        if let Some(offer) = primary
+            .owner
+            .offers()
+            .into_iter()
+            .find(|a| matches!(a.destination, Destination::Peer(_)))
+        {
+            primary.send(offer, secondary).await?;
+        }
+        if let Some(offer) = secondary.owner.offers().into_iter().next() {
+            secondary.send(offer, primary).await?;
+        }
+        let replies: Vec<_> = primary.owner.pending_fm_replies().collect();
+        if replies.len() > held.len() {
+            let result = primary
+                .owner
+                .snapshot()
+                .committed
+                .and_then(|s| s.remote_idle(&secondary.launch.node)?.add_reply())
+                .ok_or("missing completed build")?;
+            if replies.len() != held.len() + 1
+                || !replies.iter().take(held.len()).map(|r| r.action()).eq(held)
+                || result.error != 0
+                || !replies.last().unwrap().matches_add_replica(&result)
+                || primary.creates != 1
+                || primary.callbacks("build_replica") != 1
+                || primary.owner.pending().drained
+            {
+                return Err("FM pressure lost or duplicated work".into());
+            }
+            return Ok(());
+        }
+        if Instant::now() >= end {
+            return Err(format!(
+                "build stalled behind FM: {:?}",
+                primary.owner.pending()
+            ));
         }
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
@@ -669,6 +788,9 @@ async fn exercise(
         return Ok(());
     }
     let build = ledger.request_idle(Instant::now())?;
+    if interruption == Interruption::FmPressure {
+        return build_under_fm_pressure(primary, secondary, &build).await;
+    }
     if interruption == Interruption::Copy {
         fs::write(primary.work().join("local-copy-state.block"), b"hold copy").map_err(err)?;
         primary
@@ -956,7 +1078,7 @@ async fn replace_secondary(
 
 async fn attach_before_start(launch: &Launch, fail_early: bool) -> Result<()> {
     let (fm, local) = links(launch).await?;
-    let (node, store) = create_node_with_authority(launch, 32, Arc::new(launch.fm.clone())).await?;
+    let (node, store) = create_node(launch).await?;
     let (mut owner, id) =
         ControlledNode::new(node, launch.ingress()?, NodeDescription::default(), &local)
             .map_err(err)?;
@@ -1027,9 +1149,19 @@ async fn attach_before_start(launch: &Launch, fail_early: bool) -> Result<()> {
 async fn peer_links(primary: &Launch, secondary: &Launch) -> Result<(Link, Link)> {
     let listener = TcpListener::bind("127.0.0.1:0").await.map_err(err)?;
     let address = listener.local_addr().map_err(err)?;
-    let (source, target) = tokio::join!(dial_peer(primary, address), async {
+    let peer = primary
+        .peers
+        .iter()
+        .find(|p| p.node == secondary.node)
+        .ok_or("missing destination")?;
+    let origin = secondary
+        .peers
+        .iter()
+        .find(|p| p.node == primary.node)
+        .ok_or("missing source")?;
+    let (source, target) = tokio::join!(dial_peer_to(primary, peer, address), async {
         let (stream, _) = listener.accept().await.map_err(err)?;
-        accept_peer(secondary, stream).await
+        accept_peer_from(secondary, origin, stream).await
     });
     Ok((source?, target?))
 }
@@ -1040,8 +1172,9 @@ pub(crate) async fn run(launches: &[Launch; 2], interruption: Interruption) -> R
         return attach_before_start(&launches[1], false).await;
     }
     let (source, target) = peer_links(&launches[0], &launches[1]).await?;
-    let mut primary = Host::new(&launches[0], source).await?;
-    let mut secondary = match Host::new(&launches[1], target).await {
+    let lease = (interruption == Interruption::FmPressure).then_some(PRESSURE_LEASE);
+    let mut primary = Host::new(&launches[0], source, lease).await?;
+    let mut secondary = match Host::new(&launches[1], target, None).await {
         Ok(host) => host,
         Err(error) => {
             primary.cleanup().await?;

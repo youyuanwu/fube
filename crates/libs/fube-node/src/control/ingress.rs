@@ -91,6 +91,15 @@ pub enum Admission {
     Submitted(Option<(u64, SemanticAck)>),
 }
 
+impl Admission {
+    fn from_submission(submission: Option<(u64, Option<SemanticAck>)>) -> Self {
+        match submission {
+            None => Self::Retained,
+            Some((id, ack)) => Self::Submitted(ack.map(|ack| (id, ack))),
+        }
+    }
+}
+
 pub(super) enum Update {
     Retained,
     Reject(GenerationNumber),
@@ -277,6 +286,7 @@ impl Ingress {
             &incoming,
             stopping,
         )
+        .map(Admission::from_submission)
     }
 
     pub fn fm_incoming(
@@ -287,7 +297,7 @@ impl Ingress {
         stopping: bool,
     ) -> Result<Admission> {
         let prepared = incoming.prepared_on(link)?;
-        if prepared.action == "ServiceBusy" {
+        if matches!(prepared.call, wire::OneWayCall::ServiceBusy(_)) {
             incoming.process_ra_operation(
                 link,
                 node.executor(),
@@ -295,6 +305,18 @@ impl Ingress {
             )?;
             return Ok(Admission::Submitted(None));
         }
+        self.submit_fm(node, link, incoming, stopping)
+            .map(Admission::from_submission)
+    }
+
+    pub(super) fn submit_fm(
+        &self,
+        node: &mut Node,
+        link: &wire::Link,
+        incoming: &wire::Incoming,
+        stopping: bool,
+    ) -> Result<Option<(u64, Option<SemanticAck>)>> {
+        let prepared = incoming.prepared_on(link)?;
         let wire::OneWayCall::Fm(call) = &prepared.call else {
             return Err("original typed invocation is not FM control".into());
         };
@@ -316,7 +338,7 @@ impl Ingress {
         action: &str,
         incoming: &wire::FmIncoming,
         stopping: bool,
-    ) -> Result<Admission> {
+    ) -> Result<Option<(u64, Option<SemanticAck>)>> {
         let (generation, duplicate) = wire::fm_generation(headers)?;
         if duplicate {
             return Err("duplicate FM generation header".into());
@@ -324,38 +346,39 @@ impl Ingress {
         node.admit_fm(source, &generation).map_err(err)?;
         if stopping
             && !matches!(
-                action,
-                "DeleteReplica"
-                    | "RemoveInstance"
-                    | "ReplicaUpReply"
-                    | "ServiceTypeNotificationReply"
-                    | "ServiceTypeEnabledReply"
-                    | "ServiceTypeDisabledReply"
-                    | "ReplicaEndpointUpdatedReply"
+                incoming,
+                wire::FmIncoming::DeleteReplica(_)
+                    | wire::FmIncoming::RemoveInstance(_)
+                    | wire::FmIncoming::ReplicaUpReply(_)
+                    | wire::FmIncoming::ServiceTypeNotificationReply(_)
+                    | wire::FmIncoming::ServiceTypeEnabledReply(_)
+                    | wire::FmIncoming::ServiceTypeDisabledReply(_)
+                    | wire::FmIncoming::ReplicaEndpointUpdatedReply(_)
             )
         {
             return Err("new lifecycle intent is not admitted during shutdown".into());
         }
         let mut acknowledgement = None;
         let result = match incoming.clone() {
-            wire::FmIncoming::ServiceTypeStatusReply { enabled, payload } => {
+            wire::FmIncoming::ServiceTypeEnabledReply(payload)
+            | wire::FmIncoming::ServiceTypeDisabledReply(payload) => {
                 let (body, generation) = payload.into_parts()?;
                 node.fm_work(FmWork::TypeStatusReply(
-                    enabled,
+                    matches!(incoming, wire::FmIncoming::ServiceTypeEnabledReply(_)),
                     body,
                     source.clone(),
                     generation,
                 ))
             }
-            wire::FmIncoming::NodeActivate(payload) => {
+            wire::FmIncoming::NodeActivateRequest(payload) => {
                 let (body, generation) = payload.into_parts()?;
                 node.fm_work(FmWork::NodeActivate(body, source.clone(), generation))
             }
-            wire::FmIncoming::NodeDeactivate(payload) => {
+            wire::FmIncoming::NodeDeactivateRequest(payload) => {
                 let (body, generation) = payload.into_parts()?;
                 node.fm_work(FmWork::NodeDeactivate(body, source.clone(), generation))
             }
-            wire::FmIncoming::NodeUpdateService(payload) => {
+            wire::FmIncoming::NodeUpdateServiceRequest(payload) => {
                 let (body, generation) = payload.into_parts()?;
                 node.fm_work(FmWork::NodeUpdateService(
                     Box::new(body),
@@ -390,7 +413,7 @@ impl Ingress {
                 let (body, generation) = payload.into_parts()?;
                 node.endpoint_reply_from_fm(body, source, &generation)
             }
-            wire::FmIncoming::ReplicaControl { removing, payload } => {
+            wire::FmIncoming::AddReplica(payload) | wire::FmIncoming::RemoveReplica(payload) => {
                 let (body, generation) = payload.into_parts()?;
                 self.description(&body.unit, &body.service)?;
                 let peer = self
@@ -400,7 +423,7 @@ impl Ingress {
                     .filter(|_| self.coordinating || self.profile.mesh_peers())
                     .ok_or("replica control requires the original coordinating Primary")?;
                 self.idle_target(&body.unit.id, &body.replica, peer)?;
-                if removing {
+                if matches!(incoming, wire::FmIncoming::RemoveReplica(_)) {
                     node.remove_replica_from_fm(body, source, &generation)
                 } else {
                     node.add_replica_from_fm(body, source, &generation)
@@ -459,8 +482,8 @@ impl Ingress {
             }
         };
         match result {
-            Ok(id) => Ok(Admission::Submitted(acknowledgement.map(|ack| (id, ack)))),
-            Err(Error::Capacity) => Ok(Admission::Retained),
+            Ok(id) => Ok(Some((id, acknowledgement))),
+            Err(Error::Capacity) => Ok(None),
             Err(error) => Err(format!("{action}: {}", err(error))),
         }
     }
@@ -506,8 +529,11 @@ impl Ingress {
             .ok_or("unbound peer ingress")?;
         if stopping
             && !matches!(
-                action,
-                "CreateReplicaReply" | "GetLSNReply" | "DeactivateReply" | "ActivateReply"
+                incoming,
+                wire::PeerIncoming::CreateReplicaReply(_)
+                    | wire::PeerIncoming::GetLsnReply(_)
+                    | wire::PeerIncoming::DeactivateReply(_)
+                    | wire::PeerIncoming::ActivateReply(_)
             )
         {
             return Err("new peer lifecycle intent is not admitted during shutdown".into());
@@ -593,7 +619,9 @@ impl Ingress {
         match result {
             Ok(id) => Ok(Some(id)),
             Err(Error::Capacity) => Ok(None),
-            Err(Error::Busy) if action == "CreateReplica" => Ok(None),
+            Err(Error::Busy) if matches!(incoming, wire::PeerIncoming::CreateReplica(_)) => {
+                Ok(None)
+            }
             Err(error) => Err(format!("{action}: {}", err(error))),
         }
     }
@@ -652,28 +680,28 @@ impl Ingress {
         incoming: &mut wire::Incoming,
     ) -> Result<Option<Admission>> {
         link.ra_owner(executor)?;
-        match incoming.action()?.as_str() {
-            "GenerationProposal" => {
-                incoming
-                    .reply
-                    .take()
-                    .ok_or("GenerationProposal missing consuming request context")?
-                    .generation_proposal(link, |header| {
-                        executor
-                            .process_generation_proposal(link.remote(), &header)
-                            .map_err(err)
-                    })
-                    .await?;
-            }
-            "GenerationUpdate" => match Self::generation_update(executor, link, incoming)? {
+        if incoming.bootstrap_method() == Some(wire::BootstrapMethod::GenerationProposal) {
+            incoming
+                .reply
+                .take()
+                .ok_or("GenerationProposal missing consuming request context")?
+                .generation_proposal(link, |header| {
+                    executor
+                        .process_generation_proposal(link.remote(), &header)
+                        .map_err(err)
+                })
+                .await?;
+        } else if incoming.is_generation_update() {
+            match Self::generation_update(executor, link, incoming)? {
                 Update::Retained => return Ok(Some(Admission::Retained)),
                 Update::Reject(proposed) => {
                     let mut client = wire::FmClient::new(link)?;
                     client.generation_update_reject(&proposed).await?;
                 }
                 Update::Accepted => {}
-            },
-            _ => return Ok(None),
+            }
+        } else {
+            return Ok(None);
         }
         Ok(Some(Admission::Submitted(None)))
     }

@@ -4960,6 +4960,11 @@ async fn fm_deletes_never_created_idle_before_peer_binding_and_publishes_separat
         until(&mut cluster, |cluster| cluster.status()["peer_idle"]["source"]["replica"].is_object()).await;
         assert!(cluster.delete_idle_replica_via_fm().await.is_err());
         cluster.remove_idle_replica_via_fm().await?;
+        // FM output can progress without the peer link. Withhold acceptance
+        // so the destination's absence proof cannot stand in for removal.
+        let removed = hold_peer_loss_frame(&mut cluster, 0, "RemoveReplicaReply", Duration::from_secs(12)).await?;
+        let (removed, owner) = decode_remove_replica_reply(&removed).map_err(err)?;
+        assert_eq!(owner, Owner::Fm);
         assert_eq!(cluster.delete_idle_replica_via_fm().await?["state"], "pending");
         until(&mut cluster, |cluster| cluster.ledger.idle_deletion_status()["complete"] == true
             && cluster.status()["peer_idle"]["target"]["open_token"] == 0).await;
@@ -4974,6 +4979,8 @@ async fn fm_deletes_never_created_idle_before_peer_binding_and_publishes_separat
         assert_eq!(before["nodes"][1]["retained_work"]["app_observation"]["provider_acquisitions"], 0);
         assert!(!cluster.children[1].launch.directory.join("retirement.json").exists());
         assert!(cluster.children[1].launch.directory.join("absence.json").exists());
+        cluster.ledger.idle_removal_reply(0, removed)?;
+        assert_eq!(cluster.ledger.idle_deletion_status()["pending_remove"], false);
         let address = cluster.children[1].metadata.as_ref().and_then(|metadata| metadata.peer_address)
             .ok_or("missing original target peer listener")?;
         let child = &cluster.manager.children[0];
@@ -7040,6 +7047,11 @@ async fn controlled_node_completed_build_replays_to_successor_without_another_co
 }
 
 #[tokio::test]
+async fn controlled_node_build_and_shutdown_progress_under_fm_pressure() {
+    controlled_node_case(node::report_tests::controlled::Interruption::FmPressure).await;
+}
+
+#[tokio::test]
 async fn controlled_node_refuses_takeover_during_copy_and_with_a_late_build_reply() {
     controlled_node_case(node::report_tests::controlled::Interruption::Copy).await;
 }
@@ -7069,20 +7081,90 @@ async fn controlled_node_replaces_lost_host_without_terminal_fence() {
     controlled_node_case(node::report_tests::controlled::Interruption::Replacement).await;
 }
 
+use node::report_tests::controlled::logical::{self, Loss};
+
+#[tokio::test]
+async fn logical_node_copy_finishes_after_fm_join() {
+    logical_case(Loss::Copy).await;
+}
+
+#[tokio::test]
+async fn logical_node_unsent_build_before_fm_join() {
+    logical_case(Loss::Unsent).await;
+}
+
+#[tokio::test]
+async fn logical_node_rejects_unproven_replay() {
+    use logical::Refusal::*;
+    for reason in [ChangedInstance, Duplicate, Revoked, Ambiguous] {
+        logical_case(Loss::Refuse(reason)).await;
+    }
+}
+
+#[tokio::test]
+async fn logical_node_late_end() {
+    for loss in [Loss::Admission, Loss::Retirement, Loss::Promotion] {
+        logical_case(loss).await;
+    }
+}
+
+#[tokio::test]
+async fn logical_node_interrupted_transfer() {
+    use fube_node::control::dispatch::ActionKind;
+    for kind in [ActionKind::GetLsnReply, ActionKind::ActivateReply] {
+        for reverse in [false, true] {
+            logical_case(Loss::Peer(kind, reverse)).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn logical_node_interrupted_failover() {
+    use fube_node::control::dispatch::ActionKind;
+    for kind in [ActionKind::GetLsnReply, ActionKind::DeactivateReply, ActionKind::ActivateReply] {
+        for reverse in [false, true] {
+            let fixture = Fixture::new("logical-failover");
+            let mut config = fixture.config();
+            config.profile = ServiceProfile::StatefulThree;
+            config.app = support::binary("hosting-local-app", "FUBE_CLUSTER_STATEFUL_APP");
+            let mut cluster = Cluster::new(config).unwrap();
+            cluster.prepare().unwrap();
+            let launches = std::array::from_fn(|i| cluster.ledger.placements[i].launch.clone());
+            let loss = Loss::Peer(kind, reverse);
+            let result = logical::run_three(&launches, loss).await;
+            assert_eq!(cluster.shutdown().await["clean"], true);
+            result.unwrap_or_else(|e| panic!("{loss:?}: {e}"));
+        }
+    }
+}
+
+async fn logical_case(loss: Loss) {
+    let fixture = Fixture::new("logical-node");
+    let (mut cluster, launches) = controlled_launches(&fixture);
+    let result = logical::run(&launches, loss).await;
+    assert_eq!(cluster.shutdown().await["clean"], true);
+    result.unwrap_or_else(|e| panic!("{loss:?}: {e}"));
+}
+
 async fn controlled_node_case(interruption: node::report_tests::controlled::Interruption) {
     let fixture = Fixture::new("controlled-node");
+    let (mut cluster, launches) = controlled_launches(&fixture);
+    let result = node::report_tests::controlled::run(&launches, interruption).await;
+    assert_eq!(cluster.shutdown().await["clean"], true);
+    result.unwrap();
+}
+
+fn controlled_launches(fixture: &Fixture) -> (Cluster, [Launch; 2]) {
     let mut config = fixture.config();
     config.profile = ServiceProfile::StatefulPeerIdle;
     config.app = support::binary("hosting-local-app", "FUBE_CLUSTER_STATEFUL_APP");
-    let mut cluster = Cluster::new(config).unwrap();
+    let cluster = Cluster::new(config).unwrap();
     cluster.prepare().unwrap();
     let launches = [
         cluster.ledger.placements[0].launch.clone(),
         cluster.ledger.placements[1].launch.clone(),
     ];
-    let result = node::report_tests::controlled::run(&launches, interruption).await;
-    assert_eq!(cluster.shutdown().await["clean"], true);
-    result.unwrap();
+    (cluster, launches)
 }
 
 #[tokio::test]

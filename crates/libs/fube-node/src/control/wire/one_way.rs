@@ -1,10 +1,17 @@
 //! Original-Link sends and original-invocation typed handoffs, not domain completion.
 use super::{
-    bootstrap::decode_body, bounded, deadline, err, fm_intake, fm_server::FmReport,
-    outbound_headers, peer_intake, session::OneWaySlot, Headers, Link, Message, Properties, Result,
-    Role, LIMIT,
+    bootstrap::decode_body,
+    bounded,
+    contract::{self, DEPRECATED_REPLY, GENERATION_UPDATE, SERVICE_BUSY},
+    deadline, err, fm_intake,
+    fm_server::FmReport,
+    outbound_headers, peer_intake,
+    session::OneWaySlot,
+    Headers, Link, Message, Properties, Result, Role, LIMIT,
 };
-use fube_ra::protocol::{FailoverUnitReply, GenerationHeader, GenerationUpdate};
+use fube_ra::protocol::{
+    FailoverUnitReply, GenerationHeader, GenerationUpdate, NodeInstance, RA_ACTOR,
+};
 use furpc::{
     header, ActorId, CodecError, DecodeBuf, Decoder, Error, FubstEncoder, HeaderRecord,
     OneWayClient, PeerSendService, Request,
@@ -110,6 +117,35 @@ impl Sender {
         self.client.get_mut().called
     }
 
+    pub(super) async fn send_peer<T: Serialize + Sync>(
+        &mut self,
+        target: &NodeInstance,
+        body: &T,
+        route: contract::Route,
+        generation: &GenerationHeader,
+    ) -> Result<()> {
+        // DoReconfiguration is valid on both FM and peer links. The action
+        // alone cannot establish that this is a peer swap continuation.
+        self.client.get_mut().called = false;
+        if self.link.session.role() != Role::Peer
+            || self.link.kind != super::LinkKind::Peer
+            || self.link.remote() != target
+            || generation.for_fm_replica
+        {
+            return Err(
+                "peer send requires the original peer binding and generation domain".into(),
+            );
+        }
+        self.send(request(
+            body,
+            route.action,
+            RA_ACTOR,
+            route.high_priority,
+            Some(generation),
+        )?)
+        .await
+    }
+
     pub(super) async fn send<T: Serialize + Send>(&mut self, request: Request<T>) -> Result<()> {
         self.send_with(request, FubstEncoder::<T>::default()).await
     }
@@ -202,6 +238,7 @@ pub(super) fn decode_message<T>(message: &Message, decode: Decode<T>) -> Result<
 #[derive(Clone)]
 pub(in crate::control) enum Call {
     Operation(Box<super::operations::Operation>),
+    ServiceBusy(GenerationHeader),
     ManagerReport(Box<super::ManagerReport>),
     Fm(fm_intake::Incoming),
     Report(FmReport),
@@ -222,20 +259,25 @@ fn node(headers: &Headers, src: &mut DecodeBuf<'_>) -> std::result::Result<Call,
         .map_err(CodecError::invalid_payload)?
         .action;
     match action.as_str() {
-        "NodeUpgradeRequest"
-        | "CancelApplicationUpgradeRequest"
-        | "NodeFabricUpgradeRequest"
-        | "CancelFabricUpgradeRequest"
-        | "PartitionNotificationReply"
-        | "ServiceBusy" => super::operations::operation(headers, src, &action)
-            .map(|op| Call::Operation(Box::new(op))),
-        "GenerationUpdate" => peer_intake::Payload::decode_parts(headers, src, "GenerationUpdate")
-            .map(Call::GenerationUpdate),
-        "ChangeConfigurationReply" => {
-            peer_intake::Payload::decode_parts(headers, src, "ChangeConfigurationReply")
+        action if action == SERVICE_BUSY.action => {
+            let header = super::operations::generation(headers)?;
+            if !src.is_empty() {
+                return Err(CodecError::invalid_payload("ServiceBusy must be bodyless"));
+            }
+            Ok(Call::ServiceBusy(header))
+        }
+        action if action == GENERATION_UPDATE.action => {
+            peer_intake::Payload::decode_parts(headers, src, GENERATION_UPDATE.action)
+                .map(Call::GenerationUpdate)
+        }
+        action if action == DEPRECATED_REPLY.action => {
+            peer_intake::Payload::decode_parts(headers, src, DEPRECATED_REPLY.action)
                 .map(Call::Deprecated)
         }
-        _ => fm_intake::Incoming::decode_parts(headers, src).map(|(_, call)| Call::Fm(call)),
+        action if contract::manager_command(action) => {
+            super::operations::command(action, headers, src).map(|op| Call::Operation(Box::new(op)))
+        }
+        _ => fm_intake::Incoming::decode_action(&action, headers, src).map(Call::Fm),
     }
 }
 
@@ -244,7 +286,7 @@ fn master_node(
     src: &mut DecodeBuf<'_>,
 ) -> std::result::Result<Call, CodecError> {
     let props = Properties::from_headers(headers).map_err(CodecError::invalid_payload)?;
-    if props.action != "GenerationUpdate" {
+    if props.action != GENERATION_UPDATE.action {
         return node(headers, src);
     }
     if !src.is_empty() {
@@ -259,24 +301,6 @@ fn master_node(
 
 fn peer(headers: &Headers, src: &mut DecodeBuf<'_>) -> std::result::Result<Call, CodecError> {
     peer_intake::Incoming::decode_parts(headers, src).map(|(_, call)| Call::Peer(call))
-}
-
-fn fm(headers: &Headers, src: &mut DecodeBuf<'_>) -> std::result::Result<Call, CodecError> {
-    let action = Properties::from_headers(headers)
-        .map_err(CodecError::invalid_payload)?
-        .action;
-    if matches!(
-        action.as_str(),
-        "NodeUpgradeReply"
-            | "CancelApplicationUpgradeReply"
-            | "NodeFabricUpgradeReply"
-            | "CancelFabricUpgradeReply"
-            | "PartitionNotification"
-    ) {
-        return super::operations::report(headers, src, &action)
-            .map(|op| Call::ManagerReport(Box::new(op)));
-    }
-    FmReport::decode_parts(headers, src).map(Call::Report)
 }
 
 struct Capture(Option<oneshot::Sender<Prepared>>);
@@ -336,7 +360,7 @@ impl OneWaySlot {
                 Role::Node => node,
                 Role::NodeToFmm => master_node,
                 Role::Peer => peer,
-                Role::Fm | Role::Fmm => fm,
+                Role::Fm | Role::Fmm => super::fm_server::decode,
             };
             let decoder = IntakeDecoder {
                 headers: self.request.headers().clone(),
@@ -373,76 +397,28 @@ pub(super) fn discard(
     headers: &Headers,
     src: &mut DecodeBuf<'_>,
 ) -> std::result::Result<(), CodecError> {
-    use fube_ra::protocol::*;
     let action = Properties::from_headers(headers)
         .map_err(CodecError::invalid_payload)?
         .action;
-    macro_rules! body {
-        ($ty:ty) => {
-            decode_body::<$ty>(src, 4 * LIMIT).map(drop)
-        };
+    if action != GENERATION_UPDATE.action {
+        return contract::check_body(&action, src);
     }
-    match action.as_str() {
-        "GetLSN" => body!(GetLsn),
-        "GetLSNReply" => body!(GetLsnReply),
-        "ReplicaEndpointUpdated"
-        | "AddInstance"
-        | "AddPrimary"
-        | "AddReplica"
-        | "RemoveReplica" => body!(AddInstance),
-        "ReplicaEndpointUpdatedReply"
-        | "AddInstanceReply"
-        | "AddPrimaryReply"
-        | "AddReplicaReply"
-        | "RemoveReplicaReply"
-        | "RemoveInstanceReply"
-        | "DeleteReplicaReply"
-        | "CreateReplicaReply" => body!(AddInstanceReply),
-        "DoReconfiguration" => body!(DoReconfiguration),
-        "DoReconfigurationReply" => body!(ConfigurationReply),
-        "ChangeConfiguration" | "DatalossReport" => body!(Configuration),
-        "ChangeConfigurationReply" => body!(FailoverUnitReply),
-        "Activate" => body!(Activate),
-        "ActivateReply" => body!(ActivateReply),
-        "Deactivate" => body!(Deactivate),
-        "DeactivateReply" => body!(DeactivateReply),
-        "GenerationProposal" | "LFUMUploadReply" if src.is_empty() => Ok(()),
-        "GenerationProposal" => Err(CodecError::invalid_payload(
-            "GenerationProposal must be bodyless",
+    // RebuildContext sends an epoch only from FM. Preserve body-first errors.
+    let empty = src.is_empty();
+    if !empty {
+        contract::check_body(&action, src)?;
+    }
+    match (
+        empty,
+        super::operations::generation(headers)?.for_fm_replica,
+    ) {
+        (true, false) => Err(CodecError::invalid_payload(
+            "FM GenerationUpdate requires an epoch",
         )),
-        "LFUMUploadReply" => Err(CodecError::invalid_payload(
-            "LFUMUploadReply must be bodyless",
-        )),
-        "LFUMUpload" => body!(LfumUpload),
-        "GenerationProposalReply" => body!(GenerationProposalReply),
-        "GenerationUpdate" => body!(GenerationUpdate),
-        "GenerationUpdateReject" => body!(GenerationNumber),
-        "NodeUp" => body!(NodeUp),
-        "NodeUpAck" => body!(NodeUpAck),
-        "NodeUpgradeRequest" | "CancelApplicationUpgradeRequest" => body!(UpgradeDescription),
-        "NodeUpgradeReply" | "CancelApplicationUpgradeReply" => body!(NodeUpgradeReply),
-        "NodeFabricUpgradeRequest" | "CancelFabricUpgradeRequest" => {
-            body!(FabricUpgradeSpecification)
-        }
-        "NodeFabricUpgradeReply" | "CancelFabricUpgradeReply" => body!(NodeFabricUpgradeReply),
-        "PartitionNotification" => body!(PartitionNotification),
-        "PartitionNotificationReply" => body!(ServiceTypeUpdateReply),
-        "ServiceBusy" if src.is_empty() => Ok(()),
-        "CreateReplica" => body!(CreateReplica),
-        "RemoveInstance" | "DeleteReplica" => body!(RemoveInstance),
-        "ReplicaUp" | "ReplicaUpReply" => body!(ReplicaUp),
-        "ServiceTypeNotification" | "ServiceTypeNotificationReply" => {
-            body!(ServiceTypeNotification)
-        }
-        "NodeActivateRequest" | "NodeDeactivateRequest" => body!(NodeActivationRequest),
-        "NodeActivateReply" | "NodeDeactivateReply" => body!(NodeActivationReply),
-        "NodeUpdateServiceRequest" => body!(NodeUpdateServiceRequest),
-        "NodeUpdateServiceReply" => body!(NodeUpdateServiceReply),
-        "ServiceTypeEnabled" | "ServiceTypeDisabled" => body!(ServiceTypeUpdate),
-        "ServiceTypeEnabledReply" | "ServiceTypeDisabledReply" => body!(ServiceTypeUpdateReply),
-        _ => Err(CodecError::invalid_payload(
-            "unsupported native action retained at boundary",
-        )),
+        (false, true) => Err(CodecError::invalid_payload(Error::Protocol(
+            "FMM generation control is not supported",
+        ))),
+        _ => Ok(()),
     }
 }
 

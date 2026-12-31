@@ -1,0 +1,499 @@
+//! Opt-in ordinary FM routing. Only a fresh attachment can select this profile.
+use super::*;
+use std::net::SocketAddr;
+
+mod replay;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RoutePhase {
+    Active,
+    Disconnected,
+    Connecting,
+    Negotiating,
+    Uploading,
+    Reconciling,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum RouteEvent {
+    Control(ControlEvent),
+    Connected(BindingId),
+    /// The frame is owned, not necessarily applied. `drive` retries backpressure.
+    Received(BindingId),
+    /// A completed dial was no longer authorized. Await `ControlEvent::Closed`.
+    Fenced(BindingId),
+}
+
+type Io<T> = Pin<Box<dyn Future<Output = Result<T>> + Send>>;
+
+struct Dial {
+    id: BindingId,
+    target: ra::FmSession,
+    connect: Io<Link>,
+    started: bool,
+    revoked: bool,
+}
+
+/// The host grants a route, not a replacement Node or permission to resend.
+/// FM reads, including a single backpressured input, stay with this owner.
+pub struct LogicalNode {
+    pub(super) inner: ControlledNode,
+    phase: RoutePhase,
+    dial: Option<Dial>,
+    until: Option<Instant>,
+    read: Option<Io<Incoming>>,
+    retained: Option<Box<Incoming>>,
+    active_generation: GenerationNumber,
+    recovery_peers: Vec<BindingId>,
+    replay: Option<replay::Replay>,
+}
+
+impl LogicalNode {
+    pub fn new(
+        node: Node,
+        ingress: Ingress,
+        description: NodeDescription,
+        fm: Link,
+    ) -> std::result::Result<(Self, BindingId), AttachError> {
+        let (inner, id) = ControlledNode::new(node, ingress, description, &fm)?;
+        Ok((
+            Self {
+                active_generation: inner.fm_session().generation,
+                recovery_peers: vec![],
+                replay: None,
+                inner,
+                phase: RoutePhase::Active,
+                dial: None,
+                until: None,
+                read: None,
+                retained: None,
+            },
+            id,
+        ))
+    }
+
+    pub fn control(&self) -> &ControlledNode {
+        &self.inner
+    }
+
+    /// The shared dispatch snapshot alone does not account for route acquisition.
+    pub fn pending(&self) -> PendingWork {
+        let mut work = self.inner.pending();
+        work.drained &=
+            self.phase == RoutePhase::Active && self.inner.fm.live() && self.retained.is_none();
+        work
+    }
+
+    pub fn route(&self) -> (BindingId, RoutePhase) {
+        (
+            self.dial.as_ref().map_or(self.inner.fm.id, |d| d.id),
+            self.phase,
+        )
+    }
+
+    fn check_target(&self, target: &ra::FmSession) -> Result<()> {
+        let node = &self.inner.node;
+        let current = node.fm_session();
+        if target.source.instance == 0
+            || target.source.id == [0; 16]
+            || target.source.id == self.inner.ingress.local.node.id
+            || self
+                .inner
+                .ingress
+                .peers
+                .iter()
+                .any(|p| p.node.id == target.source.id)
+            || target
+                .generation
+                .older_than(&node.generation_state().proposed)
+            || (target != &current && !current.generation.older_than(&target.generation))
+            || (node.pending_lfum_uploads() != 0 && target != &current)
+        {
+            return Err("stale or conflicting FM route".into());
+        }
+        node.check_candidate(target).map_err(err)
+    }
+
+    /// Start one bounded dial. The returned lifetime is also the revocation key.
+    pub fn grant_fm(
+        &mut self,
+        previous: BindingId,
+        target: ra::FmSession,
+        address: SocketAddr,
+        until: Instant,
+    ) -> Result<BindingId> {
+        if self.phase != RoutePhase::Disconnected
+            || self.inner.fm.id != previous
+            || !self.inner.fm.closed()
+            || self.inner.fm_uncertain()
+            || self
+                .inner
+                .delivery
+                .as_ref()
+                .is_some_and(|d| d.binding == previous)
+            || self.inner.shutdown.is_some()
+            || until <= Instant::now()
+        {
+            return Err("FM route requires a joined predecessor and settled attempts".into());
+        }
+        wire::endpoint(address)?;
+        self.check_target(&target)?;
+        let local = self.inner.ingress.local.node.clone();
+        let remote = target.source.clone();
+        let header = GenerationHeader {
+            number: target.generation.clone(),
+            for_fm_replica: false,
+        };
+        let id = BindingId::fresh();
+        self.dial = Some(Dial {
+            id,
+            target,
+            started: false,
+            revoked: false,
+            connect: Box::pin(async move {
+                let session = wire::connect(address, Role::Node, until).await?;
+                Link::new(session, local, remote, header)
+            }),
+        });
+        self.until = Some(until);
+        self.phase = RoutePhase::Connecting;
+        Ok(id)
+    }
+
+    pub fn revoke_fm(&mut self, expected: BindingId, until: Instant) -> Result<()> {
+        if expected != self.route().0 || self.phase == RoutePhase::Disconnected {
+            return Err("wrong or retired logical FM lifetime".into());
+        }
+        if let Some(dial) = &mut self.dial {
+            if dial.started {
+                // Establishment owns its driver. Join a late success, never install it.
+                dial.revoked = true;
+                return Ok(());
+            }
+            self.dial = None;
+        } else {
+            self.inner.fm.retire(until)?;
+        }
+        if self.phase == RoutePhase::Active {
+            self.recovery_peers = self
+                .inner
+                .peers
+                .iter()
+                .filter(|p| p.live())
+                .map(|p| p.id)
+                .collect();
+        }
+        self.replay = None;
+        self.inner.handover = Handover::LogicalPaused;
+        self.phase = RoutePhase::Disconnected;
+        self.until = None;
+        self.read = None;
+        self.retained = None;
+        Ok(())
+    }
+
+    fn connected(&mut self, result: Result<Link>) -> Result<RouteEvent> {
+        let dial = self.dial.take().expect("owned FM dial");
+        self.phase = RoutePhase::Disconnected;
+        let link = result.inspect_err(|_| self.until = None)?;
+        self.inner.fm = Binding::with_id(dial.id, link);
+        self.phase = RoutePhase::Negotiating;
+        if dial.revoked
+            || self.inner.shutdown.is_some()
+            || self.until.is_some_and(|end| Instant::now() >= end)
+            || !self.inner.fm.live()
+            || self.check_target(&dial.target).is_err()
+        {
+            self.revoke_fm(dial.id, wire::deadline())?;
+            return Ok(RouteEvent::Fenced(dial.id));
+        }
+        self.inner.ingress.fm = dial.target.source;
+        if self.inner.node.pending_lfum_uploads() != 0 {
+            self.phase = RoutePhase::Uploading;
+        }
+        Ok(RouteEvent::Connected(dial.id))
+    }
+
+    fn session(&self) -> ra::FmSession {
+        ra::FmSession {
+            source: self.inner.fm.link.remote().clone(),
+            generation: self.inner.fm.link.generation().number,
+        }
+    }
+
+    fn check_route(&self) -> Result<()> {
+        if matches!(
+            self.phase,
+            RoutePhase::Disconnected | RoutePhase::Connecting
+        ) {
+            return Ok(());
+        }
+        if !self.inner.fm.live() || self.until.is_some_and(|end| Instant::now() >= end) {
+            return Err("logical FM link closed or recovery deadline expired".into());
+        }
+        let session = self.session();
+        if self.phase == RoutePhase::Negotiating {
+            return self.check_target(&session);
+        }
+        if self.inner.fm_session() != session {
+            return Err("logical FM session is no longer current".into());
+        }
+        if self.phase == RoutePhase::Uploading {
+            return self.check_target(&session);
+        }
+        self.inner
+            .node
+            .admit_fm(
+                self.inner.fm.link.remote(),
+                &self.inner.fm.link.generation(),
+            )
+            .map_err(err)
+    }
+
+    fn admit(&mut self, frame: Incoming) -> Result<()> {
+        let link = &self.inner.fm.link;
+        let proposal = frame.bootstrap_method() == Some(wire::BootstrapMethod::GenerationProposal);
+        let update = frame.is_generation_update();
+        if proposal || update {
+            if self.phase != RoutePhase::Negotiating {
+                return Err("generation exchange outside logical FM negotiation".into());
+            }
+            if update {
+                let (header, duplicate) = wire::fm_generation(&frame.prepared_on(link)?.headers)?;
+                if duplicate || header != link.generation() {
+                    return Err("generation update outside logical FM grant".into());
+                }
+                // Do not freeze an incomplete copy or a private transition.
+                if !self.inventory_ready() {
+                    self.retained = Some(Box::new(frame));
+                    return Ok(());
+                }
+            }
+        } else {
+            if self.phase == RoutePhase::Reconciling {
+                return self.admit_replay(frame);
+            }
+            if self.phase != RoutePhase::Active {
+                return Err("ordinary FM input before logical activation".into());
+            }
+            let prepared = frame.prepared_on(link)?;
+            if !matches!(prepared.call, wire::OneWayCall::ServiceBusy(_)) {
+                let (header, duplicate) = wire::fm_generation(&prepared.headers)?;
+                if duplicate || header != link.generation() {
+                    return Err("control outside logical FM grant".into());
+                }
+            }
+        }
+        match self.inner.admit_fm(self.inner.fm.id, frame)? {
+            Admission::Retained(frame) => self.retained = Some(frame),
+            Admission::Accepted if update && self.inner.node.pending_lfum_uploads() != 0 => {
+                self.phase = RoutePhase::Uploading;
+            }
+            Admission::Accepted => {}
+        }
+        Ok(())
+    }
+
+    fn retired_secondary(&self) -> bool {
+        let snapshot = self.inner.snapshot();
+        !snapshot.fenced
+            && snapshot.committed.is_some_and(|s| {
+                s.phase == ra::Phase::Closed
+                    && !s.fm_primary
+                    && !s.body.service.persisted
+                    && s.local_deleted
+                    && s.fm_stage == ra::FmStage::None
+                    && s.body.replica.current_role == NativeReplicaRole::None
+                    && s.body.replica.state == NativeReplicaState::Dropped
+                    && s.peer_creation
+                        .as_ref()
+                        .is_some_and(|p| p.close_completed && !p.host_down)
+                    && s.reconfiguration.as_ref().is_some_and(|c| {
+                        c.stage == ra::ConfigurationStage::Retiring
+                            && c.error == 0
+                            && c.request.unit.target == 1
+                            && c.request.unit == s.body.unit
+                    })
+            })
+    }
+
+    /// Check every participant before sending any GenerationUpdate. A local
+    /// drain alone cannot prove that a remote peer has finished its phase.
+    pub fn inventory_ready(&self) -> bool {
+        self.inner.shutdown.is_none()
+            && self.inner.node.execution_quiescent()
+            && self.inner.node.control_receipts() == (0, 0)
+            && self.inner.core.peer_commands().is_empty()
+            && self.inner.core.peer_replies().is_empty()
+            && self.inner.peer_command_error().is_none()
+            && self.inner.delivery.is_none()
+            && self.inner.bindings().all(|b| b.uncertain.is_none())
+            && (self.retired_secondary() || matches!(self.inner.continuation(), Ok(None)))
+    }
+
+    pub fn activate_fm(&mut self, expected: BindingId) -> Result<()> {
+        if self.phase != RoutePhase::Reconciling
+            || self.inner.fm.id != expected
+            || self.inner.shutdown.is_some()
+            || self.retained.is_some()
+            || !self.inventory_ready()
+            || !self.inner.negotiation_ready(&self.session())
+        {
+            return Err("logical FM reconciliation is incomplete".into());
+        }
+        if let Err(error) = self.check_route() {
+            return self.fence_error(error);
+        }
+        if self.replay.is_some() {
+            self.finish_replay()?;
+        } else if !self.inner.drained(false) {
+            return Err("logical FM reconciliation is incomplete".into());
+        }
+        self.active_generation = self.session().generation;
+        self.inner.handover = Handover::Active;
+        self.phase = RoutePhase::Active;
+        self.until = None;
+        Ok(())
+    }
+
+    fn fence_error<T>(&mut self, error: String) -> Result<T> {
+        if !matches!(
+            self.phase,
+            RoutePhase::Disconnected | RoutePhase::Connecting
+        ) {
+            self.revoke_fm(self.inner.fm.id, wire::deadline())?;
+        }
+        Err(error)
+    }
+
+    /// Progress local execution independently of discovery and connection waits.
+    pub fn drive(&mut self, now: Instant) -> Result<()> {
+        self.inner.drive()?;
+        self.inner.collect(now)?;
+        if let Err(error) = self.check_route() {
+            return self.fence_error(error);
+        }
+        if let Some(frame) = self.retained.take() {
+            if let Err(error) = self.admit(*frame) {
+                return self.fence_error(error);
+            }
+        }
+        self.inner.advance(now)
+    }
+
+    fn control_event(&mut self, event: ControlEvent) -> Result<RouteEvent> {
+        match event {
+            ControlEvent::Closed(id) if id == self.inner.fm.id => {
+                self.inner.proposal = None;
+                self.inner.responses.clear();
+                self.inner.uploads.fm_joined();
+            }
+            ControlEvent::WriteFailed { binding, .. }
+                if binding == self.inner.fm.id && self.phase != RoutePhase::Disconnected =>
+            {
+                self.revoke_fm(binding, wire::deadline())?;
+            }
+            ControlEvent::Upload(id)
+                if self.phase == RoutePhase::Uploading
+                    && self.inner.uploads.frozen_body(id).is_none()
+                    && self.inner.node.pending_lfum_uploads() == 0 =>
+            {
+                self.phase = RoutePhase::Reconciling;
+            }
+            _ => {}
+        }
+        Ok(RouteEvent::Control(event))
+    }
+
+    /// Cancelling the waiter does not cancel any owned transport operation.
+    pub async fn next_event(&mut self) -> Result<RouteEvent> {
+        if let Err(error) = self.check_route() {
+            return self.fence_error(error);
+        }
+        if let Some(dial) = self.dial.as_ref().filter(|dial| !dial.started) {
+            if self.until.is_some_and(|end| Instant::now() >= end) {
+                return self.connected(Err("FM dial expired".into()));
+            }
+            if let Err(error) = self.check_target(&dial.target) {
+                return self.connected(Err(error));
+            }
+        }
+        if !matches!(
+            self.phase,
+            RoutePhase::Disconnected | RoutePhase::Connecting
+        ) && self.retained.is_none()
+            && self.inner.proposal.is_none()
+            && self.read.is_none()
+        {
+            let link = self.inner.fm.link.clone();
+            self.read = Some(Box::pin(async move {
+                loop {
+                    if let Some(frame) = link.receive(wire::deadline()).await? {
+                        return Ok(frame);
+                    }
+                }
+            }));
+        }
+        tokio::select! {
+            biased;
+            result = async {
+                let dial = self.dial.as_mut().unwrap();
+                dial.started = true;
+                dial.connect.as_mut().await
+            }, if self.dial.is_some() => self.connected(result),
+            _ = async { tokio::time::sleep_until(self.until.unwrap()).await },
+                if self.until.is_some() && self.dial.is_none() => self.fence_error("FM recovery deadline expired".into()),
+            result = self.inner.next_event() => match result {
+                Ok(event) => self.control_event(event),
+                Err(error) => self.fence_error(error),
+            },
+            result = async { self.read.as_mut().unwrap().as_mut().await }, if self.read.is_some() => {
+                self.read = None;
+                match result.and_then(|frame| self.check_route().and_then(|_| self.admit(frame))) {
+                    Ok(()) => Ok(RouteEvent::Received(self.inner.fm.id)),
+                    Err(error) => self.fence_error(error),
+                }
+            }
+        }
+    }
+
+    pub fn register_peer(&mut self, peer: &NodeInstance, link: Link) -> Result<BindingId> {
+        self.inner.register_peer(peer, link)
+    }
+
+    pub fn retire_peer_link(&mut self, id: BindingId, until: Instant) -> Result<()> {
+        self.inner.retire_peer_link(id, until)
+    }
+
+    pub fn admit_peer(&mut self, id: BindingId, frame: Incoming) -> Result<Admission> {
+        self.inner.admit_peer(id, frame)
+    }
+
+    pub fn start_send(&mut self, id: ActionId, binding: BindingId, until: Instant) -> Result<()> {
+        self.inner.start_send(id, binding, until)
+    }
+
+    pub fn begin_shutdown(&mut self, until: Instant) -> Result<()> {
+        self.inner.begin_shutdown(until);
+        if !matches!(self.phase, RoutePhase::Active | RoutePhase::Disconnected) {
+            self.revoke_fm(self.route().0, until)?;
+        }
+        Ok(())
+    }
+
+    pub fn fence_failure(&mut self) {
+        self.inner.fence_failure();
+    }
+
+    pub fn close(&mut self, mode: ra::CloseMode) -> Result<u64> {
+        self.inner.close(mode)
+    }
+
+    pub fn terminate(&mut self) -> Result<bool> {
+        self.inner.terminate()
+    }
+
+    pub async fn try_close_executor(&mut self, budget: Duration) -> Result<bool> {
+        self.inner.try_close_executor(budget).await
+    }
+}

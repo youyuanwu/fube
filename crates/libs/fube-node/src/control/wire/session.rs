@@ -132,6 +132,7 @@ pub struct Incoming {
     pub message: Message,
     pub reply: Option<ResponseSlot>,
     pub source: Source,
+    route: &'static super::contract::Route,
     pub(super) one_way: Option<OneWaySlot>,
     pub(super) prepared: Option<super::one_way::Prepared>,
     pub(in crate::control) fm_check: Option<(
@@ -141,6 +142,19 @@ pub struct Incoming {
 }
 
 impl Incoming {
+    /// Original request identity, independent of the mutable raw message and reply slot.
+    pub fn bootstrap_method(&self) -> Option<super::BootstrapMethod> {
+        self.route.request
+    }
+
+    pub fn is_generation_update(&self) -> bool {
+        self.route.action == super::contract::GENERATION_UPDATE.action
+    }
+
+    pub(in crate::control) fn is_deprecated_reply(&self) -> bool {
+        self.route.action == super::contract::DEPRECATED_REPLY.action
+    }
+
     pub fn action(&self) -> super::Result<String> {
         match &self.prepared {
             Some(prepared) => Ok(prepared.action.clone()),
@@ -206,10 +220,19 @@ impl ResponseSlot {
         }
         bounded(&message)?;
         let props = super::Properties::new(&message)?;
-        match self.role {
-            Role::Fm | Role::Fmm => super::ack(&message, &props)?,
-            Role::Node | Role::NodeToFmm => super::proposal_ack(&message, &props)?,
-            Role::Peer => return Err(Error::Unsupported("peer RPC")),
+        if !self
+            .role
+            .routes()
+            .filter_map(|route| route.request)
+            .any(|method| method.accepts_reply(&props))
+        {
+            return Err(match self.role {
+                Role::Fm | Role::Fmm => Error::Protocol("unsupported bootstrap reply"),
+                Role::Node | Role::NodeToFmm => {
+                    Error::Protocol("unsupported generation proposal reply")
+                }
+                Role::Peer => Error::Unsupported("peer RPC"),
+            });
         }
         self.response
             .send(Ok(IngressResponse::Reply(message)))
@@ -236,14 +259,13 @@ impl Service<Request<Body>> for Ingress {
             .expect("furpc received context")
             .source()
             .clone();
-        let expects_reply = request.headers().effective().expects_reply;
         let mut builder = Message::builder().body(request.body().clone());
         for header in request.headers().records() {
             builder = builder.append_header(header.to_owned());
         }
         let result = builder.build().and_then(|message| {
-            inbound(self.role, &message)?;
-            let (response, one_way, receive) = if expects_reply {
+            let route = inbound(self.role, &message)?;
+            let (response, one_way, receive) = if route.request.is_some() {
                 let (tx, rx) = oneshot::channel();
                 (
                     Some(ResponseSlot {
@@ -269,6 +291,7 @@ impl Service<Request<Body>> for Ingress {
             self.tx
                 .try_send(Incoming {
                     message,
+                    route,
                     source,
                     reply: response,
                     one_way,
@@ -443,133 +466,33 @@ pub(super) async fn establish(
         state: state.clone(),
     };
     let (tx, incoming) = mpsc::channel(8);
-    let (actor, actions, requests): (_, &[&str], &[&str]) = match role {
-        Role::Fm => (
-            super::FM_ACTOR,
-            &[
-                "ReplicaUp",
-                "ServiceTypeNotification",
-                "AddInstanceReply",
-                "AddPrimaryReply",
-                "AddReplicaReply",
-                "DoReconfigurationReply",
-                "ChangeConfiguration",
-                "DatalossReport",
-                "ReplicaEndpointUpdated",
-                "RemoveReplicaReply",
-                "RemoveInstanceReply",
-                "DeleteReplicaReply",
-                "NodeActivateReply",
-                "NodeDeactivateReply",
-                "NodeUpdateServiceReply",
-                "ServiceTypeEnabled",
-                "ServiceTypeDisabled",
-                "ReportLoad",
-                "GenerationUpdateReject",
-                "NodeUpgradeReply",
-                "CancelApplicationUpgradeReply",
-                "NodeFabricUpgradeReply",
-                "CancelFabricUpgradeReply",
-                "PartitionNotification",
-            ],
-            &["NodeUp", "LFUMUpload"],
-        ),
-        Role::Fmm => (
-            super::FMM_ACTOR,
-            &[
-                "ReplicaUp",
-                "GenerationUpdateReject",
-                "DeleteReplicaReply",
-                "RemoveInstanceReply",
-            ],
-            &["NodeUp", "LFUMUpload"],
-        ),
-        Role::NodeToFmm => (
-            super::RA_ACTOR,
-            &["ReplicaUpReply", "GenerationUpdate", "ServiceBusy"],
-            &["GenerationProposal"],
-        ),
-        Role::Node => (
-            super::RA_ACTOR,
-            &[
-                "AddInstance",
-                "AddPrimary",
-                "AddReplica",
-                "DoReconfiguration",
-                "ChangeConfigurationReply",
-                "RemoveReplica",
-                "RemoveInstance",
-                "DeleteReplica",
-                "ReplicaUpReply",
-                "ServiceTypeNotificationReply",
-                "ReplicaEndpointUpdatedReply",
-                "NodeActivateRequest",
-                "NodeDeactivateRequest",
-                "NodeUpdateServiceRequest",
-                "ServiceTypeEnabledReply",
-                "ServiceTypeDisabledReply",
-                "GenerationUpdate",
-                "ServiceBusy",
-                "PartitionNotificationReply",
-                "NodeUpgradeRequest",
-                "CancelApplicationUpgradeRequest",
-                "NodeFabricUpgradeRequest",
-                "CancelFabricUpgradeRequest",
-            ],
-            &["GenerationProposal"],
-        ),
-        Role::Peer => (
-            super::RA_ACTOR,
-            &[
-                "CreateReplica",
-                "CreateReplicaReply",
-                "Activate",
-                "ActivateReply",
-                "Deactivate",
-                "DeactivateReply",
-                "GetLSN",
-                "GetLSNReply",
-                "DoReconfiguration",
-            ],
-            &[],
-        ),
-    };
-    let actor = ActorId::new(actor).map_err(super::err)?;
+    let actor = ActorId::new(role.receiver_actor()).map_err(super::err)?;
     let service = Ingress {
         tx,
         role,
         state: state.clone(),
     };
     let mut router = Router::new();
-    for action in actions {
-        router = router
-            .one_way(
+    for route in role.routes() {
+        let limits = IngressLimits {
+            max_body_bytes: super::LIMIT,
+        };
+        router = if route.request.is_some() {
+            router.request(
                 actor,
-                *action,
-                OneWayRouteOptions::new(
-                    |_, _| Ok(()),
-                    IngressLimits {
-                        max_body_bytes: super::LIMIT,
-                    },
-                ),
+                route.action,
+                RequestRouteOptions::new(RequestPolicy::new(|_, _| Ok(()), |_, _| Ok(())), limits),
                 service.clone(),
             )
-            .map_err(super::err)?;
-    }
-    for action in requests {
-        router = router
-            .request(
+        } else {
+            router.one_way(
                 actor,
-                *action,
-                RequestRouteOptions::new(
-                    RequestPolicy::new(|_, _| Ok(()), |_, _| Ok(())),
-                    IngressLimits {
-                        max_body_bytes: super::LIMIT,
-                    },
-                ),
+                route.action,
+                OneWayRouteOptions::new(|_, _| Ok(()), limits),
                 service.clone(),
             )
-            .map_err(super::err)?;
+        }
+        .map_err(super::err)?;
     }
     let service = router.into_service().map_err(super::err)?;
     let handlers = HandlerLimits {

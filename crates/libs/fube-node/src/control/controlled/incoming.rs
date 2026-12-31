@@ -5,9 +5,8 @@ use crate::control::{
     ingress::{self, Ingress},
     reject_deprecated,
 };
+use crate::local::SLOTS;
 use fube_ra::protocol::*;
-
-const SLOTS: usize = 32;
 
 fn matches_activation(config: &Configuration, source: &NodeInstance, body: &ActivateReply) -> bool {
     // The RA replies with the stable unit and roles, not the transition request.
@@ -31,18 +30,18 @@ impl ControlledNode {
             return Err("inactive FM binding".into());
         }
         let link = &self.fm.link;
-        let action = frame.action()?;
-        if action != "GenerationProposal" {
+        let proposal = frame.bootstrap_method() == Some(wire::BootstrapMethod::GenerationProposal);
+        if !proposal {
             frame.prepared_on(link)?;
         }
         if self.proposal.is_some() {
             return Ok(Admission::Retained(Box::new(frame)));
         }
-        if matches!(action.as_str(), "GenerationProposal" | "GenerationUpdate") {
+        if proposal || frame.is_generation_update() {
             if self.shutdown.is_some()
                 || !matches!(
                     self.handover,
-                    Handover::Active | Handover::Negotiating { .. }
+                    Handover::Active | Handover::Negotiating { .. } | Handover::LogicalPaused
                 )
             {
                 return Err("generation exchange outside active or negotiating binding".into());
@@ -50,7 +49,7 @@ impl ControlledNode {
             if self.responses.len() == SLOTS {
                 return Ok(Admission::Retained(Box::new(frame)));
             }
-            if action == "GenerationProposal" {
+            if proposal {
                 let slot = frame.reply.take().ok_or("missing proposal response slot")?;
                 let link = link.clone();
                 self.proposal = Some(Box::pin(async move { slot.prepare_proposal(&link).await }));
@@ -78,6 +77,16 @@ impl ControlledNode {
             return Ok(Admission::Accepted);
         }
         let stopping = self.shutdown.is_some();
+        let completion = matches!(
+            &frame.prepared_on(link)?.call,
+            wire::OneWayCall::Fm(
+                wire::FmIncoming::ReplicaUpReply(_)
+                    | wire::FmIncoming::ServiceTypeNotificationReply(_)
+                    | wire::FmIncoming::ServiceTypeEnabledReply(_)
+                    | wire::FmIncoming::ServiceTypeDisabledReply(_)
+                    | wire::FmIncoming::ReplicaEndpointUpdatedReply(_)
+            )
+        );
         match &self.handover {
             Handover::Negotiating {
                 target,
@@ -88,31 +97,28 @@ impl ControlledNode {
                     || *replayed
                     || !self.negotiation_ready(target)
                     || !self.drained(activation.is_some())
-                    || !self.exact_replay(&frame)?
+                    || !self.exact_replay(&frame, None)?
                 {
                     return Err("candidate requires a drained exact recovery replay".into());
                 }
             }
-            Handover::Draining(_)
-                if !self.handover.ordinary()
-                    || !matches!(
-                        action.as_str(),
-                        "ReplicaUpReply"
-                            | "ServiceTypeNotificationReply"
-                            | "ServiceTypeEnabledReply"
-                            | "ServiceTypeDisabledReply"
-                            | "ReplicaEndpointUpdatedReply"
-                    ) =>
-            {
+            Handover::Draining(_) if !self.handover.ordinary() || !completion => {
                 return Err("only completion traffic allowed during FM drain".into());
             }
-            Handover::Fenced { .. } | Handover::Prepared { .. } => return Err("fenced FM".into()),
+            Handover::Fenced { .. } | Handover::Prepared { .. } | Handover::LogicalPaused => {
+                return Err("fenced FM".into())
+            }
             _ => {}
         }
         if reject_deprecated(&self.node, &frame, &mut self.rejected)? {
             return Ok(Admission::Accepted);
         }
-        if self.core.acknowledgements().len() == SLOTS {
+        if self.core.acknowledgements().len() == SLOTS
+            || (!completion
+                && !stopping
+                && matches!(self.handover, Handover::Active)
+                && !self.core.ordinary_fm_room(&self.node))
+        {
             return Ok(Admission::Retained(Box::new(frame)));
         }
         match self
@@ -138,6 +144,8 @@ impl ControlledNode {
     ) -> Result<ControlEvent> {
         if !self.fm.live()
             || self.shutdown.is_some()
+            || (matches!(self.handover, Handover::LogicalPaused)
+                && header != self.fm.link.generation())
             || matches!(&self.handover,
             Handover::Negotiating {target, ..} if header.number != target.generation)
         {
@@ -151,7 +159,7 @@ impl ControlledNode {
         Ok(ControlEvent::ProposalApplied)
     }
 
-    fn exact_replay(&self, frame: &Incoming) -> Result<bool> {
+    pub(super) fn exact_replay(&self, frame: &Incoming, held: Option<&ra::Effect>) -> Result<bool> {
         let snapshot = self.snapshot();
         let Some(state) = snapshot.committed else {
             return Ok(false);
@@ -163,10 +171,7 @@ impl ControlledNode {
             return Ok(false);
         };
         match call.clone() {
-            wire::FmIncoming::ReplicaControl {
-                removing: false,
-                payload,
-            } if self.handover.activation().is_none() => {
+            wire::FmIncoming::AddReplica(payload) if self.handover.activation().is_none() => {
                 let (body, header) = payload.into_parts()?;
                 Ok(header == self.fm.link.generation()
                     && body.unit == state.body.unit
@@ -174,7 +179,11 @@ impl ControlledNode {
                         r.fm_request.as_deref() == Some(&body)
                             && r.ready
                             && r.build.as_ref().is_some_and(|b| b.result == Some(0))
-                            && r.add_reply().is_some_and(|reply| reply.error == 0)
+                            && r.add_reply().is_some_and(|reply| {
+                                reply.error == 0 && held.is_none_or(|effect| {
+                                    matches!(effect, ra::Effect::AddReplicaReply(body) if *body == reply)
+                                })
+                            })
                     }))
             }
             wire::FmIncoming::DoReconfiguration(payload) => {
@@ -203,6 +212,7 @@ impl ControlledNode {
                             .map(|c| &c.request)
                     });
                 Ok(header == self.fm.link.generation()
+                    && matches!(held, None | Some(ra::Effect::DoReconfigurationReply(_)))
                     && body.phase0_duration == i64::MAX
                     && body.configuration.unit.current == state.body.unit.current
                     && retained == Some(&body.configuration)
@@ -232,10 +242,10 @@ impl ControlledNode {
             self.held.push_back((binding, frame));
             return Ok(Admission::Accepted);
         }
-        if !self.handover.ordinary() {
+        if !self.handover.peers_allowed() {
             return Err("peer ingress paused during handover".into());
         }
-        if self.core.peer_commands().len() == SLOTS || !self.held.is_empty() {
+        if !self.core.peer_room(&self.node) || !self.held.is_empty() {
             return Ok(Admission::Retained(Box::new(frame)));
         }
         match self.ingress.peer_incoming(
@@ -287,7 +297,7 @@ impl ControlledNode {
 
     pub(super) fn release_held(&mut self) -> Result<()> {
         if let Some((id, frame)) = self.held.front() {
-            if self.core.peer_commands().len() == SLOTS {
+            if !self.core.peer_room(&self.node) {
                 return Ok(());
             }
             let Some(route) = self.peers.iter().find(|p| p.id == *id && p.live()) else {

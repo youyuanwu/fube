@@ -2,7 +2,6 @@
 use super::{err, Result, MAX_BODY_BYTES as LIMIT};
 use fube_ra::protocol::{
     GenerationHeader, NodeInstance, Owner, FMM_ACTOR, FM_ACTOR, GENERATION_HEADER, RA_ACTOR,
-    RS_ACTOR,
 };
 use fubst::serde::from_slice_with_budget;
 use furpc::{Body, HeaderId, HeaderRecord, Headers, Message};
@@ -14,6 +13,7 @@ use std::{
 use tokio::time::Instant;
 
 mod bootstrap;
+mod contract;
 mod fm_client;
 mod fm_intake;
 mod fm_server;
@@ -26,6 +26,7 @@ mod peer_intake;
 mod session;
 mod targets;
 pub use bootstrap::{DeferredReply, LfumUploadRequest, ReplyOutcome};
+pub use contract::Method as BootstrapMethod;
 pub(super) use fm_client::FmClient;
 pub(super) use fm_intake::{generation_parts, Incoming as FmIncoming};
 pub use fm_server::{FmPayload, FmReport};
@@ -34,6 +35,7 @@ pub(super) use one_way::Call as OneWayCall;
 pub(super) use peer_client::PeerClient;
 pub(super) use peer_intake::Incoming as PeerIncoming;
 pub use session::{Failure, Incoming, Session};
+pub(super) use targets::endpoint;
 pub use targets::{Target, Targets};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -139,194 +141,35 @@ fn bounded_headers(headers: &Headers) -> furpc::Result<()> {
     }
     Ok(())
 }
-fn fm_profile(role: Role, props: &Properties) -> furpc::Result<()> {
-    if props.actor != role.manager_actor()
-        || (role.is_master()
-            && !matches!(
-                props.action.as_str(),
-                "NodeUp"
-                    | "LFUMUpload"
-                    | "ReplicaUp"
-                    | "GenerationUpdateReject"
-                    | "DeleteReplicaReply"
-                    | "RemoveInstanceReply"
-            ))
-        || props.uncorrelated_reply
-        || !matches!(
-            props.action.as_str(),
-            "NodeUp"
-                | "LFUMUpload"
-                | "ReplicaUp"
-                | "ServiceTypeNotification"
-                | "AddInstanceReply"
-                | "AddPrimaryReply"
-                | "AddReplicaReply"
-                | "DoReconfigurationReply"
-                | "ChangeConfiguration"
-                | "DatalossReport"
-                | "ReplicaEndpointUpdated"
-                | "RemoveReplicaReply"
-                | "RemoveInstanceReply"
-                | "DeleteReplicaReply"
-                | "NodeActivateReply"
-                | "NodeDeactivateReply"
-                | "NodeUpdateServiceReply"
-                | "ServiceTypeEnabled"
-                | "ServiceTypeDisabled"
-                | "ReportLoad"
-                | "GenerationUpdateReject"
-                | "NodeUpgradeReply"
-                | "CancelApplicationUpgradeReply"
-                | "NodeFabricUpgradeReply"
-                | "CancelFabricUpgradeReply"
-                | "PartitionNotification"
-        )
-        || props.expects_reply != matches!(props.action.as_str(), "NodeUp" | "LFUMUpload")
-        || props.high_priority
-            != matches!(
-                props.action.as_str(),
-                "NodeUp"
-                    | "LFUMUpload"
-                    | "ReplicaUp"
-                    | "AddInstanceReply"
-                    | "AddPrimaryReply"
-                    | "AddReplicaReply"
-                    | "DoReconfigurationReply"
-                    | "ChangeConfiguration"
-                    | "DatalossReport"
-                    | "RemoveReplicaReply"
-                    | "RemoveInstanceReply"
-                    | "DeleteReplicaReply"
-                    | "GenerationUpdateReject"
-                    | "NodeFabricUpgradeReply"
-                    | "CancelFabricUpgradeReply"
-            )
-    {
-        return Err(furpc::Error::Protocol("unsupported FM ingress"));
-    }
-    Ok(())
-}
-fn node_profile(role: Role, props: &Properties) -> furpc::Result<()> {
-    if props.actor != RA_ACTOR
-        || (role.is_master()
-            && !matches!(
-                props.action.as_str(),
-                "ReplicaUpReply" | "GenerationProposal" | "GenerationUpdate" | "ServiceBusy"
-            ))
-        || props.expects_reply != (props.action == "GenerationProposal")
-        || props.uncorrelated_reply
-        || props.high_priority
-            != matches!(
-                props.action.as_str(),
-                "AddInstance"
-                    | "AddPrimary"
-                    | "AddReplica"
-                    | "DoReconfiguration"
-                    | "ChangeConfigurationReply"
-                    | "RemoveReplica"
-                    | "RemoveInstance"
-                    | "DeleteReplica"
-                    | "ReplicaUpReply"
-                    | "GenerationProposal"
-                    | "GenerationUpdate"
-                    | "NodeFabricUpgradeRequest"
-                    | "CancelFabricUpgradeRequest"
-                    | "ServiceBusy"
-            )
-        || !matches!(
-            props.action.as_str(),
-            "AddInstance"
-                | "AddPrimary"
-                | "AddReplica"
-                | "DoReconfiguration"
-                | "ChangeConfigurationReply"
-                | "RemoveReplica"
-                | "RemoveInstance"
-                | "DeleteReplica"
-                | "ReplicaUpReply"
-                | "ServiceTypeNotificationReply"
-                | "ReplicaEndpointUpdatedReply"
-                | "NodeActivateRequest"
-                | "NodeDeactivateRequest"
-                | "NodeUpdateServiceRequest"
-                | "ServiceTypeEnabledReply"
-                | "ServiceTypeDisabledReply"
-                | "GenerationProposal"
-                | "GenerationUpdate"
-                | "ServiceBusy"
-                | "PartitionNotificationReply"
-                | "NodeUpgradeRequest"
-                | "CancelApplicationUpgradeRequest"
-                | "NodeFabricUpgradeRequest"
-                | "CancelFabricUpgradeRequest"
-        )
-    {
-        return Err(furpc::Error::Protocol("unsupported node ingress"));
-    }
-    Ok(())
-}
-fn ack(message: &Message, props: &Properties) -> furpc::Result<()> {
-    bounded(message)?;
-    if !matches!(
-        (props.actor, props.action.as_str()),
-        (RS_ACTOR, "NodeUpAck") | (RA_ACTOR, "LFUMUploadReply")
-    ) || props.expects_reply
-        || props.uncorrelated_reply
-        || !props.high_priority
-    {
-        return Err(furpc::Error::Protocol("unsupported bootstrap reply"));
-    }
-    Ok(())
-}
-fn proposal_ack(message: &Message, props: &Properties) -> furpc::Result<()> {
-    bounded(message)?;
-    if props.actor != FM_ACTOR
-        || props.action != "GenerationProposalReply"
-        || props.expects_reply
-        || props.uncorrelated_reply
-        || !props.high_priority
-    {
-        return Err(furpc::Error::Protocol(
-            "unsupported generation proposal reply",
-        ));
-    }
-    Ok(())
-}
-fn peer_profile(headers: &Headers, props: &Properties) -> furpc::Result<()> {
-    if props.actor != RA_ACTOR
-        || !props.high_priority
-        || props.expects_reply
-        || props.uncorrelated_reply
-        || !matches!(
-            props.action.as_str(),
-            "CreateReplica"
-                | "CreateReplicaReply"
-                | "Activate"
-                | "ActivateReply"
-                | "Deactivate"
-                | "DeactivateReply"
-                | "GetLSN"
-                | "GetLSNReply"
-                | "DoReconfiguration"
-        )
-        || headers
-            .records()
-            .filter(|header| header.id().get() == GENERATION_HEADER)
-            .count()
-            != 1
+fn peer_profile(headers: &Headers, props: &Properties) -> furpc::Result<&'static contract::Route> {
+    if headers
+        .records()
+        .filter(|header| header.id().get() == GENERATION_HEADER)
+        .count()
+        != 1
     {
         return Err(furpc::Error::Protocol("unsupported peer ingress"));
     }
-    Ok(())
+    Role::Peer
+        .route(props)
+        .ok_or(furpc::Error::Protocol("unsupported peer ingress"))
 }
-fn inbound(role: Role, message: &Message) -> furpc::Result<()> {
+fn inbound(role: Role, message: &Message) -> furpc::Result<&'static contract::Route> {
     let props = Properties::new(message)?;
     bounded(message)?;
-    match role {
-        Role::Fm | Role::Fmm => fm_profile(role, &props),
-        Role::Node | Role::NodeToFmm => node_profile(role, &props),
-        Role::Peer => peer_profile(message.headers(), &props),
-    }
+    profile(role, message.headers(), &props)
+}
+fn profile(
+    role: Role,
+    headers: &Headers,
+    props: &Properties,
+) -> furpc::Result<&'static contract::Route> {
+    let error = match role {
+        Role::Fm | Role::Fmm => "unsupported FM ingress",
+        Role::Node | Role::NodeToFmm => "unsupported node ingress",
+        Role::Peer => return peer_profile(headers, props),
+    };
+    role.route(props).ok_or(furpc::Error::Protocol(error))
 }
 fn outbound(role: Role, message: &Message, request: bool) -> furpc::Result<()> {
     bounded(message)?;
@@ -335,29 +178,15 @@ fn outbound(role: Role, message: &Message, request: bool) -> furpc::Result<()> {
 fn outbound_headers(role: Role, headers: &Headers, request: bool) -> furpc::Result<()> {
     bounded_headers(headers)?;
     let mut props = Properties::from_headers(headers)?;
-    match role {
-        Role::Fm | Role::Fmm => {
-            if request != (props.action == "GenerationProposal") {
-                return Err(furpc::Error::Protocol("wrong FM send mechanism"));
-            }
-            props.expects_reply = props.action == "GenerationProposal";
-            node_profile(role, &props)
+    if role == Role::Peer {
+        if request {
+            return Err(furpc::Error::Protocol("peer traffic is one-way"));
         }
-        Role::Node | Role::NodeToFmm => {
-            if request != matches!(props.action.as_str(), "NodeUp" | "LFUMUpload") {
-                return Err(furpc::Error::Protocol("wrong node send mechanism"));
-            }
-            // RPC adds ExpectsReply below outbound policy.
-            props.expects_reply = matches!(props.action.as_str(), "NodeUp" | "LFUMUpload");
-            fm_profile(role, &props)
-        }
-        Role::Peer => {
-            if request {
-                return Err(furpc::Error::Protocol("peer traffic is one-way"));
-            }
-            peer_profile(headers, &props)
-        }
+    } else {
+        // RPC adds ExpectsReply below outbound policy.
+        props.expects_reply = request;
     }
+    profile(role.counterpart(), headers, &props).map(drop)
 }
 pub fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(3)
@@ -521,13 +350,10 @@ impl Link {
             .filter(|header| header.id().get() == GENERATION_HEADER);
         if let Some(header) = generations.next() {
             let generation: GenerationHeader = decode(header.value())?;
-            let generation_independent = matches!(
-                Properties::from_headers(headers)
-                    .map_err(err)?
-                    .action
-                    .as_str(),
-                "GenerationProposal" | "GenerationUpdate" | "LFUMUploadReply"
-            );
+            let action = Properties::from_headers(headers).map_err(err)?.action;
+            let generation_independent = action == contract::Method::GenerationProposal.action()
+                || action == contract::GENERATION_UPDATE.action
+                || action == contract::Method::LfumUpload.reply().1;
             if generations.next().is_some()
                 || generation.for_fm_replica != self.session.role().is_master()
             {
@@ -670,6 +496,9 @@ fn validate_source(
 }
 
 #[cfg(test)]
+mod native_tests;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use fube_ra::protocol::*;
@@ -686,20 +515,6 @@ pub(crate) mod tests {
     }
 
     pub(crate) async fn links_to(peer: bool, remote: NodeInstance) -> (Link, Link) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let sender = connect(
-            listener.local_addr().unwrap(),
-            if peer { Role::Peer } else { Role::Node },
-            deadline(),
-        );
-        let (sender, receiver) = tokio::join!(sender, async {
-            let (stream, _) = listener.accept().await.unwrap();
-            accept(stream, if peer { Role::Peer } else { Role::Fm }, deadline()).await
-        });
-        let local = NodeInstance {
-            id: [1; 16],
-            instance: 10,
-        };
         let generation = GenerationHeader {
             number: GenerationNumber {
                 owner: [9; 16],
@@ -707,6 +522,30 @@ pub(crate) mod tests {
             },
             for_fm_replica: false,
         };
+        bound_links(
+            if peer { Role::Peer } else { Role::Node },
+            remote,
+            generation,
+        )
+        .await
+    }
+
+    pub(super) async fn bound_links(
+        role: Role,
+        remote: NodeInstance,
+        generation: GenerationHeader,
+    ) -> (Link, Link) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sender = connect(listener.local_addr().unwrap(), role, deadline());
+        let (sender, receiver) = tokio::join!(sender, async {
+            let (stream, _) = listener.accept().await.unwrap();
+            accept(stream, role.counterpart(), deadline()).await
+        });
+        let local = NodeInstance {
+            id: [1; 16],
+            instance: 10,
+        };
+        let peer = role == Role::Peer;
         (
             (if peer { Link::new_peer } else { Link::new })(
                 sender.unwrap(),
@@ -832,6 +671,7 @@ pub(crate) mod tests {
         let generation = node.generation();
         let (reply, ()) = tokio::join!(node.node_up(&up), async {
             let mut incoming = fm.receive_checked(deadline()).await.unwrap().unwrap();
+            assert_eq!(incoming.bootstrap_method(), Some(BootstrapMethod::NodeUp));
             assert_eq!(incoming.message.headers().effective().actor.get(), 11);
             assert_eq!(decode_node_up(&incoming.message).unwrap(), up);
             incoming
@@ -891,16 +731,17 @@ pub(crate) mod tests {
                     .body(Body::from_bytes(vec![0xff]).unwrap())
                     .build()
                     .unwrap();
-                incoming
-                    .reply
-                    .take()
-                    .unwrap()
-                    .lfum_upload(&fm, |decoded| {
-                        calls += 1;
-                        assert_eq!(decoded, body);
-                        Ok(generation.clone())
-                    })
-                    .await
+                let slot = incoming.reply.take().unwrap();
+                assert_eq!(
+                    incoming.bootstrap_method(),
+                    Some(BootstrapMethod::LfumUpload)
+                );
+                slot.lfum_upload(&fm, |decoded| {
+                    calls += 1;
+                    assert_eq!(decoded, body);
+                    Ok(generation.clone())
+                })
+                .await
             }
         );
         assert_eq!(calls, 1);
@@ -1054,6 +895,50 @@ pub(crate) mod tests {
             assert!(result.unwrap_err().contains(expected));
             assert!(node.is_live());
         }
+        node.close().await.unwrap();
+        fm.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn late_lfum_reply_cannot_complete_a_new_upload_on_the_same_link() {
+        let (node, fm) = links(false).await;
+        let old = fm.generation();
+        let mut current = old.clone();
+        current.number.generation += 1;
+        let upload = |header: &GenerationHeader| {
+            LfumUploadRequest::new(&LfumUpload {
+                generation: header.number.clone(),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        // Drop the first caller only after the request reached the FM.
+        let first = tokio::select! {
+            result = node.lfum_upload(upload(&old)) => panic!("unexpected first response: {result:?}"),
+            incoming = fm.receive(deadline()) => incoming.unwrap().unwrap(),
+        };
+        let (result, ()) = tokio::join!(node.lfum_upload(upload(&current)), async {
+            let second = fm.receive(deadline()).await.unwrap().unwrap();
+            first
+                .reply
+                .unwrap()
+                .lfum_upload(&fm, |body| {
+                    assert_eq!(body.generation, old.number);
+                    Ok(old)
+                })
+                .await
+                .unwrap();
+            second
+                .reply
+                .unwrap()
+                .lfum_upload(&fm, |body| {
+                    assert_eq!(body.generation, current.number);
+                    Ok(current.clone())
+                })
+                .await
+                .unwrap();
+        });
+        assert_eq!(result.unwrap(), Some(current));
         node.close().await.unwrap();
         fm.close().await.unwrap();
     }

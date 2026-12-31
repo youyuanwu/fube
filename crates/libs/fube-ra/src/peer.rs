@@ -300,6 +300,8 @@ pub struct RemoteIdle {
     pub build: Option<RemoteBuild>,
     pub removal: Option<RemoteRemoval>,
     pub fm_request: Option<Arc<AddReplica>>,
+    /// Session-local RA admission that created this Idle, not a later FM retry.
+    pub fm_operation: Option<u64>,
     pub ready: bool,
 }
 
@@ -875,6 +877,7 @@ fn create_remote(
         build: None,
         removal: None,
         fm_request: None,
+        fm_operation: None,
         ready: false,
     };
     if let Some(previous) = state.remote_idle_mut(&target.node) {
@@ -961,10 +964,9 @@ pub(super) fn add_from_fm(
             let mut transition =
                 create_remote(body.replica.clone(), Some(current), admission, peer)?;
             if let Update::Memory(state) = &mut transition.update {
-                state
-                    .remote_idle_mut(&target)
-                    .expect("created remote")
-                    .fm_request = Some(Arc::new(body));
+                let remote = state.remote_idle_mut(&target).expect("created remote");
+                remote.fm_request = Some(Arc::new(body));
+                remote.fm_operation = Some(work.id);
             }
             return Ok(transition);
         }
@@ -1019,10 +1021,9 @@ pub(super) fn add_from_fm(
     let target = body.replica.node.clone();
     let mut transition = create_remote(body.replica.clone(), Some(current), admission, peer)?;
     if let Update::Memory(state) | Update::Durable(state) = &mut transition.update {
-        state
-            .remote_idle_mut(&target)
-            .expect("created remote")
-            .fm_request = Some(Arc::new(body));
+        let remote = state.remote_idle_mut(&target).expect("created remote");
+        remote.fm_request = Some(Arc::new(body));
+        remote.fm_operation = Some(work.id);
     }
     Ok(transition)
 }

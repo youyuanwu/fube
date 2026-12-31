@@ -1,5 +1,8 @@
 //! FM-to-Node profiles; selection, generation advancement and retries stay in FM.
-use super::{err, one_way, Link, Result, Role, LIMIT};
+use super::{
+    contract::{DEPRECATED_REPLY, GENERATION_UPDATE, SERVICE_BUSY},
+    err, one_way, Link, Result, Role, LIMIT,
+};
 use fube_ra::protocol::*;
 use furpc::Request;
 use serde::Serialize;
@@ -26,7 +29,7 @@ impl<T: Serialize> NodeRequest<T> {
 }
 
 impl<T: Clone> NodeRequest<T> {
-    fn new(
+    pub(super) fn new(
         body: &T,
         action: &str,
         high_priority: bool,
@@ -43,117 +46,29 @@ impl<T: Clone> NodeRequest<T> {
     }
 }
 
-impl NodeRequest<AddInstance> {
-    pub fn add_instance(body: &AddInstance, generation: &GenerationHeader) -> Result<Self> {
-        Self::new(body, "AddInstance", true, generation)
-    }
-
-    pub fn add_primary(body: &AddPrimary, generation: &GenerationHeader) -> Result<Self> {
-        Self::new(body, "AddPrimary", true, generation)
-    }
-
-    pub fn add_replica(body: &AddReplica, generation: &GenerationHeader) -> Result<Self> {
-        Self::new(body, "AddReplica", true, generation)
-    }
-
-    pub fn remove_replica(body: &RemoveReplica, generation: &GenerationHeader) -> Result<Self> {
-        Self::new(body, "RemoveReplica", true, generation)
-    }
-}
-
-impl NodeRequest<RemoveInstance> {
-    pub fn remove_instance(body: &RemoveInstance, generation: &GenerationHeader) -> Result<Self> {
-        Self::new(body, "RemoveInstance", true, generation)
-    }
-
-    pub fn delete_replica(body: &DeleteReplica, generation: &GenerationHeader) -> Result<Self> {
-        Self::new(body, "DeleteReplica", true, generation)
-    }
-}
-
-impl NodeRequest<DoReconfiguration> {
-    pub fn do_reconfiguration(
-        body: &DoReconfiguration,
-        generation: &GenerationHeader,
-    ) -> Result<Self> {
-        Self::new(body, "DoReconfiguration", true, generation)
-    }
-}
-
 impl NodeRequest<FailoverUnitReply> {
     pub fn change_configuration_reply(
         body: &FailoverUnitReply,
         generation: &GenerationHeader,
     ) -> Result<Self> {
-        Self::new(body, "ChangeConfigurationReply", true, generation)
-    }
-}
-
-impl NodeRequest<AddInstanceReply> {
-    pub fn replica_endpoint_updated_reply(
-        body: &AddInstanceReply,
-        generation: &GenerationHeader,
-    ) -> Result<Self> {
-        Self::new(body, "ReplicaEndpointUpdatedReply", false, generation)
+        Self::new(
+            body,
+            DEPRECATED_REPLY.action,
+            DEPRECATED_REPLY.high_priority,
+            generation,
+        )
     }
 }
 
 impl NodeRequest<ReplicaUp> {
-    pub fn replica_up_reply(body: &ReplicaUp, generation: &GenerationHeader) -> Result<Self> {
+    pub(super) fn check_replica_owner(
+        body: &ReplicaUp,
+        generation: &GenerationHeader,
+    ) -> Result<()> {
         if body.from_fmm != generation.for_fm_replica {
             return Err("ReplicaUpReply owner mismatch".into());
         }
-        Self::new(body, "ReplicaUpReply", true, generation)
-    }
-}
-
-impl NodeRequest<ServiceTypeNotificationReply> {
-    pub fn service_type_notification_reply(
-        body: &ServiceTypeNotificationReply,
-        generation: &GenerationHeader,
-    ) -> Result<Self> {
-        Self::new(body, "ServiceTypeNotificationReply", false, generation)
-    }
-}
-
-impl NodeRequest<ServiceTypeUpdateReply> {
-    pub fn service_type_enabled_reply(
-        body: &ServiceTypeUpdateReply,
-        generation: &GenerationHeader,
-    ) -> Result<Self> {
-        Self::new(body, "ServiceTypeEnabledReply", false, generation)
-    }
-
-    pub fn service_type_disabled_reply(
-        body: &ServiceTypeUpdateReply,
-        generation: &GenerationHeader,
-    ) -> Result<Self> {
-        Self::new(body, "ServiceTypeDisabledReply", false, generation)
-    }
-}
-
-impl NodeRequest<NodeActivationRequest> {
-    pub fn node_activate(
-        body: &NodeActivateRequest,
-        generation: &GenerationHeader,
-    ) -> Result<Self> {
-        Self::new(body, "NodeActivateRequest", false, generation)
-    }
-
-    pub fn node_deactivate(
-        body: &NodeDeactivateRequest,
-        generation: &GenerationHeader,
-    ) -> Result<Self> {
-        Self::new(body, "NodeDeactivateRequest", false, generation)
-    }
-}
-
-impl NodeRequest<NodeUpdateServiceRequest> {
-    pub fn node_update_service(
-        body: &NodeUpdateServiceRequest,
-        generation: &GenerationHeader,
-    ) -> Result<Self> {
-        Self::new(body, "NodeUpdateServiceRequest", false, generation)
+        Ok(())
     }
 }
 
@@ -167,7 +82,12 @@ impl NodeRequest<GenerationUpdate> {
                 "FMM generation control is not supported",
             )));
         }
-        Self::new(body, "GenerationUpdate", true, generation)
+        Self::new(
+            body,
+            GENERATION_UPDATE.action,
+            GENERATION_UPDATE.high_priority,
+            generation,
+        )
     }
 }
 
@@ -190,7 +110,25 @@ impl NodeClient {
         if !generation.for_fm_replica {
             return Err("FMM generation header required".into());
         }
-        let request = one_way::request((), "GenerationUpdate", RA_ACTOR, true, Some(generation))?;
+        self.send_empty(&GENERATION_UPDATE, generation).await
+    }
+
+    pub async fn service_busy(&mut self, generation: &GenerationHeader) -> Result<()> {
+        self.send_empty(&SERVICE_BUSY, generation).await
+    }
+
+    async fn send_empty(
+        &mut self,
+        route: &super::contract::Route,
+        generation: &GenerationHeader,
+    ) -> Result<()> {
+        let request = one_way::request(
+            (),
+            route.action,
+            RA_ACTOR,
+            route.high_priority,
+            Some(generation),
+        )?;
         self.sender
             .send_with(request, super::bootstrap::EmptyEncoder)
             .await
@@ -251,6 +189,15 @@ mod tests {
             }]),
         };
         let status = ServiceTypeUpdateReply { sequence: 74 };
+        let mut application = UpgradeDescription::default();
+        application.specification.instance = 19;
+        let fabric = FabricUpgradeSpecification {
+            version: FabricVersionInstance::native_default().version,
+            instance: 20,
+            upgrade_type: NativeUpgradeType::Rolling,
+            monitored: true,
+            manual: false,
+        };
         let activate = NodeActivateRequest {
             sequence: 85,
             from_fmm: false,
@@ -333,6 +280,26 @@ mod tests {
             (
                 NodeRequest::node_update_service(&service, generation).unwrap(),
                 node_update_service_request_message(&service, generation).unwrap()
+            ),
+            (
+                NodeRequest::node_upgrade_request(&application, generation).unwrap(),
+                node_upgrade_request_message(&application, generation).unwrap()
+            ),
+            (
+                NodeRequest::cancel_application_upgrade_request(&application, generation).unwrap(),
+                cancel_application_upgrade_request_message(&application, generation).unwrap()
+            ),
+            (
+                NodeRequest::node_fabric_upgrade_request(&fabric, generation).unwrap(),
+                node_fabric_upgrade_request_message(&fabric, generation).unwrap()
+            ),
+            (
+                NodeRequest::cancel_fabric_upgrade_request(&fabric, generation).unwrap(),
+                cancel_fabric_upgrade_request_message(&fabric, generation).unwrap()
+            ),
+            (
+                NodeRequest::partition_notification_reply(&status, generation).unwrap(),
+                partition_notification_reply_message(&status, generation).unwrap()
             ),
             (
                 NodeRequest::generation_update(&update, generation).unwrap(),

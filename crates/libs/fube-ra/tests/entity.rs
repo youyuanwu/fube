@@ -15787,7 +15787,8 @@ async fn fm_add_idle_retries_creation_build_and_ready_reply_without_granting_mem
     make_ready(&executor, &primary_body()).await;
     let primary = state(&executor);
     let request = fm_idle_request(&primary);
-    run(&executor, fm_add_idle(request.clone())).await;
+    let original = executor.submit(fm_add_idle(request.clone())).unwrap();
+    assert_eq!(original.wait(WAIT).await.unwrap(), Disposition::Applied);
     let create = effects(&executor);
     assert!(
         matches!(&create[..], [Effect::PeerCreateReplica { target, body }]
@@ -15849,6 +15850,7 @@ async fn fm_add_idle_retries_creation_build_and_ready_reply_without_granting_mem
     assert_eq!(effects(&executor), reply);
     let built = state(&executor);
     assert!(built.remote_idles.first().unwrap().ready);
+    assert_eq!(built.remote_idles[0].fm_operation, Some(original.id));
     assert_eq!(
         built.remote_idles.first().unwrap().reply.as_ref(),
         Some(&opened)
@@ -15857,6 +15859,10 @@ async fn fm_add_idle_retries_creation_build_and_ready_reply_without_granting_mem
     assert_eq!(built.runtime, primary.runtime);
     run(&executor, fm_add_idle(request.clone())).await;
     assert_eq!(effects(&executor), reply);
+    assert_eq!(
+        state(&executor).remote_idles[0].fm_operation,
+        Some(original.id)
+    );
     run(&executor, peer_opened(opened)).await;
     assert_eq!(effects(&executor), reply);
     run(

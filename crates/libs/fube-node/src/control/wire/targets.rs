@@ -306,7 +306,7 @@ fn identity(node: &NodeInstance) -> Result<()> {
     Ok(())
 }
 
-fn endpoint(address: SocketAddr) -> Result<()> {
+pub(in crate::control) fn endpoint(address: SocketAddr) -> Result<()> {
     if address.port() == 0
         || address.ip().is_unspecified()
         || address.ip().is_multicast()

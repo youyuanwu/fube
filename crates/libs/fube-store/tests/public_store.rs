@@ -439,9 +439,12 @@ async fn verify_replicas<const N: usize>(
             let mut visible = primary.get_last_stable_sequence_number().unwrap() >= last;
             for replica in replicas {
                 let root = replica.root();
+                // UpdateEpoch can share the old tail LSN. A surviving secondary
+                // may still be waiting for the first new-epoch operation.
                 if !visible
                     || !root.get_is_readable()
                     || root.get_last_committed_sequence_number().unwrap() != tail
+                    || root.get_current_epoch().unwrap() != epoch
                 {
                     visible = false;
                     break;
