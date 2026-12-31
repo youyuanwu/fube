@@ -1,5 +1,6 @@
 //! Opt-in ordinary FM routing. Only a fresh attachment can select this profile.
 use super::*;
+use crate::control::ingress::Placement;
 use std::net::SocketAddr;
 
 mod replay;
@@ -44,7 +45,7 @@ pub struct LogicalNode {
     read: Option<Io<Incoming>>,
     retained: Option<Box<Incoming>>,
     active_generation: GenerationNumber,
-    recovery_peers: Vec<BindingId>,
+    recovery_peers: Vec<(BindingId, bool)>,
     replay: Option<replay::Replay>,
 }
 
@@ -74,6 +75,16 @@ impl LogicalNode {
 
     pub fn control(&self) -> &ControlledNode {
         &self.inner
+    }
+
+    /// Start the application after attachment and peer registration.
+    pub fn start(
+        &mut self,
+        package: &Path,
+        application: &str,
+        parameters: &[(String, String)],
+    ) -> Result<()> {
+        self.inner.start(package, application, parameters)
     }
 
     /// The shared dispatch snapshot alone does not account for route acquisition.
@@ -175,13 +186,7 @@ impl LogicalNode {
             self.inner.fm.retire(until)?;
         }
         if self.phase == RoutePhase::Active {
-            self.recovery_peers = self
-                .inner
-                .peers
-                .iter()
-                .filter(|p| p.live())
-                .map(|p| p.id)
-                .collect();
+            self.recovery_peers = self.inner.peers.iter().map(|p| (p.id, p.live())).collect();
         }
         self.replay = None;
         self.inner.handover = Handover::LogicalPaused;
@@ -463,6 +468,23 @@ impl LogicalNode {
 
     pub fn retire_peer_link(&mut self, id: BindingId, until: Instant) -> Result<()> {
         self.inner.retire_peer_link(id, until)
+    }
+
+    /// Requires a separate host-authorized assignment after predecessor
+    /// termination. Replay permission never authorizes a new placement.
+    pub fn replace_peer_after_fencing(
+        &mut self,
+        old: &NodeInstance,
+        new: Placement,
+    ) -> std::result::Result<(), PeerReplacementError> {
+        if self.phase != RoutePhase::Active
+            || self.replay.is_some()
+            || !self.inner.fm_available()
+            || !self.inner.peers.iter().any(|p| p.link.remote() == old)
+        {
+            return Err(PeerReplacementError::NotActive);
+        }
+        self.inner.replace_peer_after_fencing(old, new)
     }
 
     pub fn admit_peer(&mut self, id: BindingId, frame: Incoming) -> Result<Admission> {

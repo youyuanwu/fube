@@ -77,11 +77,19 @@ impl Profile {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Placement {
     pub node: NodeInstance,
     pub replica: i64,
     pub incarnation: i64,
+}
+
+impl Placement {
+    pub(super) fn matches(&self, replica: &Replica) -> bool {
+        self.node == replica.node
+            && self.replica == replica.id
+            && self.incarnation == replica.instance
+    }
 }
 
 pub enum Admission {

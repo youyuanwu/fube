@@ -1,6 +1,7 @@
 use super::*;
 use fube_node::control::{
-    controlled::{RouteEvent, RoutePhase},
+    controlled::{PeerReplacementError, RouteEvent, RoutePhase},
+    ingress::Placement,
     LogicalNode,
 };
 
@@ -14,6 +15,9 @@ pub(crate) enum Loss {
     Retirement,
     Promotion,
     Peer(ActionKind, bool),
+    PrimaryExit,
+    SecondaryExit,
+    SurvivorRebound,
     Refuse(Refusal),
 }
 
@@ -62,6 +66,14 @@ impl Participant {
         Ok(())
     }
 
+    async fn close_extra(&mut self) -> Result<BindingId> {
+        let (id, _) = self.extra_peer.take().ok_or("missing predecessor link")?;
+        self.owner.retire_peer_link(id, wire::deadline())?;
+        self.expect(RouteEvent::Control(ControlEvent::Closed(id)))
+            .await?;
+        Ok(id)
+    }
+
     fn route_to(&self, node: &NodeInstance) -> Result<(BindingId, &Link)> {
         if self.peer.remote() == node {
             return Ok((self.peer_id, &self.peer));
@@ -97,7 +109,7 @@ impl Participant {
             self.creates += usize::from(action.kind == ActionKind::CreateReplica);
         } else {
             receive_report(&self.launch, &self.fm, &mut self.traffic, wire::deadline()).await?;
-            if action.kind == ActionKind::ReplicaUp {
+            if action.kind == ActionKind::ReplicaUp && !self.launch.profile.mesh_peers() {
                 let report = self.traffic.reports.last().ok_or("missing report")?;
                 self.input(replica_up_reply_message(report, &self.launch.generation).map_err(err)?)
                     .await?;
@@ -257,10 +269,8 @@ impl Participant {
         self.owner.retire_peer_link(self.peer_id, until)?;
         self.expect(RouteEvent::Control(ControlEvent::Closed(self.peer_id)))
             .await?;
-        if let Some((id, _)) = self.extra_peer.take() {
-            self.owner.retire_peer_link(id, until)?;
-            self.expect(RouteEvent::Control(ControlEvent::Closed(id)))
-                .await?;
+        if self.extra_peer.is_some() {
+            self.close_extra().await?;
         }
         self.fm.closed(until).await
     }
@@ -319,6 +329,7 @@ async fn recover(
     primary: &mut Participant,
     other: &mut Participant,
     loss: Loss,
+    exited: Option<&(BindingId, Placement)>,
     retry: impl FnOnce(&GenerationHeader, &ControlledNode) -> Result<furpc::Message>,
 ) -> Result<()> {
     let build = matches!(loss, Loss::Copy | Loss::Unsent);
@@ -339,7 +350,9 @@ async fn recover(
             .offers()
             .iter()
             .any(|a| a.kind == peer_kind),
-        Loss::Unsent => p.owner.control().offers().iter().any(|a| a.kind == kind),
+        Loss::Unsent | Loss::PrimaryExit | Loss::SecondaryExit | Loss::SurvivorRebound => {
+            p.owner.control().offers().iter().any(|a| a.kind == kind)
+        }
         _ => {
             p.work().join(format!("{}.held", barrier.unwrap())).exists()
                 && (loss != Loss::Retirement || s.owner.pending().drained)
@@ -374,10 +387,13 @@ async fn recover(
         Loss::Copy => state
             .remote_idle(&other.launch.node)
             .is_some_and(|r| !r.ready && r.build.as_ref().is_some_and(|b| b.result.is_none())),
-        Loss::Unsent => true,
+        Loss::Unsent | Loss::PrimaryExit | Loss::SecondaryExit | Loss::SurvivorRebound => true,
         _ => false,
     };
-    if !interrupted || (loss != Loss::Unsent && primary.owner.inventory_ready()) {
+    if !interrupted
+        || ((barrier.is_some() || matches!(loss, Loss::Peer(..)))
+            && primary.owner.inventory_ready())
+    {
         return Err(format!(
             "wrong native phase at interruption {loss:?}: {stage:?}"
         ));
@@ -451,7 +467,26 @@ async fn recover(
         ));
     }
     other.owner.activate_fm(other.fm_id)?;
-    primary.owner.authorize_replay(primary.fm_id, held.id)?;
+    if let Some(&(closed, ref old)) = exited {
+        let owner = &mut primary.owner;
+        assert!(owner.authorize_replay(primary.fm_id, held.id).is_err());
+        let mut stale = old.clone();
+        stale.incarnation += 1;
+        assert!(owner
+            .authorize_replay_after_peer_exit(primary.fm_id, held.id, closed, &stale)
+            .is_err());
+        assert!(owner
+            .authorize_replay_after_peer_exit(primary.fm_id, held.id, primary.peer_id, old)
+            .is_err());
+        assert_eq!(owner.pending().actions, before);
+        owner.authorize_replay_after_peer_exit(primary.fm_id, held.id, closed, old)?;
+        assert_eq!(
+            owner.replace_peer_after_fencing(&old.node, replacement(old)),
+            Err(PeerReplacementError::NotActive)
+        );
+    } else {
+        primary.owner.authorize_replay(primary.fm_id, held.id)?;
+    }
     if primary
         .owner
         .authorize_replay(primary.fm_id, held.id)
@@ -470,6 +505,25 @@ async fn recover(
         p.owner.inventory_ready() && p.owner.pending().actions.len() == 2
     })
     .await?;
+    if loss == Loss::SurvivorRebound {
+        let pending = primary.owner.pending().actions;
+        for host in [&mut *primary, &mut *other] {
+            host.owner
+                .retire_peer_link(host.peer_id, wire::deadline())?;
+            host.expect(RouteEvent::Control(ControlEvent::Closed(host.peer_id)))
+                .await?;
+        }
+        assert!(primary.owner.activate_fm(primary.fm_id).is_err());
+        let (source, target) = peer_links(&primary.launch, &other.launch).await?;
+        for (host, link) in [(&mut *primary, source), (&mut *other, target)] {
+            host.peer_id = host.owner.register_peer(link.remote(), link.clone())?;
+            host.peer = link;
+        }
+        assert!(primary.owner.activate_fm(primary.fm_id).is_err());
+        assert_eq!(primary.owner.pending().actions, pending);
+        assert!(primary.owner.control().offers().is_empty());
+        return Ok(());
+    }
     primary.owner.activate_fm(primary.fm_id)?;
     let offers = primary.owner.control().offers();
     if offers.len() != 1
@@ -674,7 +728,7 @@ async fn exercise_pair(p: &mut Participant, s: &mut Participant, loss: Loss) -> 
         return refuse(p, s, build, reason).await;
     }
     if replacing {
-        recover(p, s, loss, |header, _| {
+        recover(p, s, loss, None, |header, _| {
             add_replica_message(&build, header).map_err(err)
         })
         .await?;
@@ -697,7 +751,7 @@ async fn exercise_pair(p: &mut Participant, s: &mut Participant, loss: Loss) -> 
     p.input(do_reconfiguration_message(&admission, &p.launch.generation).map_err(err)?)
         .await?;
     if loss == Loss::Admission {
-        recover(p, s, loss, |header, _| {
+        recover(p, s, loss, None, |header, _| {
             do_reconfiguration_message(&admission, header).map_err(err)
         })
         .await?;
@@ -717,7 +771,7 @@ async fn exercise_pair(p: &mut Participant, s: &mut Participant, loss: Loss) -> 
         fs::write(p.work().join("local-current-configuration.block"), b"hold").map_err(err)?;
         p.input(do_reconfiguration_message(&removal, &p.launch.generation).map_err(err)?)
             .await?;
-        recover(p, s, loss, |header, _| {
+        recover(p, s, loss, None, |header, _| {
             do_reconfiguration_message(&removal, header).map_err(err)
         })
         .await?;
@@ -742,7 +796,7 @@ async fn exercise_pair(p: &mut Participant, s: &mut Participant, loss: Loss) -> 
     p.input(do_reconfiguration_message(&swap, &p.launch.generation).map_err(err)?)
         .await?;
     if matches!(loss, Loss::Promotion | Loss::Peer(..)) {
-        recover(s, p, loss, |header, old| {
+        recover(s, p, loss, None, |header, old| {
             let state = old.snapshot().committed.ok_or("missing demotion")?;
             let forwarded = state
                 .swap
@@ -802,6 +856,67 @@ async fn exercise_pair(p: &mut Participant, s: &mut Participant, loss: Loss) -> 
     Ok(())
 }
 
+pub(crate) async fn partial_start([launch, other]: &[Launch; 2]) -> Result<()> {
+    let (fm, local) = links(launch).await?;
+    let (peer, remote) = peer_links(launch, other).await?;
+    let (node, store) = create_node(launch).await?;
+    let (mut owner, id) =
+        LogicalNode::new(node, launch.ingress()?, NodeDescription::default(), local)
+            .map_err(err)?;
+    let peer_id = owner.register_peer(&other.node, peer)?;
+    owner.start(
+        &launch.package,
+        APPLICATION,
+        &[(
+            "Arguments".into(),
+            "--stateful-primary --block-registration".into(),
+        )],
+    )?;
+    let status = owner.control().local_status();
+    let root = status
+        .runtime_root
+        .ok_or("missing acquired root")?
+        .to_owned();
+    assert!(root.is_dir() && !status.package_registered);
+    owner.fence_failure();
+    assert!(owner.start(&launch.package, APPLICATION, &[]).is_err());
+
+    let until = wire::deadline();
+    owner.begin_shutdown(until)?;
+    owner.revoke_fm(id, until)?;
+    owner.retire_peer_link(peer_id, until)?;
+    let mut closing = vec![id, peer_id];
+    while !closing.is_empty() {
+        let event = tokio::time::timeout_at(until, owner.next_event())
+            .await
+            .map_err(err)??;
+        let RouteEvent::Control(ControlEvent::Closed(binding)) = event else {
+            return Err(format!("unexpected startup cleanup event: {event:?}"));
+        };
+        closing.retain(|&id| id != binding);
+    }
+    loop {
+        owner.drive(Instant::now())?;
+        assert!(Instant::now() < until);
+        if owner.terminate()?
+            && owner
+                .try_close_executor(until.saturating_duration_since(Instant::now()))
+                .await?
+        {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    assert!(!root.exists() && owner.control().cleanup_status().directory_released);
+    assert!(owner
+        .control()
+        .process_status()
+        .is_some_and(|p| p.reaped && p.group_drained));
+    assert!(store.close().await.map_err(err)?.is_clean());
+    remote.closed(until).await?;
+    fm.closed(until).await
+}
+
 pub(crate) async fn run(launches: &[Launch; 2], loss: Loss) -> Result<()> {
     let (source, target) = peer_links(&launches[0], &launches[1]).await?;
     let mut p = Participant::logical(&launches[0], source).await?;
@@ -824,12 +939,11 @@ pub(crate) async fn run(launches: &[Launch; 2], loss: Loss) -> Result<()> {
     result.and(first).and(second)
 }
 
-async fn failover(
+async fn admit_three(
     old: &mut Participant,
     candidate: &mut Participant,
     voter: &mut Participant,
-    loss: Loss,
-) -> Result<()> {
+) -> Result<Ledger> {
     let mut ledger = admitted(&[old, candidate, voter])?;
     let endpoint = seed(&mut ledger, old, candidate).await?;
     for destination in 1..=2 {
@@ -857,38 +971,129 @@ async fn failover(
     {
         return Err("three-replica admission failed".into());
     }
-    old.owner.close(ra::CloseMode::Drop)?;
+    if old.creates != 2 || old.calls("build_replica") != 2 {
+        return Err("unexpected initial build count".into());
+    }
+    Ok(ledger)
+}
+
+fn replacement(old: &Placement) -> Placement {
+    let mut next = old.clone();
+    next.node.instance += 1;
+    next.replica += 100;
+    next.incarnation += 100;
+    next
+}
+
+async fn failover(
+    departing: &mut Option<Participant>,
+    candidate: &mut Participant,
+    voter: &mut Participant,
+    loss: Loss,
+) -> Result<()> {
+    let old = departing.as_mut().unwrap();
+    let secondary = loss == Loss::SecondaryExit;
+    let (mut ledger, lost, leader) = if secondary {
+        (admit_three(candidate, voter, old).await?, 2, 0)
+    } else {
+        (admit_three(old, candidate, voter).await?, 0, 1)
+    };
+    if secondary {
+        if !std::process::Command::new("kill")
+            .args(["-KILL", &old.profile.app_pid.to_string()])
+            .status()
+            .map_err(err)?
+            .success()
+        {
+            return Err("could not stop the Secondary application".into());
+        }
+    } else {
+        old.owner.close(ra::CloseMode::Drop)?;
+    }
     drive_group(&mut [old, candidate, voter], |hosts| {
         !hosts[0].traffic.reports.is_empty()
     })
     .await?;
-    ledger.report(0, &old.traffic.reports[0])?;
-    let promotion = ledger
-        .start_primary_failover(Instant::now())?
-        .ok_or("no failover intent")?;
-    candidate
-        .input(do_reconfiguration_message(&promotion, &candidate.launch.generation).map_err(err)?)
+    let ack = ledger
+        .report(lost, &old.traffic.reports[0])?
+        .ok_or("unprocessed loss")?;
+    old.input(replica_up_reply_message(&ack, &old.launch.generation).map_err(err)?)
         .await?;
-    recover(candidate, voter, loss, |header, _| {
-        do_reconfiguration_message(&promotion, header).map_err(err)
+    drive_group(&mut [old, candidate, voter], |hosts| {
+        hosts[0].owner.pending().drained
     })
     .await?;
+    let intent = if secondary {
+        let state = old
+            .owner
+            .control()
+            .snapshot()
+            .committed
+            .ok_or("missing closed Secondary")?;
+        let delete = DeleteReplica::new((*state.body).clone(), false);
+        old.input(delete_replica_message(&delete, &old.launch.generation).map_err(err)?)
+            .await?;
+        drive_group(&mut [old, candidate, voter], |hosts| {
+            hosts[0].traffic.removed
+        })
+        .await?;
+        ledger.reply(
+            lost,
+            old.traffic
+                .remove_reply
+                .take()
+                .ok_or("missing deletion reply")?,
+            true,
+        )?;
+        ledger.begin_secondary_repair(lost, Instant::now())?
+    } else {
+        ledger.start_primary_failover(Instant::now())?
+    }
+    .ok_or("no removal or failover intent")?;
+    let exited = if matches!(
+        loss,
+        Loss::PrimaryExit | Loss::SecondaryExit | Loss::SurvivorRebound
+    ) {
+        let placement = Placement {
+            node: old.launch.node.clone(),
+            replica: old.launch.replica,
+            incarnation: old.launch.incarnation,
+        };
+        departing.take().unwrap().shutdown().await?;
+        voter.close_extra().await?;
+        Some((candidate.close_extra().await?, placement))
+    } else {
+        None
+    };
+    candidate
+        .input(do_reconfiguration_message(&intent, &candidate.launch.generation).map_err(err)?)
+        .await?;
+    recover(candidate, voter, loss, exited.as_ref(), |header, _| {
+        do_reconfiguration_message(&intent, header).map_err(err)
+    })
+    .await?;
+    if loss == Loss::SurvivorRebound {
+        return Ok(());
+    }
     pump(candidate, voter, |p, _| p.traffic.configuration.is_some()).await?;
     let reply = candidate.traffic.configuration.take().unwrap();
-    ledger.configuration_reply(1, reply.clone())?;
-    let promoted = ledger.placements[1]
+    ledger.configuration_reply(leader, reply.clone())?;
+    let promoted = ledger.placements[leader]
         .endpoint
         .as_ref()
         .ok_or("FM rejected failover")?;
-    if ledger.swap.as_ref().and_then(|s| s.reply.as_ref()) != Some(&reply)
+    let accepted = if secondary {
+        ledger.repair.as_ref().and_then(|r| r.removal.as_ref())
+    } else {
+        ledger.swap.as_ref()
+    };
+    if accepted.and_then(|s| s.reply.as_ref()) != Some(&reply)
         || !data_request(promoted, b"read\n")
             .await?
             .contains("committed=2")
         || !data_request(promoted, b"write-final\n")
             .await?
             .contains("committed=3")
-        || old.creates != 2
-        || old.calls("build_replica") != 2
         || candidate.calls("role Primary") != 1
         || voter.calls("role ActiveSecondary") != 1
         || candidate.calls("open") != 1
@@ -896,24 +1101,37 @@ async fn failover(
     {
         return Err("failover repeated work or lost committed data".into());
     }
+    if let Some((_, old)) = exited {
+        for survivor in [candidate, voter] {
+            survivor
+                .owner
+                .replace_peer_after_fencing(&old.node, replacement(&old))
+                .map_err(err)?;
+        }
+    }
     Ok(())
 }
 
 pub(crate) async fn run_three(launches: &[Launch; 3], loss: Loss) -> Result<()> {
-    let [a, b, c] = launches;
+    let [first, second, third] = launches;
+    let (a, b, c) = if loss == Loss::SecondaryExit {
+        (third, first, second)
+    } else {
+        (first, second, third)
+    };
     let (ab, ba) = peer_links(a, b).await?;
     let (bc, cb) = peer_links(b, c).await?;
     let (ac, ca) = peer_links(a, c).await?;
-    let mut old = Participant::logical(a, ab).await?;
+    let mut old = Some(Participant::logical(a, ab).await?);
     let result = async {
         let mut candidate = Participant::logical(b, bc).await?;
         let result = async {
             let mut voter = Participant::logical(c, cb).await?;
             let result = async {
-                old.bind_extra(ac)?;
+                old.as_mut().unwrap().bind_extra(ac)?;
                 candidate.bind_extra(ba)?;
                 voter.bind_extra(ca)?;
-                failover(&mut old, &mut candidate, &mut voter, loss).await
+                Box::pin(failover(&mut old, &mut candidate, &mut voter, loss)).await
             }
             .await;
             result.and(voter.shutdown().await)
@@ -922,5 +1140,8 @@ pub(crate) async fn run_three(launches: &[Launch; 3], loss: Loss) -> Result<()> 
         result.and(candidate.shutdown().await)
     }
     .await;
-    result.and(old.shutdown().await)
+    match old {
+        Some(mut host) => result.and(host.shutdown().await),
+        None => result,
+    }
 }

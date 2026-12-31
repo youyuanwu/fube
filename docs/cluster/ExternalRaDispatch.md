@@ -8,7 +8,8 @@ describe the target API, not a complete available implementation.
 [R9 logical FM transport](#r9-logical-fm-transport) is opt-in through
 `LogicalNode`. Only an explicit exact retry can supersede a qualified
 unsent build or final configuration result. [R10](#r10-replay-after-peer-exit)
-is planned for recovery after a peer Node and its application both exit.
+adds a bounded exception for one fenced peer. Process qualification is
+still in progress.
 
 ## Decision
 
@@ -984,7 +985,7 @@ relabel an old frame or infer completion from a role.
 Live 3/2 failover interrupts the two survivors at unsent `GetLSNReply`,
 `DeactivateReply` and `ActivateReply`, each in both arrival orders. A
 healthy two-node planned transfer skips deactivation and covers the
-other two interruptions. The [3/2 fixture](../../crates/tools/fube-cluster/src/node/report_tests/controlled/logical.rs#L860-L926)
+other two interruptions. The [R9 3/2 case](../../crates/tools/fube-cluster/src/node/report_tests/controlled/logical.rs)
 drops the old Primary's replica but keeps its Node and peer links alive
 until teardown. These are loopback sessions with real application
 children and a test FM ledger, not native FM, Federation or Kubernetes
@@ -993,24 +994,25 @@ this profile.
 
 ## R10. Replay after peer exit
 
-**Planned, not implemented.** In a volatile 3/2 partition, A.1 exits
+**R10a-c implemented; R10d in progress.** In a volatile 3/2 partition, A.1 exits
 with its application. The host confirms termination and commits the loss.
 B and C complete the FM-directed removal of a Secondary or promotion of
 B after Primary loss. The FM disappears before accepting B's unsent
 `DoReconfigurationReply`. B and C must be able to finish recovery without
 contacting A.1 or restarting either survivor.
 
-R9 [captures live peer binding IDs at FM revocation](../../crates/libs/fube-node/src/control/controlled/logical.rs#L177-L185).
-Its [replay gate](../../crates/libs/fube-node/src/control/controlled/logical/replay.rs#L12-L30)
-requires a live original binding for every configured peer. If A.1 exits
-before revocation the capture is short; if it exits later the binding is
-no longer live. Neither case justifies accepting whichever peers respond.
+At [FM revocation](../../crates/libs/fube-node/src/control/controlled/logical.rs)
+retain every registered peer binding ID and whether it was live. The
+[default replay gate](../../crates/libs/fube-node/src/control/controlled/logical/replay.rs)
+still requires every configured peer to be live at revocation and remain
+on that exact binding. A reconnect is not the same lifetime.
 
 ### R10a. Prove one predecessor is no longer required
 
-Keep `authorize_replay(binding, action)` strict. Add an opt-in form for
-**one** fenced predecessor, not a survivor list or a permanent change to
-peer membership. The host attests to physical termination and committed
+Keep `authorize_replay(binding, action)` strict. Use
+`authorize_replay_after_peer_exit(binding, action, closed, &predecessor)`
+for **one** fenced `ingress::Placement`, not a survivor list or a permanent
+change to peer membership. The host attests to physical termination and committed
 loss for the exact Node and replica incarnations. Fube must independently
 establish all of the following:
 
@@ -1043,9 +1045,9 @@ placement authority. Keep build replay and configured links unchanged.
 ### R10b. Replace the fenced peer
 
 Only after FM acceptance, commitment of the two-voter result and a separate
-assignment of A.2 may B and C replace A.1. Expose
+assignment of A.2 may B and C replace A.1. Call
 `LogicalNode::replace_peer_after_fencing` only under active control with
-no pending recovery grant or replay. Delegate to the
+no pending recovery grant or replay. It delegates to the
 [configured owner](../../crates/libs/fube-node/src/control/controlled/bindings.rs#L228-L281)
 and [RA](../../crates/libs/fube-ra/src/peer.rs#L404-L457), not mutable access
 to the inner Node. Preserve the [replacement sequence and errors](#peer-link-registration-and-replacement):
@@ -1060,14 +1062,24 @@ the new Idle can vote.
 
 ### R10c. Attach before application startup
 
-Expose `LogicalNode::start` with the [configured owner's contract](../../crates/libs/fube-node/src/control/controlled.rs#L482-L491).
-Allow the host to attach the bootstrapped Node, register peers, then start
-the application. The same owner must drive [cleanup](#local-supervision-after-attachment)
+Attach the bootstrapped Node, register peers, then call `LogicalNode::start`
+with the [configured owner's contract](../../crates/libs/fube-node/src/control/controlled.rs#L482-L491).
+The same owner must drive [cleanup](#local-supervision-after-attachment)
 after partial startup, terminal failure and normal shutdown. This changes
 the embedding API, not the native protocol.
 
 ### R10d. Qualify physical loss
 
+**Current evidence:** the [loopback cases](../../crates/tools/fube-cluster/src/node/report_tests/controlled/logical.rs)
+use embedded Node owners and real application children. After a Primary
+drop or Secondary application loss, the fixture processes the old Node's
+report, shuts down that owner and joins both links before delivering the
+configuration. It interrupts FM with the final result held, checks stale
+fences and survivor rebinding, verifies reads and writes, and replaces the
+peer placement on both survivors. A separate case fences partial startup.
+This is not abrupt Node process loss or a full replacement build.
+
+**Remaining qualification:**
 Use three real Node hosts and application children. Commit a write, terminate
 A.1 and its child, close both A.1 links and keep B-C live. Run with A.1 as
 Primary and as Secondary. Keep A.1 absent throughout recovery.

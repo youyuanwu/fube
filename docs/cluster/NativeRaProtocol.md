@@ -371,7 +371,7 @@ continue the swap, send the completed reply or recommend a different
 configuration, depending on the recorded result. Neither reconnection nor
 an epoch match completes a promotion. See the stricter
 [R9 replay contract](ExternalRaDispatch.md#r9-logical-fm-transport) and
-[planned R10 peer-exit checks](ExternalRaDispatch.md#r10-replay-after-peer-exit).
+[R10 peer-exit checks](ExternalRaDispatch.md#r10-replay-after-peer-exit).
 Neither native branch makes a closed socket proof of loss.
 
 ## Required boundary exchange inventory
