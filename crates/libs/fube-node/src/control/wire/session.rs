@@ -443,133 +443,33 @@ pub(super) async fn establish(
         state: state.clone(),
     };
     let (tx, incoming) = mpsc::channel(8);
-    let (actor, actions, requests): (_, &[&str], &[&str]) = match role {
-        Role::Fm => (
-            super::FM_ACTOR,
-            &[
-                "ReplicaUp",
-                "ServiceTypeNotification",
-                "AddInstanceReply",
-                "AddPrimaryReply",
-                "AddReplicaReply",
-                "DoReconfigurationReply",
-                "ChangeConfiguration",
-                "DatalossReport",
-                "ReplicaEndpointUpdated",
-                "RemoveReplicaReply",
-                "RemoveInstanceReply",
-                "DeleteReplicaReply",
-                "NodeActivateReply",
-                "NodeDeactivateReply",
-                "NodeUpdateServiceReply",
-                "ServiceTypeEnabled",
-                "ServiceTypeDisabled",
-                "ReportLoad",
-                "GenerationUpdateReject",
-                "NodeUpgradeReply",
-                "CancelApplicationUpgradeReply",
-                "NodeFabricUpgradeReply",
-                "CancelFabricUpgradeReply",
-                "PartitionNotification",
-            ],
-            &["NodeUp", "LFUMUpload"],
-        ),
-        Role::Fmm => (
-            super::FMM_ACTOR,
-            &[
-                "ReplicaUp",
-                "GenerationUpdateReject",
-                "DeleteReplicaReply",
-                "RemoveInstanceReply",
-            ],
-            &["NodeUp", "LFUMUpload"],
-        ),
-        Role::NodeToFmm => (
-            super::RA_ACTOR,
-            &["ReplicaUpReply", "GenerationUpdate", "ServiceBusy"],
-            &["GenerationProposal"],
-        ),
-        Role::Node => (
-            super::RA_ACTOR,
-            &[
-                "AddInstance",
-                "AddPrimary",
-                "AddReplica",
-                "DoReconfiguration",
-                "ChangeConfigurationReply",
-                "RemoveReplica",
-                "RemoveInstance",
-                "DeleteReplica",
-                "ReplicaUpReply",
-                "ServiceTypeNotificationReply",
-                "ReplicaEndpointUpdatedReply",
-                "NodeActivateRequest",
-                "NodeDeactivateRequest",
-                "NodeUpdateServiceRequest",
-                "ServiceTypeEnabledReply",
-                "ServiceTypeDisabledReply",
-                "GenerationUpdate",
-                "ServiceBusy",
-                "PartitionNotificationReply",
-                "NodeUpgradeRequest",
-                "CancelApplicationUpgradeRequest",
-                "NodeFabricUpgradeRequest",
-                "CancelFabricUpgradeRequest",
-            ],
-            &["GenerationProposal"],
-        ),
-        Role::Peer => (
-            super::RA_ACTOR,
-            &[
-                "CreateReplica",
-                "CreateReplicaReply",
-                "Activate",
-                "ActivateReply",
-                "Deactivate",
-                "DeactivateReply",
-                "GetLSN",
-                "GetLSNReply",
-                "DoReconfiguration",
-            ],
-            &[],
-        ),
-    };
-    let actor = ActorId::new(actor).map_err(super::err)?;
+    let actor = ActorId::new(role.receiver_actor()).map_err(super::err)?;
     let service = Ingress {
         tx,
         role,
         state: state.clone(),
     };
     let mut router = Router::new();
-    for action in actions {
-        router = router
-            .one_way(
+    for route in role.routes() {
+        let limits = IngressLimits {
+            max_body_bytes: super::LIMIT,
+        };
+        router = if route.request {
+            router.request(
                 actor,
-                *action,
-                OneWayRouteOptions::new(
-                    |_, _| Ok(()),
-                    IngressLimits {
-                        max_body_bytes: super::LIMIT,
-                    },
-                ),
+                route.action,
+                RequestRouteOptions::new(RequestPolicy::new(|_, _| Ok(()), |_, _| Ok(())), limits),
                 service.clone(),
             )
-            .map_err(super::err)?;
-    }
-    for action in requests {
-        router = router
-            .request(
+        } else {
+            router.one_way(
                 actor,
-                *action,
-                RequestRouteOptions::new(
-                    RequestPolicy::new(|_, _| Ok(()), |_, _| Ok(())),
-                    IngressLimits {
-                        max_body_bytes: super::LIMIT,
-                    },
-                ),
+                route.action,
+                OneWayRouteOptions::new(|_, _| Ok(()), limits),
                 service.clone(),
             )
-            .map_err(super::err)?;
+        }
+        .map_err(super::err)?;
     }
     let service = router.into_service().map_err(super::err)?;
     let handlers = HandlerLimits {

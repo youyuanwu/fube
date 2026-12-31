@@ -377,6 +377,11 @@ pub(super) fn discard(
     let action = Properties::from_headers(headers)
         .map_err(CodecError::invalid_payload)?
         .action;
+    if let Some(result) = super::contract::check_command(&action, src)
+        .or_else(|| super::contract::check_report(&action, src))
+    {
+        return result;
+    }
     macro_rules! body {
         ($ty:ty) => {
             decode_body::<$ty>(src, 4 * LIMIT).map(drop)
@@ -385,22 +390,7 @@ pub(super) fn discard(
     match action.as_str() {
         "GetLSN" => body!(GetLsn),
         "GetLSNReply" => body!(GetLsnReply),
-        "ReplicaEndpointUpdated"
-        | "AddInstance"
-        | "AddPrimary"
-        | "AddReplica"
-        | "RemoveReplica" => body!(AddInstance),
-        "ReplicaEndpointUpdatedReply"
-        | "AddInstanceReply"
-        | "AddPrimaryReply"
-        | "AddReplicaReply"
-        | "RemoveReplicaReply"
-        | "RemoveInstanceReply"
-        | "DeleteReplicaReply"
-        | "CreateReplicaReply" => body!(AddInstanceReply),
-        "DoReconfiguration" => body!(DoReconfiguration),
-        "DoReconfigurationReply" => body!(ConfigurationReply),
-        "ChangeConfiguration" | "DatalossReport" => body!(Configuration),
+        "CreateReplicaReply" => body!(AddInstanceReply),
         "ChangeConfigurationReply" => body!(FailoverUnitReply),
         "Activate" => body!(Activate),
         "ActivateReply" => body!(ActivateReply),
@@ -416,7 +406,6 @@ pub(super) fn discard(
         "LFUMUpload" => body!(LfumUpload),
         "GenerationProposalReply" => body!(GenerationProposalReply),
         "GenerationUpdate" => body!(GenerationUpdate),
-        "GenerationUpdateReject" => body!(GenerationNumber),
         "NodeUp" => body!(NodeUp),
         "NodeUpAck" => body!(NodeUpAck),
         "NodeUpgradeRequest" | "CancelApplicationUpgradeRequest" => body!(UpgradeDescription),
@@ -429,17 +418,6 @@ pub(super) fn discard(
         "PartitionNotificationReply" => body!(ServiceTypeUpdateReply),
         "ServiceBusy" if src.is_empty() => Ok(()),
         "CreateReplica" => body!(CreateReplica),
-        "RemoveInstance" | "DeleteReplica" => body!(RemoveInstance),
-        "ReplicaUp" | "ReplicaUpReply" => body!(ReplicaUp),
-        "ServiceTypeNotification" | "ServiceTypeNotificationReply" => {
-            body!(ServiceTypeNotification)
-        }
-        "NodeActivateRequest" | "NodeDeactivateRequest" => body!(NodeActivationRequest),
-        "NodeActivateReply" | "NodeDeactivateReply" => body!(NodeActivationReply),
-        "NodeUpdateServiceRequest" => body!(NodeUpdateServiceRequest),
-        "NodeUpdateServiceReply" => body!(NodeUpdateServiceReply),
-        "ServiceTypeEnabled" | "ServiceTypeDisabled" => body!(ServiceTypeUpdate),
-        "ServiceTypeEnabledReply" | "ServiceTypeDisabledReply" => body!(ServiceTypeUpdateReply),
         _ => Err(CodecError::invalid_payload(
             "unsupported native action retained at boundary",
         )),

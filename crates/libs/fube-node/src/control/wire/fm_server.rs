@@ -1,5 +1,5 @@
 //! Typed Node reports for the FM; ledger admission stays with the consumer.
-use super::{err, peer_intake::Payload, Headers, Properties, Result, FM_ACTOR, GENERATION_HEADER};
+use super::{err, peer_intake::Payload, Headers, Result, FM_ACTOR, GENERATION_HEADER};
 use fube_ra::protocol::{
     AddInstance, AddInstanceReply, Configuration, ConfigurationReply, GenerationNumber,
     NodeActivationReply, NodeUpdateServiceReply, Owner, ReplicaUp, ReportLoad,
@@ -44,7 +44,7 @@ impl<T> FmPayload<T> {
 }
 
 impl<T: DeserializeOwned> FmPayload<T> {
-    fn decode(
+    pub(super) fn decode(
         headers: &Headers,
         src: &mut DecodeBuf<'_>,
         action: &'static str,
@@ -80,99 +80,6 @@ pub enum FmReport {
         removing: bool,
         payload: FmPayload<AddInstanceReply>,
     },
-}
-
-impl FmReport {
-    pub(super) fn decode_parts(
-        headers: &Headers,
-        src: &mut DecodeBuf<'_>,
-    ) -> std::result::Result<Self, CodecError> {
-        let action = Properties::from_headers(headers)
-            .map_err(CodecError::invalid_payload)?
-            .action;
-        Ok(match action.as_str() {
-            "ReplicaEndpointUpdated" => Self::ReplicaEndpointUpdated(FmPayload::decode(
-                headers,
-                src,
-                "ReplicaEndpointUpdated",
-            )?),
-            "DoReconfigurationReply" => Self::DoReconfigurationReply(FmPayload::decode(
-                headers,
-                src,
-                "DoReconfigurationReply",
-            )?),
-            "ChangeConfiguration" => {
-                Self::ChangeConfiguration(FmPayload::decode(headers, src, "ChangeConfiguration")?)
-            }
-            "DatalossReport" => {
-                Self::DataLossReport(FmPayload::decode(headers, src, "DatalossReport")?)
-            }
-            "GenerationUpdateReject" => Self::GenerationUpdateReject(FmPayload::decode(
-                headers,
-                src,
-                "GenerationUpdateReject",
-            )?),
-            "ServiceTypeEnabled" => Self::ServiceTypeStatus {
-                enabled: true,
-                payload: FmPayload::decode(headers, src, "ServiceTypeEnabled")?,
-            },
-            "ServiceTypeDisabled" => Self::ServiceTypeStatus {
-                enabled: false,
-                payload: FmPayload::decode(headers, src, "ServiceTypeDisabled")?,
-            },
-            "NodeActivateReply" => Self::NodeActivationReply {
-                activate: true,
-                payload: FmPayload::decode(headers, src, "NodeActivateReply")?,
-            },
-            "NodeDeactivateReply" => Self::NodeActivationReply {
-                activate: false,
-                payload: FmPayload::decode(headers, src, "NodeDeactivateReply")?,
-            },
-            "NodeUpdateServiceReply" => Self::NodeUpdateServiceReply(FmPayload::decode(
-                headers,
-                src,
-                "NodeUpdateServiceReply",
-            )?),
-            "ReportLoad" => Self::ReportLoad(FmPayload::decode(headers, src, "ReportLoad")?),
-            "ReplicaUp" => Self::ReplicaUp(FmPayload::decode(headers, src, "ReplicaUp")?),
-            "ServiceTypeNotification" => Self::ServiceTypeNotification(FmPayload::decode(
-                headers,
-                src,
-                "ServiceTypeNotification",
-            )?),
-            "AddReplicaReply" => {
-                Self::AddReplicaReply(FmPayload::decode(headers, src, "AddReplicaReply")?)
-            }
-            "RemoveReplicaReply" => {
-                Self::RemoveReplicaReply(FmPayload::decode(headers, src, "RemoveReplicaReply")?)
-            }
-            "AddInstanceReply" => Self::LifecycleReply {
-                primary: false,
-                removing: false,
-                payload: FmPayload::decode(headers, src, "AddInstanceReply")?,
-            },
-            "AddPrimaryReply" => Self::LifecycleReply {
-                primary: true,
-                removing: false,
-                payload: FmPayload::decode(headers, src, "AddPrimaryReply")?,
-            },
-            "RemoveInstanceReply" => Self::LifecycleReply {
-                primary: false,
-                removing: true,
-                payload: FmPayload::decode(headers, src, "RemoveInstanceReply")?,
-            },
-            "DeleteReplicaReply" => Self::LifecycleReply {
-                primary: true,
-                removing: true,
-                payload: FmPayload::decode(headers, src, "DeleteReplicaReply")?,
-            },
-            _ => {
-                return Err(CodecError::invalid_payload(
-                    "unsupported native ingress; no successful ACK",
-                ))
-            }
-        })
-    }
 }
 
 #[cfg(test)]

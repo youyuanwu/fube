@@ -163,10 +163,7 @@ impl ControlledNode {
             return Ok(false);
         };
         match call.clone() {
-            wire::FmIncoming::ReplicaControl {
-                removing: false,
-                payload,
-            } if self.handover.activation().is_none() => {
+            wire::FmIncoming::AddReplica(payload) if self.handover.activation().is_none() => {
                 let (body, header) = payload.into_parts()?;
                 Ok(header == self.fm.link.generation()
                     && body.unit == state.body.unit

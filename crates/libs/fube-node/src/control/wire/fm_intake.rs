@@ -1,14 +1,12 @@
 //! Budgeted FM bodies; generation and domain admission stay in Ingress.
-use super::{err, one_way, peer_intake::Payload, Headers, Properties, Result};
+pub(in crate::control) use super::contract::Incoming;
 #[cfg(test)]
-use fube_ra::protocol::NativeReplicaRole;
-use fube_ra::protocol::{
-    AddInstance, AddInstanceReply, AddPrimary, AddReplica, DeleteReplica, DoReconfiguration,
-    GenerationHeader, GenerationUpdate, NodeActivateRequest, NodeDeactivateRequest,
-    NodeUpdateServiceRequest, Owner, RemoveInstance, ReplicaUp, ServiceTypeNotificationReply,
-    ServiceTypeUpdateReply,
-};
-use furpc::{CodecError, DecodeBuf, Error, Message};
+use super::Headers;
+use super::{err, one_way, peer_intake::Payload, Result};
+use fube_ra::protocol::{GenerationHeader, GenerationUpdate, Owner};
+#[cfg(test)]
+use furpc::{CodecError, DecodeBuf};
+use furpc::{Error, Message};
 
 #[cfg(test)]
 pub(in crate::control) fn decode_generation_update(
@@ -36,99 +34,9 @@ pub(in crate::control) fn generation_parts(
     Ok((body, generation))
 }
 
-#[derive(Clone)]
-pub(in crate::control) enum Incoming {
-    ServiceTypeStatusReply {
-        enabled: bool,
-        payload: Payload<ServiceTypeUpdateReply>,
-    },
-    NodeActivate(Payload<NodeActivateRequest>),
-    NodeDeactivate(Payload<NodeDeactivateRequest>),
-    NodeUpdateService(Payload<NodeUpdateServiceRequest>),
-    AddInstance(Payload<AddInstance>),
-    AddPrimary(Payload<AddPrimary>),
-    DoReconfiguration(Payload<DoReconfiguration>),
-    ReplicaEndpointUpdatedReply(Payload<AddInstanceReply>),
-    ReplicaControl {
-        removing: bool,
-        payload: Payload<AddReplica>,
-    },
-    RemoveInstance(Payload<RemoveInstance>),
-    DeleteReplica(Payload<DeleteReplica>),
-    ReplicaUpReply(Payload<ReplicaUp>),
-    ServiceTypeNotificationReply(Payload<ServiceTypeNotificationReply>),
-    Unsupported,
-}
-
 impl Incoming {
     pub(in crate::control) fn decode(message: &Message) -> Result<(String, Self)> {
         one_way::decode_message(message, Self::decode_parts)
-    }
-
-    pub(super) fn decode_parts(
-        headers: &Headers,
-        src: &mut DecodeBuf<'_>,
-    ) -> std::result::Result<(String, Self), CodecError> {
-        let action = Properties::from_headers(headers)
-            .map_err(CodecError::invalid_payload)?
-            .action;
-        let incoming = match action.as_str() {
-            "ServiceTypeEnabledReply" => Self::ServiceTypeStatusReply {
-                enabled: true,
-                payload: Payload::decode_parts(headers, src, "ServiceTypeEnabledReply")?,
-            },
-            "ServiceTypeDisabledReply" => Self::ServiceTypeStatusReply {
-                enabled: false,
-                payload: Payload::decode_parts(headers, src, "ServiceTypeDisabledReply")?,
-            },
-            "NodeActivateRequest" => {
-                Self::NodeActivate(Payload::decode_parts(headers, src, "NodeActivateRequest")?)
-            }
-            "NodeDeactivateRequest" => Self::NodeDeactivate(Payload::decode_parts(
-                headers,
-                src,
-                "NodeDeactivateRequest",
-            )?),
-            "NodeUpdateServiceRequest" => Self::NodeUpdateService(Payload::decode_parts(
-                headers,
-                src,
-                "NodeUpdateServiceRequest",
-            )?),
-            "AddInstance" => Self::AddInstance(Payload::decode_parts(headers, src, "AddInstance")?),
-            "AddPrimary" => Self::AddPrimary(Payload::decode_parts(headers, src, "AddPrimary")?),
-            "DoReconfiguration" => {
-                Self::DoReconfiguration(Payload::decode_parts(headers, src, "DoReconfiguration")?)
-            }
-            "ReplicaEndpointUpdatedReply" => Self::ReplicaEndpointUpdatedReply(
-                Payload::decode_parts(headers, src, "ReplicaEndpointUpdatedReply")?,
-            ),
-            "AddReplica" => Self::ReplicaControl {
-                removing: false,
-                payload: Payload::decode_parts(headers, src, "AddReplica")?,
-            },
-            "RemoveReplica" => Self::ReplicaControl {
-                removing: true,
-                payload: Payload::decode_parts(headers, src, "RemoveReplica")?,
-            },
-            "RemoveInstance" => {
-                Self::RemoveInstance(Payload::decode_parts(headers, src, "RemoveInstance")?)
-            }
-            "DeleteReplica" => {
-                Self::DeleteReplica(Payload::decode_parts(headers, src, "DeleteReplica")?)
-            }
-            "ReplicaUpReply" => {
-                Self::ReplicaUpReply(Payload::decode_parts(headers, src, "ReplicaUpReply")?)
-            }
-            "ServiceTypeNotificationReply" => Self::ServiceTypeNotificationReply(
-                Payload::decode_parts(headers, src, "ServiceTypeNotificationReply")?,
-            ),
-            _ => {
-                // Keep foreign/unknown action failures at their original admission points.
-                one_way::discard(headers, src)?;
-                Self::Unsupported
-            }
-        };
-        Ok((action, incoming))
     }
 }
 
@@ -260,23 +168,23 @@ mod tests {
                 let (action, incoming) = Incoming::decode(&message).unwrap();
                 assert_eq!(action, super::super::action(&original).unwrap());
                 match incoming {
-                    Incoming::ServiceTypeStatusReply { enabled, payload } => {
-                        let expected = if enabled {
-                            decode_service_type_enabled_reply(&original)
-                        } else {
-                            decode_service_type_disabled_reply(&original)
-                        };
-                        assert_eq!(payload.into_parts().unwrap(), expected.unwrap());
-                    }
-                    Incoming::NodeActivate(payload) => assert_eq!(
+                    Incoming::ServiceTypeEnabledReply(payload) => assert_eq!(
+                        payload.into_parts().unwrap(),
+                        decode_service_type_enabled_reply(&original).unwrap()
+                    ),
+                    Incoming::ServiceTypeDisabledReply(payload) => assert_eq!(
+                        payload.into_parts().unwrap(),
+                        decode_service_type_disabled_reply(&original).unwrap()
+                    ),
+                    Incoming::NodeActivateRequest(payload) => assert_eq!(
                         payload.into_parts().unwrap(),
                         decode_node_activate_request(&original).unwrap()
                     ),
-                    Incoming::NodeDeactivate(payload) => assert_eq!(
+                    Incoming::NodeDeactivateRequest(payload) => assert_eq!(
                         payload.into_parts().unwrap(),
                         decode_node_deactivate_request(&original).unwrap()
                     ),
-                    Incoming::NodeUpdateService(payload) => assert_eq!(
+                    Incoming::NodeUpdateServiceRequest(payload) => assert_eq!(
                         payload.into_parts().unwrap(),
                         decode_node_update_service_request(&original).unwrap()
                     ),
@@ -296,14 +204,14 @@ mod tests {
                         payload.into_parts().unwrap(),
                         decode_replica_endpoint_updated_reply(&original).unwrap()
                     ),
-                    Incoming::ReplicaControl { removing, payload } => {
-                        let expected = if removing {
-                            decode_remove_replica(&original)
-                        } else {
-                            decode_add_replica(&original)
-                        };
-                        assert_eq!(payload.into_parts().unwrap(), expected.unwrap());
-                    }
+                    Incoming::AddReplica(payload) => assert_eq!(
+                        payload.into_parts().unwrap(),
+                        decode_add_replica(&original).unwrap()
+                    ),
+                    Incoming::RemoveReplica(payload) => assert_eq!(
+                        payload.into_parts().unwrap(),
+                        decode_remove_replica(&original).unwrap()
+                    ),
                     Incoming::RemoveInstance(payload) => assert_eq!(
                         payload.into_parts().unwrap(),
                         decode_remove_instance(&original).unwrap()
@@ -339,7 +247,8 @@ mod tests {
         ] {
             if id != header::ACTION {
                 let missing = rebuild(&original, original.body().clone(), |header| header != id);
-                let (_, Incoming::NodeActivate(payload)) = Incoming::decode(&missing).unwrap()
+                let (_, Incoming::NodeActivateRequest(payload)) =
+                    Incoming::decode(&missing).unwrap()
                 else {
                     panic!("expected a decoded NodeActivate payload");
                 };
@@ -363,7 +272,8 @@ mod tests {
                 )
                 .build()
                 .unwrap();
-            let (_, Incoming::NodeActivate(payload)) = Incoming::decode(&duplicate).unwrap() else {
+            let (_, Incoming::NodeActivateRequest(payload)) = Incoming::decode(&duplicate).unwrap()
+            else {
                 panic!("expected a decoded NodeActivate payload");
             };
             assert_eq!(

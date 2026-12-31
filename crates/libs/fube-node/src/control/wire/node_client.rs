@@ -26,7 +26,7 @@ impl<T: Serialize> NodeRequest<T> {
 }
 
 impl<T: Clone> NodeRequest<T> {
-    fn new(
+    pub(super) fn new(
         body: &T,
         action: &str,
         high_priority: bool,
@@ -43,43 +43,6 @@ impl<T: Clone> NodeRequest<T> {
     }
 }
 
-impl NodeRequest<AddInstance> {
-    pub fn add_instance(body: &AddInstance, generation: &GenerationHeader) -> Result<Self> {
-        Self::new(body, "AddInstance", true, generation)
-    }
-
-    pub fn add_primary(body: &AddPrimary, generation: &GenerationHeader) -> Result<Self> {
-        Self::new(body, "AddPrimary", true, generation)
-    }
-
-    pub fn add_replica(body: &AddReplica, generation: &GenerationHeader) -> Result<Self> {
-        Self::new(body, "AddReplica", true, generation)
-    }
-
-    pub fn remove_replica(body: &RemoveReplica, generation: &GenerationHeader) -> Result<Self> {
-        Self::new(body, "RemoveReplica", true, generation)
-    }
-}
-
-impl NodeRequest<RemoveInstance> {
-    pub fn remove_instance(body: &RemoveInstance, generation: &GenerationHeader) -> Result<Self> {
-        Self::new(body, "RemoveInstance", true, generation)
-    }
-
-    pub fn delete_replica(body: &DeleteReplica, generation: &GenerationHeader) -> Result<Self> {
-        Self::new(body, "DeleteReplica", true, generation)
-    }
-}
-
-impl NodeRequest<DoReconfiguration> {
-    pub fn do_reconfiguration(
-        body: &DoReconfiguration,
-        generation: &GenerationHeader,
-    ) -> Result<Self> {
-        Self::new(body, "DoReconfiguration", true, generation)
-    }
-}
-
 impl NodeRequest<FailoverUnitReply> {
     pub fn change_configuration_reply(
         body: &FailoverUnitReply,
@@ -89,71 +52,15 @@ impl NodeRequest<FailoverUnitReply> {
     }
 }
 
-impl NodeRequest<AddInstanceReply> {
-    pub fn replica_endpoint_updated_reply(
-        body: &AddInstanceReply,
-        generation: &GenerationHeader,
-    ) -> Result<Self> {
-        Self::new(body, "ReplicaEndpointUpdatedReply", false, generation)
-    }
-}
-
 impl NodeRequest<ReplicaUp> {
-    pub fn replica_up_reply(body: &ReplicaUp, generation: &GenerationHeader) -> Result<Self> {
+    pub(super) fn check_replica_owner(
+        body: &ReplicaUp,
+        generation: &GenerationHeader,
+    ) -> Result<()> {
         if body.from_fmm != generation.for_fm_replica {
             return Err("ReplicaUpReply owner mismatch".into());
         }
-        Self::new(body, "ReplicaUpReply", true, generation)
-    }
-}
-
-impl NodeRequest<ServiceTypeNotificationReply> {
-    pub fn service_type_notification_reply(
-        body: &ServiceTypeNotificationReply,
-        generation: &GenerationHeader,
-    ) -> Result<Self> {
-        Self::new(body, "ServiceTypeNotificationReply", false, generation)
-    }
-}
-
-impl NodeRequest<ServiceTypeUpdateReply> {
-    pub fn service_type_enabled_reply(
-        body: &ServiceTypeUpdateReply,
-        generation: &GenerationHeader,
-    ) -> Result<Self> {
-        Self::new(body, "ServiceTypeEnabledReply", false, generation)
-    }
-
-    pub fn service_type_disabled_reply(
-        body: &ServiceTypeUpdateReply,
-        generation: &GenerationHeader,
-    ) -> Result<Self> {
-        Self::new(body, "ServiceTypeDisabledReply", false, generation)
-    }
-}
-
-impl NodeRequest<NodeActivationRequest> {
-    pub fn node_activate(
-        body: &NodeActivateRequest,
-        generation: &GenerationHeader,
-    ) -> Result<Self> {
-        Self::new(body, "NodeActivateRequest", false, generation)
-    }
-
-    pub fn node_deactivate(
-        body: &NodeDeactivateRequest,
-        generation: &GenerationHeader,
-    ) -> Result<Self> {
-        Self::new(body, "NodeDeactivateRequest", false, generation)
-    }
-}
-
-impl NodeRequest<NodeUpdateServiceRequest> {
-    pub fn node_update_service(
-        body: &NodeUpdateServiceRequest,
-        generation: &GenerationHeader,
-    ) -> Result<Self> {
-        Self::new(body, "NodeUpdateServiceRequest", false, generation)
+        Ok(())
     }
 }
 

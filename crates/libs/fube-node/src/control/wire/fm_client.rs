@@ -25,47 +25,31 @@ impl FmClient {
 
     pub(in crate::control) async fn send(&mut self, effect: &Effect) -> Result<()> {
         match effect {
-            Effect::NodeActivateReply(body) => {
-                self.send_body(body, "NodeActivateReply", false).await
-            }
-            Effect::NodeDeactivateReply(body) => {
-                self.send_body(body, "NodeDeactivateReply", false).await
-            }
-            Effect::NodeUpdateServiceReply(body) => {
-                self.send_body(body, "NodeUpdateServiceReply", false).await
-            }
-            Effect::Reply(body) => self.send_body(body, "AddInstanceReply", true).await,
-            Effect::DoReconfigurationReply(body) => {
-                self.send_body(body, "DoReconfigurationReply", true).await
-            }
-            Effect::ChangeConfiguration(body) => {
-                self.send_body(body, "ChangeConfiguration", true).await
-            }
-            Effect::DataLossReport(body) => self.send_body(body, "DatalossReport", true).await,
-            Effect::ReplicaEndpointUpdated(body) => {
-                self.send_body(body, "ReplicaEndpointUpdated", false).await
-            }
-            Effect::PrimaryReply(body) => self.send_body(body, "AddPrimaryReply", true).await,
-            Effect::AddReplicaReply(body) => self.send_body(body, "AddReplicaReply", true).await,
-            Effect::RemoveReplicaReply(body) => {
-                self.send_body(body, "RemoveReplicaReply", true).await
-            }
-            Effect::RemoveReply(body) => self.send_body(body, "RemoveInstanceReply", true).await,
-            Effect::DeleteReplicaReply(body) => {
-                self.send_body(body, "DeleteReplicaReply", true).await
-            }
+            Effect::NodeActivateReply(body) => self.node_activate_reply(body).await,
+            Effect::NodeDeactivateReply(body) => self.node_deactivate_reply(body).await,
+            Effect::NodeUpdateServiceReply(body) => self.node_update_service_reply(body).await,
+            Effect::Reply(body) => self.add_instance_reply(body).await,
+            Effect::DoReconfigurationReply(body) => self.do_reconfiguration_reply(body).await,
+            Effect::ChangeConfiguration(body) => self.change_configuration(body).await,
+            Effect::DataLossReport(body) => self.data_loss_report(body).await,
+            Effect::ReplicaEndpointUpdated(body) => self.replica_endpoint_updated(body).await,
+            Effect::PrimaryReply(body) => self.add_primary_reply(body).await,
+            Effect::AddReplicaReply(body) => self.add_replica_reply(body).await,
+            Effect::RemoveReplicaReply(body) => self.remove_replica_reply(body).await,
+            Effect::RemoveReply(body) => self.remove_instance_reply(body).await,
+            Effect::DeleteReplicaReply(body) => self.delete_replica_reply(body).await,
             Effect::ServiceTypeStatus {
                 enabled: true,
                 body,
-            } => self.send_body(body, "ServiceTypeEnabled", false).await,
+            } => self.service_type_enabled(body).await,
             Effect::ServiceTypeStatus {
                 enabled: false,
                 body,
-            } => self.send_body(body, "ServiceTypeDisabled", false).await,
-            Effect::ReportLoad(body) => self.send_body(body, "ReportLoad", false).await,
+            } => self.service_type_disabled(body).await,
+            Effect::ReportLoad(body) => self.report_load(body).await,
             Effect::ServiceTypeWorkCaptured {
                 body: Some(body), ..
-            } => self.send_body(body, "ServiceTypeNotification", false).await,
+            } => self.service_type_notification(body).await,
             Effect::ReplicaUp(body) => self.replica_up(body).await,
             _ => Err("unsupported FM control effect".into()),
         }
@@ -75,18 +59,17 @@ impl FmClient {
         if body.from_fmm != (self.actor == FMM_ACTOR) {
             return Err("ReplicaUp belongs to another manager".into());
         }
-        self.send_body(body, "ReplicaUp", true).await
+        self.send_replica_up(body).await
     }
 
     pub(in crate::control) async fn generation_update_reject(
         &mut self,
         proposed: &GenerationNumber,
     ) -> Result<()> {
-        self.send_body(proposed, "GenerationUpdateReject", true)
-            .await
+        self.send_generation_reject(proposed).await
     }
 
-    async fn send_body<T: Serialize + Sync>(
+    pub(super) async fn send_body<T: Serialize + Sync>(
         &mut self,
         body: &T,
         action: &str,

@@ -772,6 +772,16 @@ durability across Node loss nor exactly-once network delivery.
 
 ### R9a-b. Typed operations on configured links
 
+**Implemented first slice:** the [wire contract](../../crates/libs/fube-node/src/control/wire/contract.rs)
+generates request constructors and intake variants for 15 FM commands,
+plus typed sends and `FmReport` decoding for 19 one-way results and reports.
+The same rows drive bounded raw body checks. All configured roles share
+route definitions between router registration and envelope validation,
+including the narrower FMM allowlists. The public `NodeRequest` and
+`FmReport` APIs are unchanged. Bootstrap correlations, generation updates,
+upgrade and partition operations, deprecated calls and peer codecs still
+use specialized bindings. This does not change handover admission.
+
 **R9a:** Declare each supported operation once in Rust. Generate typed
 clients, distinct operation variants, receiver registration, dispatch and
 envelope checks from the same rows. Include direction, receiving actor,
@@ -899,7 +909,7 @@ pairs into logical routing. Preserve Kuberic's exact successor, fresh
 generation, parent rechecks and inventory policy. Its
 [serial negotiation](https://github.com/youyuanwu/kuberic/blob/4c36c3ff20e9ea0cd9c65211162e018aa38eecc0/kuberic-fm/src/recovery.rs#L572-L652)
 waits for LFUM immediately after sending `GenerationUpdate`, with a
-[three-second receive deadline](../../crates/libs/fube-node/src/control/wire.rs#L362-L364)
+[three-second receive deadline](../../crates/libs/fube-node/src/control/wire.rs#L215-L217)
 inside a [45-second recovery budget](https://github.com/youyuanwu/kuberic/blob/4c36c3ff20e9ea0cd9c65211162e018aa38eecc0/kuberic-fm/src/runtime.rs#L315-L319).
 Coordinate readiness before starting that exchange or explicitly budget
 the wait for copy. Delay discovery and copy independently, including a

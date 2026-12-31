@@ -324,38 +324,39 @@ impl Ingress {
         node.admit_fm(source, &generation).map_err(err)?;
         if stopping
             && !matches!(
-                action,
-                "DeleteReplica"
-                    | "RemoveInstance"
-                    | "ReplicaUpReply"
-                    | "ServiceTypeNotificationReply"
-                    | "ServiceTypeEnabledReply"
-                    | "ServiceTypeDisabledReply"
-                    | "ReplicaEndpointUpdatedReply"
+                incoming,
+                wire::FmIncoming::DeleteReplica(_)
+                    | wire::FmIncoming::RemoveInstance(_)
+                    | wire::FmIncoming::ReplicaUpReply(_)
+                    | wire::FmIncoming::ServiceTypeNotificationReply(_)
+                    | wire::FmIncoming::ServiceTypeEnabledReply(_)
+                    | wire::FmIncoming::ServiceTypeDisabledReply(_)
+                    | wire::FmIncoming::ReplicaEndpointUpdatedReply(_)
             )
         {
             return Err("new lifecycle intent is not admitted during shutdown".into());
         }
         let mut acknowledgement = None;
         let result = match incoming.clone() {
-            wire::FmIncoming::ServiceTypeStatusReply { enabled, payload } => {
+            wire::FmIncoming::ServiceTypeEnabledReply(payload)
+            | wire::FmIncoming::ServiceTypeDisabledReply(payload) => {
                 let (body, generation) = payload.into_parts()?;
                 node.fm_work(FmWork::TypeStatusReply(
-                    enabled,
+                    matches!(incoming, wire::FmIncoming::ServiceTypeEnabledReply(_)),
                     body,
                     source.clone(),
                     generation,
                 ))
             }
-            wire::FmIncoming::NodeActivate(payload) => {
+            wire::FmIncoming::NodeActivateRequest(payload) => {
                 let (body, generation) = payload.into_parts()?;
                 node.fm_work(FmWork::NodeActivate(body, source.clone(), generation))
             }
-            wire::FmIncoming::NodeDeactivate(payload) => {
+            wire::FmIncoming::NodeDeactivateRequest(payload) => {
                 let (body, generation) = payload.into_parts()?;
                 node.fm_work(FmWork::NodeDeactivate(body, source.clone(), generation))
             }
-            wire::FmIncoming::NodeUpdateService(payload) => {
+            wire::FmIncoming::NodeUpdateServiceRequest(payload) => {
                 let (body, generation) = payload.into_parts()?;
                 node.fm_work(FmWork::NodeUpdateService(
                     Box::new(body),
@@ -390,7 +391,7 @@ impl Ingress {
                 let (body, generation) = payload.into_parts()?;
                 node.endpoint_reply_from_fm(body, source, &generation)
             }
-            wire::FmIncoming::ReplicaControl { removing, payload } => {
+            wire::FmIncoming::AddReplica(payload) | wire::FmIncoming::RemoveReplica(payload) => {
                 let (body, generation) = payload.into_parts()?;
                 self.description(&body.unit, &body.service)?;
                 let peer = self
@@ -400,7 +401,7 @@ impl Ingress {
                     .filter(|_| self.coordinating || self.profile.mesh_peers())
                     .ok_or("replica control requires the original coordinating Primary")?;
                 self.idle_target(&body.unit.id, &body.replica, peer)?;
-                if removing {
+                if matches!(incoming, wire::FmIncoming::RemoveReplica(_)) {
                     node.remove_replica_from_fm(body, source, &generation)
                 } else {
                     node.add_replica_from_fm(body, source, &generation)

@@ -14,6 +14,7 @@ use std::{
 use tokio::time::Instant;
 
 mod bootstrap;
+mod contract;
 mod fm_client;
 mod fm_intake;
 mod fm_server;
@@ -139,132 +140,6 @@ fn bounded_headers(headers: &Headers) -> furpc::Result<()> {
     }
     Ok(())
 }
-fn fm_profile(role: Role, props: &Properties) -> furpc::Result<()> {
-    if props.actor != role.manager_actor()
-        || (role.is_master()
-            && !matches!(
-                props.action.as_str(),
-                "NodeUp"
-                    | "LFUMUpload"
-                    | "ReplicaUp"
-                    | "GenerationUpdateReject"
-                    | "DeleteReplicaReply"
-                    | "RemoveInstanceReply"
-            ))
-        || props.uncorrelated_reply
-        || !matches!(
-            props.action.as_str(),
-            "NodeUp"
-                | "LFUMUpload"
-                | "ReplicaUp"
-                | "ServiceTypeNotification"
-                | "AddInstanceReply"
-                | "AddPrimaryReply"
-                | "AddReplicaReply"
-                | "DoReconfigurationReply"
-                | "ChangeConfiguration"
-                | "DatalossReport"
-                | "ReplicaEndpointUpdated"
-                | "RemoveReplicaReply"
-                | "RemoveInstanceReply"
-                | "DeleteReplicaReply"
-                | "NodeActivateReply"
-                | "NodeDeactivateReply"
-                | "NodeUpdateServiceReply"
-                | "ServiceTypeEnabled"
-                | "ServiceTypeDisabled"
-                | "ReportLoad"
-                | "GenerationUpdateReject"
-                | "NodeUpgradeReply"
-                | "CancelApplicationUpgradeReply"
-                | "NodeFabricUpgradeReply"
-                | "CancelFabricUpgradeReply"
-                | "PartitionNotification"
-        )
-        || props.expects_reply != matches!(props.action.as_str(), "NodeUp" | "LFUMUpload")
-        || props.high_priority
-            != matches!(
-                props.action.as_str(),
-                "NodeUp"
-                    | "LFUMUpload"
-                    | "ReplicaUp"
-                    | "AddInstanceReply"
-                    | "AddPrimaryReply"
-                    | "AddReplicaReply"
-                    | "DoReconfigurationReply"
-                    | "ChangeConfiguration"
-                    | "DatalossReport"
-                    | "RemoveReplicaReply"
-                    | "RemoveInstanceReply"
-                    | "DeleteReplicaReply"
-                    | "GenerationUpdateReject"
-                    | "NodeFabricUpgradeReply"
-                    | "CancelFabricUpgradeReply"
-            )
-    {
-        return Err(furpc::Error::Protocol("unsupported FM ingress"));
-    }
-    Ok(())
-}
-fn node_profile(role: Role, props: &Properties) -> furpc::Result<()> {
-    if props.actor != RA_ACTOR
-        || (role.is_master()
-            && !matches!(
-                props.action.as_str(),
-                "ReplicaUpReply" | "GenerationProposal" | "GenerationUpdate" | "ServiceBusy"
-            ))
-        || props.expects_reply != (props.action == "GenerationProposal")
-        || props.uncorrelated_reply
-        || props.high_priority
-            != matches!(
-                props.action.as_str(),
-                "AddInstance"
-                    | "AddPrimary"
-                    | "AddReplica"
-                    | "DoReconfiguration"
-                    | "ChangeConfigurationReply"
-                    | "RemoveReplica"
-                    | "RemoveInstance"
-                    | "DeleteReplica"
-                    | "ReplicaUpReply"
-                    | "GenerationProposal"
-                    | "GenerationUpdate"
-                    | "NodeFabricUpgradeRequest"
-                    | "CancelFabricUpgradeRequest"
-                    | "ServiceBusy"
-            )
-        || !matches!(
-            props.action.as_str(),
-            "AddInstance"
-                | "AddPrimary"
-                | "AddReplica"
-                | "DoReconfiguration"
-                | "ChangeConfigurationReply"
-                | "RemoveReplica"
-                | "RemoveInstance"
-                | "DeleteReplica"
-                | "ReplicaUpReply"
-                | "ServiceTypeNotificationReply"
-                | "ReplicaEndpointUpdatedReply"
-                | "NodeActivateRequest"
-                | "NodeDeactivateRequest"
-                | "NodeUpdateServiceRequest"
-                | "ServiceTypeEnabledReply"
-                | "ServiceTypeDisabledReply"
-                | "GenerationProposal"
-                | "GenerationUpdate"
-                | "ServiceBusy"
-                | "PartitionNotificationReply"
-                | "NodeUpgradeRequest"
-                | "CancelApplicationUpgradeRequest"
-                | "NodeFabricUpgradeRequest"
-                | "CancelFabricUpgradeRequest"
-        )
-    {
-        return Err(furpc::Error::Protocol("unsupported node ingress"));
-    }
-    Ok(())
-}
 fn ack(message: &Message, props: &Properties) -> furpc::Result<()> {
     bounded(message)?;
     if !matches!(
@@ -293,22 +168,7 @@ fn proposal_ack(message: &Message, props: &Properties) -> furpc::Result<()> {
     Ok(())
 }
 fn peer_profile(headers: &Headers, props: &Properties) -> furpc::Result<()> {
-    if props.actor != RA_ACTOR
-        || !props.high_priority
-        || props.expects_reply
-        || props.uncorrelated_reply
-        || !matches!(
-            props.action.as_str(),
-            "CreateReplica"
-                | "CreateReplicaReply"
-                | "Activate"
-                | "ActivateReply"
-                | "Deactivate"
-                | "DeactivateReply"
-                | "GetLSN"
-                | "GetLSNReply"
-                | "DoReconfiguration"
-        )
+    if !Role::Peer.accepts(props)
         || headers
             .records()
             .filter(|header| header.id().get() == GENERATION_HEADER)
@@ -322,11 +182,18 @@ fn peer_profile(headers: &Headers, props: &Properties) -> furpc::Result<()> {
 fn inbound(role: Role, message: &Message) -> furpc::Result<()> {
     let props = Properties::new(message)?;
     bounded(message)?;
-    match role {
-        Role::Fm | Role::Fmm => fm_profile(role, &props),
-        Role::Node | Role::NodeToFmm => node_profile(role, &props),
-        Role::Peer => peer_profile(message.headers(), &props),
+    profile(role, message.headers(), &props)
+}
+fn profile(role: Role, headers: &Headers, props: &Properties) -> furpc::Result<()> {
+    let error = match role {
+        Role::Fm | Role::Fmm => "unsupported FM ingress",
+        Role::Node | Role::NodeToFmm => "unsupported node ingress",
+        Role::Peer => return peer_profile(headers, props),
+    };
+    if !role.accepts(props) {
+        return Err(furpc::Error::Protocol(error));
     }
+    Ok(())
 }
 fn outbound(role: Role, message: &Message, request: bool) -> furpc::Result<()> {
     bounded(message)?;
@@ -335,29 +202,15 @@ fn outbound(role: Role, message: &Message, request: bool) -> furpc::Result<()> {
 fn outbound_headers(role: Role, headers: &Headers, request: bool) -> furpc::Result<()> {
     bounded_headers(headers)?;
     let mut props = Properties::from_headers(headers)?;
-    match role {
-        Role::Fm | Role::Fmm => {
-            if request != (props.action == "GenerationProposal") {
-                return Err(furpc::Error::Protocol("wrong FM send mechanism"));
-            }
-            props.expects_reply = props.action == "GenerationProposal";
-            node_profile(role, &props)
+    if role == Role::Peer {
+        if request {
+            return Err(furpc::Error::Protocol("peer traffic is one-way"));
         }
-        Role::Node | Role::NodeToFmm => {
-            if request != matches!(props.action.as_str(), "NodeUp" | "LFUMUpload") {
-                return Err(furpc::Error::Protocol("wrong node send mechanism"));
-            }
-            // RPC adds ExpectsReply below outbound policy.
-            props.expects_reply = matches!(props.action.as_str(), "NodeUp" | "LFUMUpload");
-            fm_profile(role, &props)
-        }
-        Role::Peer => {
-            if request {
-                return Err(furpc::Error::Protocol("peer traffic is one-way"));
-            }
-            peer_profile(headers, &props)
-        }
+    } else {
+        // RPC adds ExpectsReply below outbound policy.
+        props.expects_reply = request;
     }
+    profile(role.counterpart(), headers, &props)
 }
 pub fn deadline() -> Instant {
     Instant::now() + Duration::from_secs(3)
