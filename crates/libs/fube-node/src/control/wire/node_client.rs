@@ -1,6 +1,6 @@
 //! FM-to-Node profiles; selection, generation advancement and retries stay in FM.
 use super::{
-    contract::{GENERATION_UPDATE, SERVICE_BUSY},
+    contract::{DEPRECATED_REPLY, GENERATION_UPDATE, SERVICE_BUSY},
     err, one_way, Link, Result, Role, LIMIT,
 };
 use fube_ra::protocol::*;
@@ -43,6 +43,20 @@ impl<T: Clone> NodeRequest<T> {
             Some(generation),
         )
         .map(Self)
+    }
+}
+
+impl NodeRequest<FailoverUnitReply> {
+    pub fn change_configuration_reply(
+        body: &FailoverUnitReply,
+        generation: &GenerationHeader,
+    ) -> Result<Self> {
+        Self::new(
+            body,
+            DEPRECATED_REPLY.action,
+            DEPRECATED_REPLY.high_priority,
+            generation,
+        )
     }
 }
 

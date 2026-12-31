@@ -1,11 +1,15 @@
 //! One-way RA operations on the original manager link. Hosting completions
 //! and retry scheduling remain with the caller, not the transport.
-use super::{bootstrap::unique, err, one_way, FmClient, Headers, Incoming, Link, Result};
+use super::{
+    bootstrap::unique,
+    contract::{ManagerCommand, ManagerResult},
+    err, one_way, FmClient, Headers, Incoming, Link, Result,
+};
 use fube_ra::{
     entity::{Disposition, Executor, Upgrade, UpgradeProgress},
     protocol::*,
 };
-use furpc::{header, CodecError, HeaderId};
+use furpc::{header, CodecError, DecodeBuf, HeaderId};
 
 #[derive(Clone)]
 pub(in crate::control) enum Operation {
@@ -47,6 +51,63 @@ pub(super) fn generation(headers: &Headers) -> std::result::Result<GenerationHea
     )
     .map_err(CodecError::invalid_payload)?;
     super::decode(record.value()).map_err(CodecError::invalid_payload)
+}
+
+pub(super) fn command(
+    action: &str,
+    headers: &Headers,
+    src: &mut DecodeBuf<'_>,
+) -> std::result::Result<Operation, CodecError> {
+    use ManagerCommand::*;
+    let header = generation(headers)?;
+    Ok(match ManagerCommand::decode_action(action, headers, src)? {
+        NodeUpgradeRequest(body) => Operation::Upgrade(
+            Upgrade::Application(Box::new(body.into_body())),
+            false,
+            header,
+        ),
+        CancelApplicationUpgradeRequest(body) => Operation::Upgrade(
+            Upgrade::Application(Box::new(body.into_body())),
+            true,
+            header,
+        ),
+        NodeFabricUpgradeRequest(body) => {
+            Operation::Upgrade(Upgrade::Fabric(body.into_body()), false, header)
+        }
+        CancelFabricUpgradeRequest(body) => {
+            Operation::Upgrade(Upgrade::Fabric(body.into_body()), true, header)
+        }
+        PartitionNotificationReply(body) => Operation::Partition(body.into_body(), header),
+        Unsupported => return Err(CodecError::invalid_payload("unsupported manager command")),
+    })
+}
+
+pub(super) fn report(
+    action: &str,
+    headers: &Headers,
+    src: &mut DecodeBuf<'_>,
+) -> std::result::Result<ManagerReport, CodecError> {
+    use ManagerResult::*;
+    check(headers)?;
+    Ok(match ManagerResult::decode_action(action, headers, src)? {
+        NodeUpgradeReply(body) => ManagerReport::Application {
+            cancel: false,
+            body: body.into_body(),
+        },
+        CancelApplicationUpgradeReply(body) => ManagerReport::Application {
+            cancel: true,
+            body: body.into_body(),
+        },
+        NodeFabricUpgradeReply(body) => ManagerReport::Fabric {
+            cancel: false,
+            body: body.into_body(),
+        },
+        CancelFabricUpgradeReply(body) => ManagerReport::Fabric {
+            cancel: true,
+            body: body.into_body(),
+        },
+        PartitionNotification(body) => ManagerReport::Partitions(body.into_body()),
+    })
 }
 
 impl Incoming {

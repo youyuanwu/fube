@@ -2,7 +2,7 @@
 use super::{
     bootstrap::decode_body,
     bounded,
-    contract::{self, GENERATION_UPDATE, SERVICE_BUSY},
+    contract::{self, DEPRECATED_REPLY, GENERATION_UPDATE, SERVICE_BUSY},
     deadline, err, fm_intake,
     fm_server::FmReport,
     outbound_headers, peer_intake,
@@ -270,7 +270,14 @@ fn node(headers: &Headers, src: &mut DecodeBuf<'_>) -> std::result::Result<Call,
             peer_intake::Payload::decode_parts(headers, src, GENERATION_UPDATE.action)
                 .map(Call::GenerationUpdate)
         }
-        _ => contract::node_call(&action, headers, src),
+        action if action == DEPRECATED_REPLY.action => {
+            peer_intake::Payload::decode_parts(headers, src, DEPRECATED_REPLY.action)
+                .map(Call::Deprecated)
+        }
+        action if contract::manager_command(action) => {
+            super::operations::command(action, headers, src).map(|op| Call::Operation(Box::new(op)))
+        }
+        _ => fm_intake::Incoming::decode_action(&action, headers, src).map(Call::Fm),
     }
 }
 
@@ -353,7 +360,7 @@ impl OneWaySlot {
                 Role::Node => node,
                 Role::NodeToFmm => master_node,
                 Role::Peer => peer,
-                Role::Fm | Role::Fmm => contract::fm_call,
+                Role::Fm | Role::Fmm => super::fm_server::decode,
             };
             let decoder = IntakeDecoder {
                 headers: self.request.headers().clone(),
@@ -393,22 +400,7 @@ pub(super) fn discard(
     let action = Properties::from_headers(headers)
         .map_err(CodecError::invalid_payload)?
         .action;
-    if let Some(result) = super::contract::check_command(&action, src)
-        .or_else(|| super::contract::check_report(&action, src))
-        .or_else(|| super::contract::check_peer(&action, src))
-        .or_else(|| super::contract::check_exchange(&action, src))
-    {
-        return result;
-    }
-    match action.as_str() {
-        action if action == GENERATION_UPDATE.action => {
-            decode_body::<GenerationUpdate>(src, 4 * LIMIT).map(drop)
-        }
-        action if action == SERVICE_BUSY.action && src.is_empty() => Ok(()),
-        _ => Err(CodecError::invalid_payload(
-            "unsupported native action retained at boundary",
-        )),
-    }
+    contract::check_body(&action, src)
 }
 
 #[cfg(test)]

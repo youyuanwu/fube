@@ -1,12 +1,16 @@
 //! Typed Node reports for the FM; ledger admission stays with the consumer.
-use super::{err, peer_intake::Payload, Headers, Result, FM_ACTOR, GENERATION_HEADER};
+use super::{
+    contract::{self, WireReport},
+    err, one_way, operations,
+    peer_intake::Payload,
+    Headers, Properties, Result, FM_ACTOR, GENERATION_HEADER,
+};
 use fube_ra::protocol::{
     AddInstance, AddInstanceReply, Configuration, ConfigurationReply, GenerationNumber,
     NodeActivationReply, NodeUpdateServiceReply, Owner, ReplicaUp, ReportLoad,
     ServiceTypeNotification, ServiceTypeUpdate, FMM_ACTOR,
 };
 use furpc::{CodecError, DecodeBuf, Error};
-use serde::de::DeserializeOwned;
 
 /// A decoded report with original factory-header checks deferred to FM admission.
 #[derive(Clone)]
@@ -43,16 +47,6 @@ impl<T> FmPayload<T> {
     }
 }
 
-impl<T: DeserializeOwned> FmPayload<T> {
-    pub(super) fn decode(
-        headers: &Headers,
-        src: &mut DecodeBuf<'_>,
-        action: &'static str,
-    ) -> std::result::Result<Self, CodecError> {
-        Payload::decode_parts(headers, src, action).map(Self)
-    }
-}
-
 /// Original-invocation input handoff, not ledger mutation or a semantic ACK.
 #[derive(Clone)]
 pub enum FmReport {
@@ -82,6 +76,77 @@ pub enum FmReport {
     },
 }
 
+pub(super) fn decode(
+    headers: &Headers,
+    src: &mut DecodeBuf<'_>,
+) -> std::result::Result<one_way::Call, CodecError> {
+    let action = Properties::from_headers(headers)
+        .map_err(CodecError::invalid_payload)?
+        .action;
+    if contract::manager_result(&action) {
+        let report = operations::report(&action, headers, src)?;
+        return Ok(one_way::Call::ManagerReport(Box::new(report)));
+    }
+    Ok(one_way::Call::Report(
+        WireReport::decode_action(&action, headers, src)?.into(),
+    ))
+}
+
+impl From<WireReport> for FmReport {
+    fn from(report: WireReport) -> Self {
+        use WireReport::*;
+        match report {
+            AddReplicaReply(p) => Self::AddReplicaReply(FmPayload(p)),
+            RemoveReplicaReply(p) => Self::RemoveReplicaReply(FmPayload(p)),
+            AddInstanceReply(p) => Self::LifecycleReply {
+                primary: false,
+                removing: false,
+                payload: FmPayload(p),
+            },
+            AddPrimaryReply(p) => Self::LifecycleReply {
+                primary: true,
+                removing: false,
+                payload: FmPayload(p),
+            },
+            RemoveInstanceReply(p) => Self::LifecycleReply {
+                primary: false,
+                removing: true,
+                payload: FmPayload(p),
+            },
+            DeleteReplicaReply(p) => Self::LifecycleReply {
+                primary: true,
+                removing: true,
+                payload: FmPayload(p),
+            },
+            ReplicaEndpointUpdated(p) => Self::ReplicaEndpointUpdated(FmPayload(p)),
+            DoReconfigurationReply(p) => Self::DoReconfigurationReply(FmPayload(p)),
+            ChangeConfiguration(p) => Self::ChangeConfiguration(FmPayload(p)),
+            DatalossReport(p) => Self::DataLossReport(FmPayload(p)),
+            GenerationUpdateReject(p) => Self::GenerationUpdateReject(FmPayload(p)),
+            ReplicaUp(p) => Self::ReplicaUp(FmPayload(p)),
+            NodeActivateReply(p) => Self::NodeActivationReply {
+                activate: true,
+                payload: FmPayload(p),
+            },
+            NodeDeactivateReply(p) => Self::NodeActivationReply {
+                activate: false,
+                payload: FmPayload(p),
+            },
+            NodeUpdateServiceReply(p) => Self::NodeUpdateServiceReply(FmPayload(p)),
+            ReportLoad(p) => Self::ReportLoad(FmPayload(p)),
+            ServiceTypeNotification(p) => Self::ServiceTypeNotification(FmPayload(p)),
+            ServiceTypeEnabled(p) => Self::ServiceTypeStatus {
+                enabled: true,
+                payload: FmPayload(p),
+            },
+            ServiceTypeDisabled(p) => Self::ServiceTypeStatus {
+                enabled: false,
+                payload: FmPayload(p),
+            },
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::{one_way, tests::links, LIMIT};
@@ -91,7 +156,7 @@ mod tests {
     use furpc::{header, Body, HeaderId, Message};
 
     fn decode(message: &Message) -> Result<FmReport> {
-        match one_way::decode_message(message, super::super::contract::fm_call)? {
+        match one_way::decode_message(message, super::decode)? {
             one_way::Call::Report(report) => Ok(report),
             _ => Err("expected FM report".into()),
         }

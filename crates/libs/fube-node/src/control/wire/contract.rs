@@ -1,21 +1,45 @@
-//! Configured FM/RA and peer operations. FM commands carry the FM's generation,
-//! peer messages use the RA's send generation, and one-way FM reports carry neither.
+//! Configured wire metadata. Admission, effect selection and retry policy live
+//! with the handlers, not in the operation declarations.
 use super::{
-    one_way,
-    operations::{self, Operation},
-    peer_intake::Payload,
-    FmClient, FmPayload, FmReport, Headers, ManagerReport, NodeRequest, PeerClient, Properties,
-    Result, Role,
+    bootstrap::decode_body, peer_intake::Payload, FmClient, Headers, NodeRequest, Properties,
+    Result, Role, LIMIT,
 };
-use fube_ra::entity::{Effect, Upgrade};
 use fube_ra::protocol::*;
-use furpc::{CodecError, DecodeBuf, Decoder};
+use furpc::{CodecError, DecodeBuf};
+use serde::de::DeserializeOwned;
 
-mod exchanges;
-pub use exchanges::Method;
-pub(super) use exchanges::{
-    check_exchange, Exchange, Propose, Register, RequestGeneration, Upload,
-};
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Method {
+    NodeUp,
+    LfumUpload,
+    GenerationProposal,
+}
+
+impl Method {
+    pub(super) const fn action(self) -> &'static str {
+        match self {
+            Self::NodeUp => "NodeUp",
+            Self::LfumUpload => "LFUMUpload",
+            Self::GenerationProposal => "GenerationProposal",
+        }
+    }
+
+    pub(super) fn reply(self) -> (i64, &'static str) {
+        match self {
+            Self::NodeUp => (RS_ACTOR, "NodeUpAck"),
+            Self::LfumUpload => (RA_ACTOR, "LFUMUploadReply"),
+            // The original response context does not rewrite FM to FMM.
+            Self::GenerationProposal => (FM_ACTOR, "GenerationProposalReply"),
+        }
+    }
+
+    pub(super) fn accepts_reply(self, props: &Properties) -> bool {
+        (props.actor, props.action.as_str()) == self.reply()
+            && !props.expects_reply
+            && !props.uncorrelated_reply
+            && props.high_priority
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Managers {
@@ -24,148 +48,71 @@ enum Managers {
 }
 use Managers::*;
 
+#[derive(Clone, Copy)]
 pub(super) struct Route {
     pub action: &'static str,
     pub high_priority: bool,
     pub request: Option<Method>,
     managers: Managers,
+    check: fn(&mut DecodeBuf<'_>) -> std::result::Result<(), CodecError>,
+}
+
+fn check<T: DeserializeOwned>(src: &mut DecodeBuf<'_>) -> std::result::Result<(), CodecError> {
+    decode_body::<T>(src, 4 * LIMIT).map(drop)
 }
 
 impl Route {
-    const fn one_way(action: &'static str, high_priority: bool, managers: Managers) -> Self {
+    const fn message<T: DeserializeOwned>(
+        action: &'static str,
+        high_priority: bool,
+        managers: Managers,
+    ) -> Self {
         Self {
             action,
             high_priority,
             request: None,
             managers,
+            check: check::<T>,
         }
     }
 
-    const fn request(method: Method) -> Self {
+    const fn request<T: DeserializeOwned>(method: Method) -> Self {
         Self {
             request: Some(method),
-            ..Self::one_way(method.action(), true, Both)
+            ..Self::message::<T>(method.action(), true, Both)
         }
-    }
-
-    const fn peer(action: &'static str) -> Self {
-        Self::one_way(action, true, Both)
     }
 }
 
-// Raw predecode and foreign-action checks must use the same bounded body codecs.
-macro_rules! body_check {
-    ($name:ident, $($action:ident($body:ty);)*) => {
-        pub(super) fn $name(
-            action: &str,
-            src: &mut DecodeBuf<'_>,
-        ) -> Option<std::result::Result<(), CodecError>> {
-            match action {
-                $(stringify!($action) => Some(one_way::Budgeted::<$body>::default().decode(src).map(drop)),)*
-                _ => None,
+macro_rules! commands {
+    ($name:ident, $routes:ident; $($action:ident($body:ty) => $method:ident, $priority:literal, $scope:ident $(, $check:ident)?;)*) => {
+        const $routes: &[Route] = &[
+            $(Route::message::<$body>(stringify!($action), $priority, $scope),)*
+        ];
+        #[derive(Clone)]
+        pub(in crate::control) enum $name {
+            $($action(Payload<$body>),)*
+            Unsupported,
+        }
+        impl $name {
+            pub(super) fn decode_action(action: &str, headers: &Headers, src: &mut DecodeBuf<'_>) -> std::result::Result<Self, CodecError> {
+                Ok(match action {
+                    $(stringify!($action) => Self::$action(Payload::decode_parts(headers, src, stringify!($action))?),)*
+                    _ => Self::Unsupported,
+                })
             }
         }
-    };
-}
-
-macro_rules! node_request {
-    ($action:ident, $body:ty, $method:ident, $priority:literal $(, $check:ident)?) => {
-        impl NodeRequest<$body> {
+        $(impl NodeRequest<$body> {
             pub fn $method(body: &$body, generation: &GenerationHeader) -> Result<Self> {
                 $(Self::$check(body, generation)?;)?
                 Self::new(body, stringify!($action), $priority, generation)
             }
-        }
-    };
-}
-
-macro_rules! payload_intake {
-    ($name:ident, $($action:ident => $variant:ident($body:ty);)*) => {
-        #[derive(Clone)]
-        pub(in crate::control) enum $name {
-            $($variant(Payload<$body>),)*
-            Unsupported,
-        }
-
-        impl $name {
-            pub(in crate::control) fn decode(message: &furpc::Message) -> Result<(String, Self)> {
-                one_way::decode_message(message, Self::decode_parts)
-            }
-
-            pub(super) fn decode_parts(
-                headers: &Headers,
-                src: &mut DecodeBuf<'_>,
-            ) -> std::result::Result<(String, Self), CodecError> {
-                let action = Properties::from_headers(headers)
-                    .map_err(CodecError::invalid_payload)?.action;
-                let incoming = Self::decode_action(&action, headers, src)?;
-                Ok((action, incoming))
-            }
-
-            fn decode_action(
-                action: &str,
-                headers: &Headers,
-                src: &mut DecodeBuf<'_>,
-            ) -> std::result::Result<Self, CodecError> {
-                Ok(match action {
-                    $(stringify!($action) => Self::$variant(
-                        Payload::decode_parts(headers, src, stringify!($action))?
-                    ),)*
-                    _ => {
-                        // Keep foreign action failures at their original admission points.
-                        one_way::discard(headers, src)?;
-                        Self::Unsupported
-                    }
-                })
-            }
-        }
-    };
-}
-
-macro_rules! commands {
-    ($($action:ident($body:ty) => $method:ident, $priority:literal, $managers:ident $(, $check:ident)?;)*
-     @operations
-     $($op:ident($input:ty) => $send:ident, $high:literal, $wrap:expr;)*
-     @deprecated
-     $deprecated:ident($reply:ty) => $encode:ident, $urgent:literal;) => {
-        body_check!(check_command, $($action($body);)* $($op($input);)* $deprecated($reply););
-        pub(super) const DEPRECATED_REPLY: Route = Route::one_way(stringify!($deprecated), $urgent, FmOnly);
-        const COMMANDS: &[Route] = &[
-            $(Route::one_way(stringify!($action), $priority, $managers),)*
-            $(Route::one_way(stringify!($op), $high, FmOnly),)*
-            DEPRECATED_REPLY,
-        ];
-
-        $(node_request!($action, $body, $method, $priority $(, $check)?);)*
-        $(node_request!($op, $input, $send, $high);)*
-        node_request!($deprecated, $reply, $encode, $urgent);
-        payload_intake!(Incoming, $($action => $action($body);)*);
-
-        // Manager operations validate generation before body decode. Ordinary
-        // entity commands defer factory checks until after placement admission.
-        pub(super) fn node_call(
-            action: &str,
-            headers: &Headers,
-            src: &mut DecodeBuf<'_>,
-        ) -> std::result::Result<one_way::Call, CodecError> {
-            let operation = match action {
-                $(stringify!($op) => {
-                    let header = operations::generation(headers)?;
-                    let body = one_way::Budgeted::<$input>::default().decode(src)?;
-                    let wrap = $wrap;
-                    wrap(body, header)
-                },)*
-                stringify!($deprecated) => return Payload::<$reply>::decode_parts(
-                    headers, src, DEPRECATED_REPLY.action,
-                ).map(one_way::Call::Deprecated),
-                _ => return Incoming::decode_action(action, headers, src).map(one_way::Call::Fm),
-            };
-            Ok(one_way::Call::Operation(Box::new(operation)))
-        }
+        })*
     };
 }
 
 commands! {
+    Incoming, COMMANDS;
     AddInstance(AddInstance) => add_instance, true, FmOnly;
     AddPrimary(AddPrimary) => add_primary, true, FmOnly;
     AddReplica(AddReplica) => add_replica, true, FmOnly;
@@ -181,172 +128,131 @@ commands! {
     NodeActivateRequest(NodeActivateRequest) => node_activate, false, FmOnly;
     NodeDeactivateRequest(NodeDeactivateRequest) => node_deactivate, false, FmOnly;
     NodeUpdateServiceRequest(NodeUpdateServiceRequest) => node_update_service, false, FmOnly;
-
-    @operations
-    NodeUpgradeRequest(UpgradeDescription) => node_upgrade_request, false,
-        |body, header| Operation::Upgrade(Upgrade::Application(Box::new(body)), false, header);
-    CancelApplicationUpgradeRequest(UpgradeDescription) => cancel_application_upgrade_request, false,
-        |body, header| Operation::Upgrade(Upgrade::Application(Box::new(body)), true, header);
-    NodeFabricUpgradeRequest(FabricUpgradeSpecification) => node_fabric_upgrade_request, true,
-        |body, header| Operation::Upgrade(Upgrade::Fabric(body), false, header);
-    CancelFabricUpgradeRequest(FabricUpgradeSpecification) => cancel_fabric_upgrade_request, true,
-        |body, header| Operation::Upgrade(Upgrade::Fabric(body), true, header);
-    PartitionNotificationReply(ServiceTypeUpdateReply) => partition_notification_reply, false,
-        Operation::Partition;
-
-    @deprecated
-    ChangeConfigurationReply(FailoverUnitReply) => change_configuration_reply, true;
 }
 
-// Keep the public FmReport shape, including the grouped lifecycle variants.
-macro_rules! reports {
-    ($($action:ident($body:ty) => $method:ident, $priority:literal, $managers:ident, $wrap:expr;)*
-     @operations
-     $($op:ident($input:ty) => $send:ident, $high:literal, $report:expr;)*) => {
-        body_check!(check_report, $($action($body);)* $($op($input);)*);
-        const REPORTS: &[Route] = &[
-            $(Route::one_way(stringify!($action), $priority, $managers),)*
-            $(Route::one_way(stringify!($op), $high, FmOnly),)*
-        ];
+commands! {
+    ManagerCommand, MANAGER_COMMANDS;
+    NodeUpgradeRequest(UpgradeDescription) => node_upgrade_request, false, FmOnly;
+    CancelApplicationUpgradeRequest(UpgradeDescription) => cancel_application_upgrade_request, false, FmOnly;
+    NodeFabricUpgradeRequest(FabricUpgradeSpecification) => node_fabric_upgrade_request, true, FmOnly;
+    CancelFabricUpgradeRequest(FabricUpgradeSpecification) => cancel_fabric_upgrade_request, true, FmOnly;
+    PartitionNotificationReply(ServiceTypeUpdateReply) => partition_notification_reply, false, FmOnly;
+}
 
-        impl FmReport {
-            #[deny(unreachable_patterns)]
-            fn decode_action(
-                action: &str,
-                headers: &Headers,
-                src: &mut DecodeBuf<'_>,
-            ) -> std::result::Result<Self, CodecError> {
+macro_rules! reports {
+    ($name:ident, $routes:ident; $($action:ident($body:ty) => $method:ident, $priority:literal, $scope:ident;)*) => {
+        const $routes: &[Route] = &[
+            $(Route::message::<$body>(stringify!($action), $priority, $scope),)*
+        ];
+        pub(super) enum $name { $($action(Payload<$body>),)* }
+        impl $name {
+            pub(super) fn decode_action(action: &str, headers: &Headers, src: &mut DecodeBuf<'_>) -> std::result::Result<Self, CodecError> {
                 Ok(match action {
-                    $(stringify!($action) => {
-                        let wrap = $wrap;
-                        wrap(FmPayload::<$body>::decode(headers, src, stringify!($action))?)
-                    },)*
-                    _ => return Err(CodecError::invalid_payload(
-                        "unsupported native ingress; no successful ACK",
-                    )),
+                    $(stringify!($action) => Self::$action(Payload::decode_parts(headers, src, stringify!($action))?),)*
+                    _ => return Err(CodecError::invalid_payload("unsupported native ingress; no successful ACK")),
                 })
             }
         }
-
         impl FmClient {
             $(pub(super) async fn $method(&mut self, body: &$body) -> Result<()> {
                 self.send_body(body, stringify!($action), $priority).await
             })*
-            $(pub(super) async fn $send(&mut self, body: &$input) -> Result<()> {
-                self.send_body(body, stringify!($op), $high).await
-            })*
-        }
-
-        pub(super) fn fm_call(
-            headers: &Headers,
-            src: &mut DecodeBuf<'_>,
-        ) -> std::result::Result<one_way::Call, CodecError> {
-            let action = Properties::from_headers(headers)
-                .map_err(CodecError::invalid_payload)?.action;
-            let report = match action.as_str() {
-                $(stringify!($op) => {
-                    operations::check(headers)?;
-                    let wrap = $report;
-                    wrap(one_way::Budgeted::<$input>::default().decode(src)?)
-                },)*
-                _ => return FmReport::decode_action(&action, headers, src).map(one_way::Call::Report),
-            };
-            Ok(one_way::Call::ManagerReport(Box::new(report)))
         }
     };
 }
 
 reports! {
-    AddReplicaReply(AddReplicaReply) => add_replica_reply, true, FmOnly, Self::AddReplicaReply;
-    RemoveReplicaReply(RemoveReplicaReply) => remove_replica_reply, true, FmOnly, Self::RemoveReplicaReply;
-    AddInstanceReply(AddInstanceReply) => add_instance_reply, true, FmOnly,
-        |payload| Self::LifecycleReply { primary: false, removing: false, payload };
-    AddPrimaryReply(AddPrimaryReply) => add_primary_reply, true, FmOnly,
-        |payload| Self::LifecycleReply { primary: true, removing: false, payload };
-    RemoveInstanceReply(RemoveInstanceReply) => remove_instance_reply, true, Both,
-        |payload| Self::LifecycleReply { primary: false, removing: true, payload };
-    DeleteReplicaReply(DeleteReplicaReply) => delete_replica_reply, true, Both,
-        |payload| Self::LifecycleReply { primary: true, removing: true, payload };
-    ReplicaEndpointUpdated(AddInstance) => replica_endpoint_updated, false, FmOnly, Self::ReplicaEndpointUpdated;
-    DoReconfigurationReply(ConfigurationReply) => do_reconfiguration_reply, true, FmOnly, Self::DoReconfigurationReply;
-    ChangeConfiguration(Configuration) => change_configuration, true, FmOnly, Self::ChangeConfiguration;
-    DatalossReport(Configuration) => data_loss_report, true, FmOnly, Self::DataLossReport;
-    GenerationUpdateReject(GenerationNumber) => send_generation_reject, true, Both, Self::GenerationUpdateReject;
-    ReplicaUp(ReplicaUp) => send_replica_up, true, Both, Self::ReplicaUp;
-    NodeActivateReply(NodeActivateReply) => node_activate_reply, false, FmOnly,
-        |payload| Self::NodeActivationReply { activate: true, payload };
-    NodeDeactivateReply(NodeDeactivateReply) => node_deactivate_reply, false, FmOnly,
-        |payload| Self::NodeActivationReply { activate: false, payload };
-    NodeUpdateServiceReply(NodeUpdateServiceReply) => node_update_service_reply, false, FmOnly, Self::NodeUpdateServiceReply;
-    ReportLoad(ReportLoad) => report_load, false, FmOnly, Self::ReportLoad;
-    ServiceTypeNotification(ServiceTypeNotification) => service_type_notification, false, FmOnly, Self::ServiceTypeNotification;
-    ServiceTypeEnabled(ServiceTypeUpdate) => service_type_enabled, false, FmOnly,
-        |payload| Self::ServiceTypeStatus { enabled: true, payload };
-    ServiceTypeDisabled(ServiceTypeUpdate) => service_type_disabled, false, FmOnly,
-        |payload| Self::ServiceTypeStatus { enabled: false, payload };
-
-    @operations
-    NodeUpgradeReply(NodeUpgradeReply) => node_upgrade_reply, false,
-        |body| ManagerReport::Application { cancel: false, body };
-    CancelApplicationUpgradeReply(NodeUpgradeReply) => cancel_application_upgrade_reply, false,
-        |body| ManagerReport::Application { cancel: true, body };
-    NodeFabricUpgradeReply(NodeFabricUpgradeReply) => node_fabric_upgrade_reply, true,
-        |body| ManagerReport::Fabric { cancel: false, body };
-    CancelFabricUpgradeReply(NodeFabricUpgradeReply) => cancel_fabric_upgrade_reply, true,
-        |body| ManagerReport::Fabric { cancel: true, body };
-    PartitionNotification(PartitionNotification) => partition_notification, false,
-        ManagerReport::Partitions;
+    WireReport, REPORTS;
+    AddReplicaReply(AddReplicaReply) => add_replica_reply, true, FmOnly;
+    RemoveReplicaReply(RemoveReplicaReply) => remove_replica_reply, true, FmOnly;
+    AddInstanceReply(AddInstanceReply) => add_instance_reply, true, FmOnly;
+    AddPrimaryReply(AddPrimaryReply) => add_primary_reply, true, FmOnly;
+    RemoveInstanceReply(RemoveInstanceReply) => remove_instance_reply, true, Both;
+    DeleteReplicaReply(DeleteReplicaReply) => delete_replica_reply, true, Both;
+    ReplicaEndpointUpdated(AddInstance) => replica_endpoint_updated, false, FmOnly;
+    DoReconfigurationReply(ConfigurationReply) => do_reconfiguration_reply, true, FmOnly;
+    ChangeConfiguration(Configuration) => change_configuration, true, FmOnly;
+    DatalossReport(Configuration) => data_loss_report, true, FmOnly;
+    GenerationUpdateReject(GenerationNumber) => send_generation_reject, true, Both;
+    ReplicaUp(ReplicaUp) => send_replica_up, true, Both;
+    NodeActivateReply(NodeActivateReply) => node_activate_reply, false, FmOnly;
+    NodeDeactivateReply(NodeDeactivateReply) => node_deactivate_reply, false, FmOnly;
+    NodeUpdateServiceReply(NodeUpdateServiceReply) => node_update_service_reply, false, FmOnly;
+    ReportLoad(ReportLoad) => report_load, false, FmOnly;
+    ServiceTypeNotification(ServiceTypeNotification) => service_type_notification, false, FmOnly;
+    ServiceTypeEnabled(ServiceTypeUpdate) => service_type_enabled, false, FmOnly;
+    ServiceTypeDisabled(ServiceTypeUpdate) => service_type_disabled, false, FmOnly;
 }
 
-pub(super) const GENERATION_UPDATE: Route = Route::one_way("GenerationUpdate", true, Both);
-pub(super) const SERVICE_BUSY: Route = Route::one_way("ServiceBusy", true, Both);
+reports! {
+    ManagerResult, MANAGER_RESULTS;
+    NodeUpgradeReply(NodeUpgradeReply) => node_upgrade_reply, false, FmOnly;
+    CancelApplicationUpgradeReply(NodeUpgradeReply) => cancel_application_upgrade_reply, false, FmOnly;
+    NodeFabricUpgradeReply(NodeFabricUpgradeReply) => node_fabric_upgrade_reply, true, FmOnly;
+    CancelFabricUpgradeReply(NodeFabricUpgradeReply) => cancel_fabric_upgrade_reply, true, FmOnly;
+    PartitionNotification(PartitionNotification) => partition_notification, false, FmOnly;
+}
+
+pub(super) const GENERATION_UPDATE: Route =
+    Route::message::<GenerationUpdate>("GenerationUpdate", true, Both);
+pub(super) const SERVICE_BUSY: Route = Route::message::<()>("ServiceBusy", true, Both);
+pub(super) const DEPRECATED_REPLY: Route =
+    Route::message::<FailoverUnitReply>("ChangeConfigurationReply", true, FmOnly);
 
 const NODE_ROUTES: &[Route] = &[
-    Route::request(Method::GenerationProposal),
+    Route::request::<()>(Method::GenerationProposal),
     GENERATION_UPDATE,
     SERVICE_BUSY,
+    DEPRECATED_REPLY,
 ];
-
 const FM_ROUTES: &[Route] = &[
-    Route::request(Method::NodeUp),
-    Route::request(Method::LfumUpload),
+    Route::request::<NodeUp>(Method::NodeUp),
+    Route::request::<LfumUpload>(Method::LfumUpload),
 ];
 
 macro_rules! peers {
-    ($($action:ident($body:ident) => $effect:ident;)*) => {
-        const PEER_ROUTES: &[Route] = &[$(Route::peer(stringify!($action)),)*];
-        body_check!(check_peer, $($action($body);)*);
-        payload_intake!(PeerIncoming, $($action => $body($body);)*);
-
-        impl PeerClient {
-            pub(in crate::control) async fn send(
-                &mut self,
-                effect: &Effect,
-                generation: &GenerationHeader,
-            ) -> Result<()> {
-                match effect {
-                    $(Effect::$effect { target, body } => {
-                        self.sender.send_peer::<$body>(
-                            target, body, Route::peer(stringify!($action)), generation,
-                        ).await
-                    },)*
-                    _ => Err("unsupported peer control effect".into()),
-                }
+    ($($action:ident($body:ident) => $send:ident;)*) => {
+        const PEER_ROUTES: &[Route] = &[$(Route::message::<$body>(stringify!($action), true, Both),)*];
+        #[derive(Clone)]
+        pub(in crate::control) enum PeerIncoming {
+            $($body(Payload<$body>),)*
+            Unsupported,
+        }
+        impl PeerIncoming {
+            pub(super) fn decode_action(action: &str, headers: &Headers, src: &mut DecodeBuf<'_>) -> std::result::Result<Self, CodecError> {
+                Ok(match action {
+                    $(stringify!($action) => Self::$body(Payload::decode_parts(headers, src, stringify!($action))?),)*
+                    _ => Self::Unsupported,
+                })
             }
+        }
+        impl super::PeerClient {
+            $(pub(super) async fn $send(&mut self, target: &NodeInstance, body: &$body, generation: &GenerationHeader) -> Result<()> {
+                let route = Route::message::<$body>(stringify!($action), true, Both);
+                self.sender.send_peer(target, body, route, generation).await
+            })*
         }
     };
 }
 
 peers! {
-    CreateReplica(CreateReplica) => PeerCreateReplica;
-    CreateReplicaReply(CreateReplicaReply) => PeerCreateReplicaReply;
-    Activate(Activate) => PeerActivate;
-    ActivateReply(ActivateReply) => PeerActivateReply;
-    Deactivate(Deactivate) => PeerDeactivate;
-    DeactivateReply(DeactivateReply) => PeerDeactivateReply;
-    GetLSN(GetLsn) => PeerGetLsn;
-    GetLSNReply(GetLsnReply) => PeerGetLsnReply;
-    DoReconfiguration(DoReconfiguration) => PeerContinueSwap;
+    CreateReplica(CreateReplica) => create_replica;
+    CreateReplicaReply(CreateReplicaReply) => create_replica_reply;
+    Activate(Activate) => activate;
+    ActivateReply(ActivateReply) => activate_reply;
+    Deactivate(Deactivate) => deactivate;
+    DeactivateReply(DeactivateReply) => deactivate_reply;
+    GetLSN(GetLsn) => get_lsn;
+    GetLSNReply(GetLsnReply) => get_lsn_reply;
+    DoReconfiguration(DoReconfiguration) => continue_swap;
+}
+
+pub(super) fn manager_command(action: &str) -> bool {
+    MANAGER_COMMANDS.iter().any(|r| r.action == action)
+}
+
+pub(super) fn manager_result(action: &str) -> bool {
+    MANAGER_RESULTS.iter().any(|r| r.action == action)
 }
 
 impl Role {
@@ -368,13 +274,14 @@ impl Role {
     }
 
     pub(super) fn routes(self) -> impl Iterator<Item = &'static Route> {
-        let (typed, other) = match self {
-            Self::Fm | Self::Fmm => (REPORTS, FM_ROUTES),
-            Self::Node | Self::NodeToFmm => (COMMANDS, NODE_ROUTES),
-            Self::Peer => (PEER_ROUTES, &[][..]),
+        let (typed, manager, other) = match self {
+            Self::Fm | Self::Fmm => (REPORTS, MANAGER_RESULTS, FM_ROUTES),
+            Self::Node | Self::NodeToFmm => (COMMANDS, MANAGER_COMMANDS, NODE_ROUTES),
+            Self::Peer => (PEER_ROUTES, &[][..], &[][..]),
         };
         typed
             .iter()
+            .chain(manager)
             .chain(other)
             .filter(move |route| !self.is_master() || matches!(route.managers, Both))
     }
@@ -388,6 +295,30 @@ impl Role {
                 && route.request.is_some() == props.expects_reply
                 && route.high_priority == props.high_priority
         })
+    }
+}
+
+pub(super) fn check_body(
+    action: &str,
+    src: &mut DecodeBuf<'_>,
+) -> std::result::Result<(), CodecError> {
+    match action {
+        "NodeUpAck" => check::<NodeUpAck>(src),
+        "GenerationProposalReply" => check::<GenerationProposalReply>(src),
+        "GenerationProposal" | "LFUMUploadReply" | "ServiceBusy" if src.is_empty() => Ok(()),
+        "GenerationProposal" | "LFUMUploadReply" | "ServiceBusy" => Err(
+            CodecError::invalid_payload(format!("{action} must be bodyless")),
+        ),
+        _ => {
+            let route = [Role::Node, Role::Fm, Role::Peer]
+                .into_iter()
+                .flat_map(Role::routes)
+                .find(|r| r.action == action)
+                .ok_or_else(|| {
+                    CodecError::invalid_payload("unsupported native action retained at boundary")
+                })?;
+            (route.check)(src)
+        }
     }
 }
 

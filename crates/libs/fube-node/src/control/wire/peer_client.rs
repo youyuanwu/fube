@@ -2,6 +2,7 @@
 #[cfg(test)]
 use super::LIMIT;
 use super::{one_way, Link, Result};
+use fube_ra::{entity::Effect, protocol::GenerationHeader};
 
 pub(in crate::control) struct PeerClient {
     pub(in crate::control) sender: one_way::Sender,
@@ -13,6 +14,39 @@ impl PeerClient {
             sender: one_way::Sender::new(link)?,
         })
     }
+
+    pub(in crate::control) async fn send(
+        &mut self,
+        effect: &Effect,
+        generation: &GenerationHeader,
+    ) -> Result<()> {
+        match effect {
+            Effect::PeerCreateReplica { target, body } => {
+                self.create_replica(target, body, generation).await
+            }
+            Effect::PeerCreateReplicaReply { target, body } => {
+                self.create_replica_reply(target, body, generation).await
+            }
+            Effect::PeerActivate { target, body } => self.activate(target, body, generation).await,
+            Effect::PeerActivateReply { target, body } => {
+                self.activate_reply(target, body, generation).await
+            }
+            Effect::PeerDeactivate { target, body } => {
+                self.deactivate(target, body, generation).await
+            }
+            Effect::PeerDeactivateReply { target, body } => {
+                self.deactivate_reply(target, body, generation).await
+            }
+            Effect::PeerGetLsn { target, body } => self.get_lsn(target, body, generation).await,
+            Effect::PeerGetLsnReply { target, body } => {
+                self.get_lsn_reply(target, body, generation).await
+            }
+            Effect::PeerContinueSwap { target, body } => {
+                self.continue_swap(target, body, generation).await
+            }
+            _ => Err("unsupported peer control effect".into()),
+        }
+    }
 }
 
 #[cfg(test)]
@@ -22,7 +56,6 @@ mod tests {
         PeerIncoming, GENERATION_HEADER,
     };
     use super::*;
-    use fube_ra::entity::Effect;
     use fube_ra::protocol::*;
     use fubst::serde::{to_vec, ObjectArray};
     use std::time::Duration;

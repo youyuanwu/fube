@@ -1,10 +1,11 @@
 //! Budgeted peer bodies; placement admission still precedes factory adaptation.
 pub(in crate::control) use super::contract::PeerIncoming as Incoming;
 use super::{
-    bootstrap::unique, decode, err, one_way, Headers, Result, GENERATION_HEADER, RA_ACTOR,
+    bootstrap::unique, decode, err, one_way, Headers, Properties, Result, GENERATION_HEADER,
+    RA_ACTOR,
 };
 use fube_ra::protocol::{GenerationHeader, GenerationUpdate};
-use furpc::{header, CodecError, DecodeBuf, Decoder, Error, HeaderId};
+use furpc::{header, CodecError, DecodeBuf, Decoder, Error, HeaderId, Message};
 use serde::{de::DeserializeOwned, Deserialize};
 
 #[derive(Clone)]
@@ -12,6 +13,26 @@ pub(in crate::control) struct Payload<T> {
     headers: Headers,
     action: &'static str,
     body: T,
+}
+
+impl Incoming {
+    pub(in crate::control) fn decode(message: &Message) -> Result<(String, Self)> {
+        one_way::decode_message(message, Self::decode_parts)
+    }
+
+    pub(super) fn decode_parts(
+        headers: &Headers,
+        src: &mut DecodeBuf<'_>,
+    ) -> std::result::Result<(String, Self), CodecError> {
+        let action = Properties::from_headers(headers)
+            .map_err(CodecError::invalid_payload)?
+            .action;
+        let incoming = Self::decode_action(&action, headers, src)?;
+        if matches!(incoming, Self::Unsupported) {
+            super::contract::check_body(&action, src)?;
+        }
+        Ok((action, incoming))
+    }
 }
 
 #[derive(Deserialize)]
@@ -45,6 +66,10 @@ impl<T: DeserializeOwned> Payload<T> {
 }
 
 impl<T> Payload<T> {
+    pub(super) fn into_body(self) -> T {
+        self.body
+    }
+
     pub(super) fn action(&self) -> &'static str {
         self.action
     }

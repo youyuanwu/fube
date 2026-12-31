@@ -1,12 +1,27 @@
 //! Budgeted FM bodies; generation and domain admission stay in Ingress.
 pub(in crate::control) use super::contract::Incoming;
-use super::{err, peer_intake::Payload, Result};
 #[cfg(test)]
-use super::{one_way, Headers};
+use super::Headers;
+use super::{contract, err, one_way, peer_intake::Payload, Properties, Result};
 use fube_ra::protocol::{GenerationHeader, GenerationUpdate, Owner};
-use furpc::Error;
 #[cfg(test)]
-use furpc::{CodecError, DecodeBuf, Message};
+use furpc::DecodeBuf;
+use furpc::{CodecError, Error, Message};
+
+impl Incoming {
+    pub(in crate::control) fn decode(message: &Message) -> Result<(String, Self)> {
+        one_way::decode_message(message, |headers, src| {
+            let action = Properties::from_headers(headers)
+                .map_err(CodecError::invalid_payload)?
+                .action;
+            let incoming = Self::decode_action(&action, headers, src)?;
+            if matches!(incoming, Self::Unsupported) {
+                contract::check_body(&action, src)?;
+            }
+            Ok((action, incoming))
+        })
+    }
+}
 
 #[cfg(test)]
 pub(in crate::control) fn decode_generation_update(

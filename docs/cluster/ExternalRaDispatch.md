@@ -789,10 +789,12 @@ either manager with no semantic reply. It cannot clear a partition retry;
 only the current `PartitionNotificationReply` can do that. The scripted
 counterpart does not resolve the [native FM endpoint gap](NativeRaProtocol.md#required-boundary-exchange-inventory).
 
-The [correlated exchange rows](../../crates/libs/fube-node/src/control/wire/contract/exchanges.rs)
-bind the request body and generation policy to the handler input, reply
-actor, action, encoder and generation policy. Immediate and deferred
-handlers use the same typed exchange. `Incoming::bootstrap_method()`
+`NodeUp`, `LFUMUpload` and `GenerationProposal` have explicit
+[client codecs](../../crates/libs/fube-node/src/control/wire/bootstrap.rs)
+and [server handlers](../../crates/libs/fube-node/src/control/wire/bootstrap/server.rs).
+The contract pairs each method with its reply actor and action. Immediate
+handlers use the same consuming reply slot as deferred handlers.
+`Incoming::bootstrap_method()`
 and `is_generation_update()` identify the original admitted route, even
 if the raw message view changes. Neither grants reply authority. Only the
 original consuming slot can answer; the typed client checks the exact

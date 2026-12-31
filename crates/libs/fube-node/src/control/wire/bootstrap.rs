@@ -1,8 +1,7 @@
 //! Typed bootstrap calls on the original FM/Node relationship.
 use super::{
-    bounded_parts,
-    contract::{Exchange, Method, Propose, Register, Upload},
-    deadline, err, outbound_headers, Link, Properties, Result, LIMIT,
+    bounded_parts, contract::Method, deadline, err, one_way, outbound_headers, Link, Properties,
+    Result, LIMIT,
 };
 use fube_ra::protocol::{
     GenerationHeader, GenerationProposalReply, LfumUpload, NodeUp, NodeUpAck, Owner, FMM_ACTOR,
@@ -15,7 +14,6 @@ use furpc::{
 use serde::de::DeserializeOwned;
 use std::{
     future::Future,
-    marker::PhantomData,
     pin::Pin,
     task::{Context, Poll},
 };
@@ -37,7 +35,7 @@ impl LfumUploadRequest {
             Owner::Fm => FM_ACTOR,
             Owner::Fmm => FMM_ACTOR,
         };
-        Upload::request(body.clone(), actor, None).map(Self)
+        one_way::request(body.clone(), Method::LfumUpload.action(), actor, true, None).map(Self)
     }
 }
 
@@ -108,8 +106,6 @@ impl Service<Request<Body>> for BootstrapService {
     }
 }
 
-struct BootstrapDecoder<M>(PhantomData<M>);
-#[derive(Default)]
 pub(super) struct EmptyEncoder;
 
 impl Encoder for EmptyEncoder {
@@ -120,48 +116,57 @@ impl Encoder for EmptyEncoder {
     }
 }
 
-impl<M: Exchange> Decoder for BootstrapDecoder<M> {
-    type Item = (M::Output, Option<GenerationHeader>);
+fn generation_header(
+    headers: &Headers,
+    budget: &mut usize,
+) -> std::result::Result<GenerationHeader, CodecError> {
+    let id = HeaderId::new(GENERATION_HEADER).map_err(CodecError::invalid_payload)?;
+    let header = unique(headers, id).map_err(CodecError::invalid_payload)?;
+    Ok(fubst::serde::from_slice_with_budget(
+        header.value(),
+        &mut |bytes| reserve(budget, bytes),
+    )?)
+}
 
-    fn decode(&mut self, src: &mut DecodeBuf<'_>) -> std::result::Result<Self::Item, CodecError> {
-        let headers = src.headers();
-        let mut budget = 4 * LIMIT;
-        // NodeUpAck's native decoder accounts for its headers and body together.
-        if M::METHOD == Method::NodeUp {
-            let action = unique(headers, header::ACTION).map_err(CodecError::invalid_payload)?;
-            budget = budget
-                .checked_sub(action.value().len().saturating_mul(2))
-                .ok_or_else(|| CodecError::invalid_payload("bootstrap decode allocation"))?;
-        }
-        let generation = if !M::METHOD.reply_generation() {
-            if headers
-                .records()
-                .any(|header| header.id().get() == GENERATION_HEADER)
-            {
-                return Err(CodecError::invalid_payload(
-                    "unexpected generation negotiation header",
-                ));
-            }
-            None
-        } else {
-            let header = unique(
-                headers,
-                HeaderId::new(GENERATION_HEADER).map_err(CodecError::invalid_payload)?,
-            )
-            .map_err(CodecError::invalid_payload)?;
-            Some(fubst::serde::from_slice_with_budget(
-                header.value(),
-                &mut |bytes| reserve(&mut budget, bytes),
-            )?)
-        };
-        if M::METHOD == Method::LfumUpload && !src.is_empty() {
-            return Err(CodecError::invalid_payload(
-                "LFUMUploadReply must be bodyless",
-            ));
-        }
-        let value = decode_body(src, budget)?;
-        Ok((value, generation))
+// NodeUp and NodeUpAck account for the action and body together.
+fn node_up_budget(headers: &Headers) -> std::result::Result<usize, CodecError> {
+    let action = unique(headers, header::ACTION).map_err(CodecError::invalid_payload)?;
+    (4 * LIMIT)
+        .checked_sub(action.value().len().saturating_mul(2))
+        .ok_or_else(|| CodecError::invalid_payload("bootstrap decode allocation"))
+}
+
+fn node_up_ack(
+    src: &mut DecodeBuf<'_>,
+) -> std::result::Result<(NodeUpAck, GenerationHeader), CodecError> {
+    let mut budget = node_up_budget(src.headers())?;
+    let generation = generation_header(src.headers(), &mut budget)?;
+    Ok((decode_body(src, budget)?, generation))
+}
+
+fn lfum_reply(src: &mut DecodeBuf<'_>) -> std::result::Result<GenerationHeader, CodecError> {
+    let generation = generation_header(src.headers(), &mut (4 * LIMIT))?;
+    if !src.is_empty() {
+        return Err(CodecError::invalid_payload(
+            "LFUMUploadReply must be bodyless",
+        ));
     }
+    Ok(generation)
+}
+
+fn proposal_reply(
+    src: &mut DecodeBuf<'_>,
+) -> std::result::Result<GenerationProposalReply, CodecError> {
+    if src
+        .headers()
+        .records()
+        .any(|h| h.id().get() == GENERATION_HEADER)
+    {
+        return Err(CodecError::invalid_payload(
+            "unexpected generation negotiation header",
+        ));
+    }
+    decode_body(src, 4 * LIMIT)
 }
 
 pub(super) fn decode_body<R: DeserializeOwned>(
@@ -201,22 +206,30 @@ impl Link {
         body: &NodeUp,
         until: tokio::time::Instant,
     ) -> Result<Option<(NodeUpAck, GenerationHeader)>> {
-        let mut request = Register::request(body, self.session.role().manager_actor(), None)?;
+        let method = Method::NodeUp;
+        let mut request = one_way::request(
+            body,
+            method.action(),
+            self.session.role().manager_actor(),
+            true,
+            None,
+        )?;
         request.set_deadline(until);
-        self.bootstrap::<Register, _>(request, FubstEncoder::<&NodeUp>::default())
-            .await?
-            .map(|(ack, generation)| Ok((ack, generation.ok_or("NodeUpAck missing generation")?)))
-            .transpose()
+        self.bootstrap(method, request, FubstEncoder::default(), node_up_ack)
+            .await
     }
 
     pub async fn lfum_upload(
         &self,
         request: LfumUploadRequest,
     ) -> Result<Option<GenerationHeader>> {
-        self.bootstrap::<Upload, _>(request.0, FubstEncoder::<LfumUpload>::default())
-            .await?
-            .map(|(_, generation)| generation.ok_or("LFUMUploadReply missing generation".into()))
-            .transpose()
+        self.bootstrap(
+            Method::LfumUpload,
+            request.0,
+            FubstEncoder::default(),
+            lfum_reply,
+        )
+        .await
     }
 
     pub async fn generation_proposal(
@@ -235,24 +248,24 @@ impl Link {
         if generation.for_fm_replica != self.session.role().is_master() {
             return Err("proposal belongs to another manager".into());
         }
-        Ok(self
-            .bootstrap::<Propose, _>(
-                Propose::request((), RA_ACTOR, Some(generation))?,
-                EmptyEncoder,
-            )
-            .await?
-            .map(|(reply, _)| reply))
+        let method = Method::GenerationProposal;
+        let request = one_way::request((), method.action(), RA_ACTOR, true, Some(generation))?;
+        self.bootstrap(method, request, EmptyEncoder, proposal_reply)
+            .await
     }
 
-    async fn bootstrap<M, E>(
+    async fn bootstrap<E, D>(
         &self,
+        method: Method,
         mut request: Request<E::Item>,
         encoder: E,
-    ) -> Result<Option<(M::Output, Option<GenerationHeader>)>>
+        decoder: D,
+    ) -> Result<Option<D::Item>>
     where
-        M: Exchange,
+        D: Decoder + Send,
+        D::Item: Send,
         E: Encoder + Send,
-        E::Item: Send + std::borrow::Borrow<M::Wire>,
+        E::Item: Send,
     {
         self.seal_headers(request.headers_mut())?;
         if !self.is_live() {
@@ -262,14 +275,13 @@ impl Link {
         let mut client = RpcClient::new(BootstrapService {
             transport: PeerRequestService::new(self.session.peer.clone()),
             link: self.clone(),
-            method: M::METHOD,
+            method,
         })
         .codec_limits(ClientCodecLimits {
             max_encoded_body_bytes: LIMIT,
             max_response_body_bytes: LIMIT,
         })
         .map_err(err)?;
-        let decoder = BootstrapDecoder::<M>(PhantomData);
         match client.call(request, encoder, decoder, deadline()).await {
             Ok(response) => Ok(Some(response.into_body())),
             Err(Error::Timeout(_)) => Ok(None),
@@ -317,16 +329,20 @@ mod tests {
         let body = NodeUp::default();
         let request = || one_way::request(body.clone(), "NodeUp", FM_ACTOR, true, None).unwrap();
         let calls = Arc::new(AtomicUsize::new(0));
-        drop(node.bootstrap::<Register, _>(request(), CountedEncoder(calls.clone())));
+        let send = |request| {
+            node.bootstrap(
+                Method::NodeUp,
+                request,
+                CountedEncoder(calls.clone()),
+                node_up_ack,
+            )
+        };
+        drop(send(request()));
         assert_eq!(calls.load(Ordering::SeqCst), 0);
 
         let mut expired = request();
         expired.set_deadline(Instant::now() - Duration::from_secs(1));
-        assert!(node
-            .bootstrap::<Register, _>(expired, CountedEncoder(calls.clone()))
-            .await
-            .unwrap()
-            .is_none());
+        assert!(send(expired).await.unwrap().is_none());
         assert_eq!(calls.load(Ordering::SeqCst), 0);
         assert!(fm
             .receive(Instant::now() + Duration::from_millis(5))
@@ -336,38 +352,31 @@ mod tests {
 
         let ack = NodeUpAck::default();
         let generation = fm.generation();
-        let (result, ()) = tokio::join!(
-            node.bootstrap::<Register, _>(request(), CountedEncoder(calls.clone()),),
-            async {
-                let mut incoming = fm.receive_checked(deadline()).await.unwrap().unwrap();
-                let expected = node_up_message(&body).unwrap();
-                assert!(incoming
-                    .message
-                    .body()
-                    .segments()
-                    .flatten()
-                    .eq(expected.body().segments().flatten()));
-                incoming
-                    .reply
-                    .take()
-                    .unwrap()
-                    .reply(
-                        fm.seal(node_up_ack_message(&ack, &generation).unwrap())
-                            .unwrap(),
-                        deadline(),
-                    )
-                    .await
-                    .unwrap();
-            }
-        );
-        assert_eq!(result.unwrap(), Some((ack, Some(generation))));
+        let (result, ()) = tokio::join!(send(request()), async {
+            let mut incoming = fm.receive_checked(deadline()).await.unwrap().unwrap();
+            let expected = node_up_message(&body).unwrap();
+            assert!(incoming
+                .message
+                .body()
+                .segments()
+                .flatten()
+                .eq(expected.body().segments().flatten()));
+            incoming
+                .reply
+                .take()
+                .unwrap()
+                .reply(
+                    fm.seal(node_up_ack_message(&ack, &generation).unwrap())
+                        .unwrap(),
+                    deadline(),
+                )
+                .await
+                .unwrap();
+        });
+        assert_eq!(result.unwrap(), Some((ack, generation)));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         node.retire();
-        assert!(node
-            .bootstrap::<Register, _>(request(), CountedEncoder(calls.clone()))
-            .await
-            .unwrap_err()
-            .contains("Closed"));
+        assert!(send(request()).await.unwrap_err().contains("Closed"));
         assert_eq!(calls.load(Ordering::SeqCst), 1);
         node.close().await.unwrap();
         fm.close().await.unwrap();
@@ -445,15 +454,13 @@ mod tests {
                 Body::from_bytes(bytes[split..].to_vec()).unwrap(),
             ])
             .unwrap();
-            let mut decoder = BootstrapDecoder::<Register>(PhantomData);
             let mut src = DecodeBuf::with_headers(&body, native.headers());
             assert_eq!(
-                decoder.decode(&mut src).unwrap(),
-                (ack.clone(), Some(generation.clone()))
+                node_up_ack(&mut src).unwrap(),
+                (ack.clone(), generation.clone())
             );
             assert!(src.is_empty());
-            assert!(decoder
-                .decode(&mut DecodeBuf::new(&body))
+            assert!(node_up_ack(&mut DecodeBuf::new(&body))
                 .unwrap_err()
                 .to_string()
                 .contains("missing reliability header"));
