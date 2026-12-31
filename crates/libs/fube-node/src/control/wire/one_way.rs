@@ -1,8 +1,13 @@
 //! Original-Link sends and original-invocation typed handoffs, not domain completion.
 use super::{
-    bootstrap::decode_body, bounded, contract::GENERATION_UPDATE, deadline, err, fm_intake,
-    fm_server::FmReport, outbound_headers, peer_intake, session::OneWaySlot, Headers, Link,
-    Message, Properties, Result, Role, LIMIT,
+    bootstrap::decode_body,
+    bounded,
+    contract::{self, GENERATION_UPDATE, SERVICE_BUSY},
+    deadline, err, fm_intake,
+    fm_server::FmReport,
+    outbound_headers, peer_intake,
+    session::OneWaySlot,
+    Headers, Link, Message, Properties, Result, Role, LIMIT,
 };
 use fube_ra::protocol::{FailoverUnitReply, GenerationHeader, GenerationUpdate};
 use furpc::{
@@ -202,6 +207,7 @@ pub(super) fn decode_message<T>(message: &Message, decode: Decode<T>) -> Result<
 #[derive(Clone)]
 pub(in crate::control) enum Call {
     Operation(Box<super::operations::Operation>),
+    ServiceBusy(GenerationHeader),
     ManagerReport(Box<super::ManagerReport>),
     Fm(fm_intake::Incoming),
     Report(FmReport),
@@ -222,13 +228,13 @@ fn node(headers: &Headers, src: &mut DecodeBuf<'_>) -> std::result::Result<Call,
         .map_err(CodecError::invalid_payload)?
         .action;
     match action.as_str() {
-        "NodeUpgradeRequest"
-        | "CancelApplicationUpgradeRequest"
-        | "NodeFabricUpgradeRequest"
-        | "CancelFabricUpgradeRequest"
-        | "PartitionNotificationReply"
-        | "ServiceBusy" => super::operations::operation(headers, src, &action)
-            .map(|op| Call::Operation(Box::new(op))),
+        action if action == SERVICE_BUSY.action => {
+            let header = super::operations::generation(headers)?;
+            if !src.is_empty() {
+                return Err(CodecError::invalid_payload("ServiceBusy must be bodyless"));
+            }
+            Ok(Call::ServiceBusy(header))
+        }
         action if action == GENERATION_UPDATE.action => {
             peer_intake::Payload::decode_parts(headers, src, GENERATION_UPDATE.action)
                 .map(Call::GenerationUpdate)
@@ -237,7 +243,7 @@ fn node(headers: &Headers, src: &mut DecodeBuf<'_>) -> std::result::Result<Call,
             peer_intake::Payload::decode_parts(headers, src, "ChangeConfigurationReply")
                 .map(Call::Deprecated)
         }
-        _ => fm_intake::Incoming::decode_parts(headers, src).map(|(_, call)| Call::Fm(call)),
+        _ => contract::node_call(&action, headers, src),
     }
 }
 
@@ -261,24 +267,6 @@ fn master_node(
 
 fn peer(headers: &Headers, src: &mut DecodeBuf<'_>) -> std::result::Result<Call, CodecError> {
     peer_intake::Incoming::decode_parts(headers, src).map(|(_, call)| Call::Peer(call))
-}
-
-fn fm(headers: &Headers, src: &mut DecodeBuf<'_>) -> std::result::Result<Call, CodecError> {
-    let action = Properties::from_headers(headers)
-        .map_err(CodecError::invalid_payload)?
-        .action;
-    if matches!(
-        action.as_str(),
-        "NodeUpgradeReply"
-            | "CancelApplicationUpgradeReply"
-            | "NodeFabricUpgradeReply"
-            | "CancelFabricUpgradeReply"
-            | "PartitionNotification"
-    ) {
-        return super::operations::report(headers, src, &action)
-            .map(|op| Call::ManagerReport(Box::new(op)));
-    }
-    FmReport::decode_parts(headers, src).map(Call::Report)
 }
 
 struct Capture(Option<oneshot::Sender<Prepared>>);
@@ -338,7 +326,7 @@ impl OneWaySlot {
                 Role::Node => node,
                 Role::NodeToFmm => master_node,
                 Role::Peer => peer,
-                Role::Fm | Role::Fmm => fm,
+                Role::Fm | Role::Fmm => contract::fm_call,
             };
             let decoder = IntakeDecoder {
                 headers: self.request.headers().clone(),
@@ -400,15 +388,7 @@ pub(super) fn discard(
         "Deactivate" => body!(Deactivate),
         "DeactivateReply" => body!(DeactivateReply),
         action if action == GENERATION_UPDATE.action => body!(GenerationUpdate),
-        "NodeUpgradeRequest" | "CancelApplicationUpgradeRequest" => body!(UpgradeDescription),
-        "NodeUpgradeReply" | "CancelApplicationUpgradeReply" => body!(NodeUpgradeReply),
-        "NodeFabricUpgradeRequest" | "CancelFabricUpgradeRequest" => {
-            body!(FabricUpgradeSpecification)
-        }
-        "NodeFabricUpgradeReply" | "CancelFabricUpgradeReply" => body!(NodeFabricUpgradeReply),
-        "PartitionNotification" => body!(PartitionNotification),
-        "PartitionNotificationReply" => body!(ServiceTypeUpdateReply),
-        "ServiceBusy" if src.is_empty() => Ok(()),
+        action if action == SERVICE_BUSY.action && src.is_empty() => Ok(()),
         "CreateReplica" => body!(CreateReplica),
         _ => Err(CodecError::invalid_payload(
             "unsupported native action retained at boundary",

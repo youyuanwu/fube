@@ -1,5 +1,8 @@
 //! FM-to-Node profiles; selection, generation advancement and retries stay in FM.
-use super::{contract::GENERATION_UPDATE, err, one_way, Link, Result, Role, LIMIT};
+use super::{
+    contract::{GENERATION_UPDATE, SERVICE_BUSY},
+    err, one_way, Link, Result, Role, LIMIT,
+};
 use fube_ra::protocol::*;
 use furpc::Request;
 use serde::Serialize;
@@ -102,11 +105,23 @@ impl NodeClient {
         if !generation.for_fm_replica {
             return Err("FMM generation header required".into());
         }
+        self.send_empty(&GENERATION_UPDATE, generation).await
+    }
+
+    pub async fn service_busy(&mut self, generation: &GenerationHeader) -> Result<()> {
+        self.send_empty(&SERVICE_BUSY, generation).await
+    }
+
+    async fn send_empty(
+        &mut self,
+        route: &super::contract::Route,
+        generation: &GenerationHeader,
+    ) -> Result<()> {
         let request = one_way::request(
             (),
-            GENERATION_UPDATE.action,
+            route.action,
             RA_ACTOR,
-            GENERATION_UPDATE.high_priority,
+            route.high_priority,
             Some(generation),
         )?;
         self.sender
@@ -169,6 +184,15 @@ mod tests {
             }]),
         };
         let status = ServiceTypeUpdateReply { sequence: 74 };
+        let mut application = UpgradeDescription::default();
+        application.specification.instance = 19;
+        let fabric = FabricUpgradeSpecification {
+            version: FabricVersionInstance::native_default().version,
+            instance: 20,
+            upgrade_type: NativeUpgradeType::Rolling,
+            monitored: true,
+            manual: false,
+        };
         let activate = NodeActivateRequest {
             sequence: 85,
             from_fmm: false,
@@ -251,6 +275,26 @@ mod tests {
             (
                 NodeRequest::node_update_service(&service, generation).unwrap(),
                 node_update_service_request_message(&service, generation).unwrap()
+            ),
+            (
+                NodeRequest::node_upgrade_request(&application, generation).unwrap(),
+                node_upgrade_request_message(&application, generation).unwrap()
+            ),
+            (
+                NodeRequest::cancel_application_upgrade_request(&application, generation).unwrap(),
+                cancel_application_upgrade_request_message(&application, generation).unwrap()
+            ),
+            (
+                NodeRequest::node_fabric_upgrade_request(&fabric, generation).unwrap(),
+                node_fabric_upgrade_request_message(&fabric, generation).unwrap()
+            ),
+            (
+                NodeRequest::cancel_fabric_upgrade_request(&fabric, generation).unwrap(),
+                cancel_fabric_upgrade_request_message(&fabric, generation).unwrap()
+            ),
+            (
+                NodeRequest::partition_notification_reply(&status, generation).unwrap(),
+                partition_notification_reply_message(&status, generation).unwrap()
             ),
             (
                 NodeRequest::generation_update(&update, generation).unwrap(),

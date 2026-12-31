@@ -91,7 +91,10 @@ mod tests {
     use furpc::{header, Body, HeaderId, Message};
 
     fn decode(message: &Message) -> Result<FmReport> {
-        one_way::decode_message(message, FmReport::decode_parts)
+        match one_way::decode_message(message, super::super::contract::fm_call)? {
+            one_way::Call::Report(report) => Ok(report),
+            _ => Err("expected FM report".into()),
+        }
     }
 
     fn rebuild(message: &Message, body: Body, keep: impl Fn(HeaderId) -> bool) -> Message {

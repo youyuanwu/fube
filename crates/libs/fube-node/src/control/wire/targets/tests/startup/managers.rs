@@ -5,7 +5,10 @@ use crate::control::{
 };
 use fube_ra::{
     entity::FmSession,
-    protocol::{lfum_upload_reply_message, GenerationUpdate, Owner, FMM_ACTOR, FM_ACTOR},
+    protocol::{
+        lfum_upload_reply_message, GenerationUpdate, Owner, ServiceTypeUpdateReply,
+        UpgradeDescription, FMM_ACTOR, FM_ACTOR,
+    },
 };
 
 const SERVICE: [u8; 16] = 1u128.to_be_bytes();
@@ -311,6 +314,30 @@ async fn master_rejects_wrong_proposals_without_permitting_ordinary_control() {
         .send(NodeRequest::add_instance(&AddInstance::default(), &next).unwrap())
         .await
         .is_err());
+    assert!(sender
+        .send(
+            NodeRequest::cancel_application_upgrade_request(&UpgradeDescription::default(), &next)
+                .unwrap()
+        )
+        .await
+        .is_err());
+    assert!(sender
+        .send(
+            NodeRequest::partition_notification_reply(
+                &ServiceTypeUpdateReply { sequence: 1 },
+                &next
+            )
+            .unwrap()
+        )
+        .await
+        .is_err());
+    sender.service_busy(&client.generation()).await.unwrap();
+    let busy = client.receive(deadline()).await.unwrap().unwrap();
+    assert!(busy.reply.is_none());
+    assert_eq!(
+        fube_ra::protocol::decode_service_busy(&busy.message).unwrap(),
+        client.generation()
+    );
     assert!(client.replica_up(&ReplicaUp::default()).await.is_err());
     client.advance_generation(&header(Owner::Fm, 12));
     assert_eq!(client.generation(), header(Owner::Fmm, 7));

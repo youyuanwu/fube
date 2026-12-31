@@ -1,20 +1,16 @@
 //! One-way RA operations on the original manager link. Hosting completions
 //! and retry scheduling remain with the caller, not the transport.
-use super::{
-    bootstrap::{decode_body, unique},
-    err, one_way, Headers, Incoming, Link, Result, LIMIT,
-};
+use super::{bootstrap::unique, err, one_way, FmClient, Headers, Incoming, Link, Result};
 use fube_ra::{
     entity::{Disposition, Executor, Upgrade, UpgradeProgress},
     protocol::*,
 };
-use furpc::{header, CodecError, DecodeBuf, HeaderId};
+use furpc::{header, CodecError, HeaderId};
 
 #[derive(Clone)]
 pub(in crate::control) enum Operation {
     Upgrade(Upgrade, bool, GenerationHeader),
     Partition(ServiceTypeUpdateReply, GenerationHeader),
-    Busy(GenerationHeader),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -36,66 +32,21 @@ pub enum OperationResult {
     ServiceBusy,
 }
 
-fn check(headers: &Headers) -> std::result::Result<(), CodecError> {
+pub(super) fn check(headers: &Headers) -> std::result::Result<(), CodecError> {
     for id in [header::ACTOR, header::ACTION, header::HIGH_PRIORITY] {
         unique(headers, id).map_err(CodecError::invalid_payload)?;
     }
     Ok(())
 }
 
-pub(super) fn operation(
-    headers: &Headers,
-    src: &mut DecodeBuf<'_>,
-    action: &str,
-) -> std::result::Result<Operation, CodecError> {
+pub(super) fn generation(headers: &Headers) -> std::result::Result<GenerationHeader, CodecError> {
     check(headers)?;
     let record = unique(
         headers,
         HeaderId::new(GENERATION_HEADER).map_err(CodecError::invalid_payload)?,
     )
     .map_err(CodecError::invalid_payload)?;
-    let header = super::decode(record.value()).map_err(CodecError::invalid_payload)?;
-    let cancel = action.starts_with("Cancel");
-    Ok(match action {
-        "NodeUpgradeRequest" | "CancelApplicationUpgradeRequest" => Operation::Upgrade(
-            Upgrade::Application(Box::new(decode_body(src, 4 * LIMIT)?)),
-            cancel,
-            header,
-        ),
-        "NodeFabricUpgradeRequest" | "CancelFabricUpgradeRequest" => Operation::Upgrade(
-            Upgrade::Fabric(decode_body(src, 4 * LIMIT)?),
-            cancel,
-            header,
-        ),
-        "PartitionNotificationReply" => Operation::Partition(decode_body(src, 4 * LIMIT)?, header),
-        "ServiceBusy" if src.is_empty() => Operation::Busy(header),
-        _ => {
-            return Err(CodecError::invalid_payload(
-                "unsupported RA operation or body",
-            ))
-        }
-    })
-}
-
-pub(super) fn report(
-    headers: &Headers,
-    src: &mut DecodeBuf<'_>,
-    action: &str,
-) -> std::result::Result<ManagerReport, CodecError> {
-    check(headers)?;
-    let cancel = action.starts_with("Cancel");
-    Ok(match action {
-        "NodeUpgradeReply" | "CancelApplicationUpgradeReply" => ManagerReport::Application {
-            cancel,
-            body: decode_body(src, 4 * LIMIT)?,
-        },
-        "NodeFabricUpgradeReply" | "CancelFabricUpgradeReply" => ManagerReport::Fabric {
-            cancel,
-            body: decode_body(src, 4 * LIMIT)?,
-        },
-        "PartitionNotification" => ManagerReport::Partitions(decode_body(src, 4 * LIMIT)?),
-        _ => return Err(CodecError::invalid_payload("unsupported manager report")),
-    })
+    super::decode(record.value()).map_err(CodecError::invalid_payload)
 }
 
 impl Incoming {
@@ -113,11 +64,16 @@ impl Incoming {
         version: &FabricVersionInstance,
     ) -> Result<OperationResult> {
         link.ra_owner(executor)?;
-        let one_way::Call::Operation(operation) = &self.prepared_on(link)?.call else {
-            return Err("not a manager operation".into());
-        };
         let source = link.remote();
-        match operation.as_ref() {
+        let operation = match &self.prepared_on(link)?.call {
+            one_way::Call::Operation(operation) => operation.as_ref(),
+            one_way::Call::ServiceBusy(header) => {
+                executor.service_busy(source, header).map_err(err)?;
+                return Ok(OperationResult::ServiceBusy);
+            }
+            _ => return Err("not a manager operation".into()),
+        };
+        match operation {
             Operation::Upgrade(body, cancel, header) => executor
                 .process_upgrade(source, header, body.clone(), *cancel, version)
                 .map(OperationResult::Upgrade)
@@ -126,51 +82,33 @@ impl Incoming {
                 .partition_notification_reply(source, header, body.clone())
                 .map(OperationResult::Partition)
                 .map_err(err),
-            Operation::Busy(header) => {
-                executor.service_busy(source, header).map_err(err)?;
-                Ok(OperationResult::ServiceBusy)
-            }
         }
     }
 }
 
 impl Link {
     pub async fn upgrade_reply(&self, progress: &UpgradeProgress) -> Result<()> {
-        let mut sender = one_way::Sender::new(self)?;
+        let mut client = FmClient::new(self)?;
         match progress {
-            UpgradeProgress::ApplicationReply { cancel, body } => {
-                let action = if *cancel {
-                    "CancelApplicationUpgradeReply"
-                } else {
-                    "NodeUpgradeReply"
-                };
-                sender
-                    .send(one_way::request(body, action, FM_ACTOR, false, None)?)
-                    .await
+            UpgradeProgress::ApplicationReply {
+                cancel: false,
+                body,
+            } => client.node_upgrade_reply(body).await,
+            UpgradeProgress::ApplicationReply { cancel: true, body } => {
+                client.cancel_application_upgrade_reply(body).await
             }
-            UpgradeProgress::FabricReply { cancel, body } => {
-                let action = if *cancel {
-                    "CancelFabricUpgradeReply"
-                } else {
-                    "NodeFabricUpgradeReply"
-                };
-                sender
-                    .send(one_way::request(body, action, FM_ACTOR, true, None)?)
-                    .await
+            UpgradeProgress::FabricReply {
+                cancel: false,
+                body,
+            } => client.node_fabric_upgrade_reply(body).await,
+            UpgradeProgress::FabricReply { cancel: true, body } => {
+                client.cancel_fabric_upgrade_reply(body).await
             }
             _ => Err("upgrade has no semantic reply".into()),
         }
     }
 
     pub async fn partition_notification(&self, body: &PartitionNotification) -> Result<()> {
-        one_way::Sender::new(self)?
-            .send(one_way::request(
-                body,
-                "PartitionNotification",
-                FM_ACTOR,
-                false,
-                None,
-            )?)
-            .await
+        FmClient::new(self)?.partition_notification(body).await
     }
 }

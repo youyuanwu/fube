@@ -287,7 +287,7 @@ impl Ingress {
         stopping: bool,
     ) -> Result<Admission> {
         let prepared = incoming.prepared_on(link)?;
-        if prepared.action == "ServiceBusy" {
+        if matches!(prepared.call, wire::OneWayCall::ServiceBusy(_)) {
             incoming.process_ra_operation(
                 link,
                 node.executor(),

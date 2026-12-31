@@ -773,12 +773,22 @@ durability across Node loss nor exactly-once network delivery.
 ### R9a-b. Typed operations on configured links
 
 **Implemented on configured links:** the [wire contract](../../crates/libs/fube-node/src/control/wire/contract.rs)
-generates request constructors and intake variants for 15 FM commands,
-plus typed sends and `FmReport` decoding for 19 one-way results and reports.
+generates request constructors and intake for 20 FM commands, plus typed
+sends and `FmReport` or `ManagerReport` decoding for 24 one-way results
+and reports.
 The same rows drive bounded raw body checks. All configured roles share
 route definitions between router registration and envelope validation,
-including the narrower FMM allowlists. The public `NodeRequest` and
-`FmReport` APIs are unchanged.
+including the narrower FMM allowlists. Existing `NodeRequest` constructors
+and `FmReport` variants are unchanged.
+
+Application and Fabric upgrade requests and cancellations have distinct
+rows even when their bodies are identical. Only Fabric uses high priority
+among these upgrades. Hosting progress is not a reply. Upgrade and partition
+operations check headers before decoding the body and remain FM-only.
+`NodeClient::service_busy` sends an empty, high-priority notification for
+either manager with no semantic reply. It cannot clear a partition retry;
+only the current `PartitionNotificationReply` can do that. The scripted
+counterpart does not resolve the [native FM endpoint gap](NativeRaProtocol.md#required-boundary-exchange-inventory).
 
 The [correlated exchange rows](../../crates/libs/fube-node/src/control/wire/contract/exchanges.rs)
 bind the request body and generation policy to the handler input, reply
@@ -788,9 +798,8 @@ and `is_generation_update()` identify the original admitted route, even
 if the raw message view changes. Neither grants reply authority. Only the
 original consuming slot can answer; the typed client checks the exact
 method, source and generation. `GenerationUpdate` remains one-way with
-an epoch body from FM and no body from FMM. Upgrade and partition
-operations, deprecated calls and peer codecs still use specialized
-bindings. This does not enable logical handover.
+an epoch body from FM and no body from FMM. Deprecated calls and peer
+codecs still use specialized bindings. This does not enable logical handover.
 
 **R9a:** Declare each supported operation once in Rust. Generate typed
 clients, distinct operation variants, receiver registration, dispatch and

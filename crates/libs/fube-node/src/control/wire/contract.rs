@@ -1,9 +1,12 @@
 //! Configured FM/RA operations. Direction fixes the actor and generation policy:
 //! commands carry the FM's generation; one-way reports do not inherit it.
 use super::{
-    one_way, peer_intake::Payload, FmClient, FmPayload, FmReport, Headers, NodeRequest, Properties,
-    Result, Role,
+    one_way,
+    operations::{self, Operation},
+    peer_intake::Payload,
+    FmClient, FmPayload, FmReport, Headers, ManagerReport, NodeRequest, Properties, Result, Role,
 };
+use fube_ra::entity::Upgrade;
 use fube_ra::protocol::*;
 use furpc::{CodecError, DecodeBuf, Decoder};
 
@@ -64,12 +67,29 @@ macro_rules! body_check {
     };
 }
 
+macro_rules! node_request {
+    ($action:ident, $body:ty, $method:ident, $priority:literal $(, $check:ident)?) => {
+        impl NodeRequest<$body> {
+            pub fn $method(body: &$body, generation: &GenerationHeader) -> Result<Self> {
+                $(Self::$check(body, generation)?;)?
+                Self::new(body, stringify!($action), $priority, generation)
+            }
+        }
+    };
+}
+
 macro_rules! commands {
-    ($($action:ident($body:ty) => $method:ident, $priority:literal, $managers:ident $(, $check:ident)?;)*) => {
-        body_check!(check_command, $($action($body);)*);
+    ($($action:ident($body:ty) => $method:ident, $priority:literal, $managers:ident $(, $check:ident)?;)*
+     @operations
+     $($op:ident($input:ty) => $send:ident, $high:literal, $wrap:expr;)*) => {
+        body_check!(check_command, $($action($body);)* $($op($input);)*);
         const COMMANDS: &[Route] = &[
             $(Route::one_way(stringify!($action), $priority, $managers),)*
+            $(Route::one_way(stringify!($op), $high, FmOnly),)*
         ];
+
+        $(node_request!($action, $body, $method, $priority $(, $check)?);)*
+        $(node_request!($op, $input, $send, $high);)*
 
         #[derive(Clone)]
         pub(in crate::control) enum Incoming {
@@ -84,7 +104,16 @@ macro_rules! commands {
             ) -> std::result::Result<(String, Self), CodecError> {
                 let action = Properties::from_headers(headers)
                     .map_err(CodecError::invalid_payload)?.action;
-                let incoming = match action.as_str() {
+                let incoming = Self::decode_action(&action, headers, src)?;
+                Ok((action, incoming))
+            }
+
+            fn decode_action(
+                action: &str,
+                headers: &Headers,
+                src: &mut DecodeBuf<'_>,
+            ) -> std::result::Result<Self, CodecError> {
+                Ok(match action {
                     $(stringify!($action) => Self::$action(
                         Payload::decode_parts(headers, src, stringify!($action))?
                     ),)*
@@ -93,17 +122,28 @@ macro_rules! commands {
                         one_way::discard(headers, src)?;
                         Self::Unsupported
                     }
-                };
-                Ok((action, incoming))
+                })
             }
         }
 
-        $(impl NodeRequest<$body> {
-            pub fn $method(body: &$body, generation: &GenerationHeader) -> Result<Self> {
-                $(Self::$check(body, generation)?;)?
-                Self::new(body, stringify!($action), $priority, generation)
-            }
-        })*
+        // Manager operations validate generation before body decode. Ordinary
+        // entity commands defer factory checks until after placement admission.
+        pub(super) fn node_call(
+            action: &str,
+            headers: &Headers,
+            src: &mut DecodeBuf<'_>,
+        ) -> std::result::Result<one_way::Call, CodecError> {
+            let operation = match action {
+                $(stringify!($op) => {
+                    let header = operations::generation(headers)?;
+                    let body = one_way::Budgeted::<$input>::default().decode(src)?;
+                    let wrap = $wrap;
+                    wrap(body, header)
+                },)*
+                _ => return Incoming::decode_action(action, headers, src).map(one_way::Call::Fm),
+            };
+            Ok(one_way::Call::Operation(Box::new(operation)))
+        }
     };
 }
 
@@ -123,25 +163,39 @@ commands! {
     NodeActivateRequest(NodeActivateRequest) => node_activate, false, FmOnly;
     NodeDeactivateRequest(NodeDeactivateRequest) => node_deactivate, false, FmOnly;
     NodeUpdateServiceRequest(NodeUpdateServiceRequest) => node_update_service, false, FmOnly;
+
+    @operations
+    NodeUpgradeRequest(UpgradeDescription) => node_upgrade_request, false,
+        |body, header| Operation::Upgrade(Upgrade::Application(Box::new(body)), false, header);
+    CancelApplicationUpgradeRequest(UpgradeDescription) => cancel_application_upgrade_request, false,
+        |body, header| Operation::Upgrade(Upgrade::Application(Box::new(body)), true, header);
+    NodeFabricUpgradeRequest(FabricUpgradeSpecification) => node_fabric_upgrade_request, true,
+        |body, header| Operation::Upgrade(Upgrade::Fabric(body), false, header);
+    CancelFabricUpgradeRequest(FabricUpgradeSpecification) => cancel_fabric_upgrade_request, true,
+        |body, header| Operation::Upgrade(Upgrade::Fabric(body), true, header);
+    PartitionNotificationReply(ServiceTypeUpdateReply) => partition_notification_reply, false,
+        Operation::Partition;
 }
 
 // Keep the public FmReport shape, including the grouped lifecycle variants.
 macro_rules! reports {
-    ($($action:ident($body:ty) => $method:ident, $priority:literal, $managers:ident, $wrap:expr;)*) => {
-        body_check!(check_report, $($action($body);)*);
+    ($($action:ident($body:ty) => $method:ident, $priority:literal, $managers:ident, $wrap:expr;)*
+     @operations
+     $($op:ident($input:ty) => $send:ident, $high:literal, $report:expr;)*) => {
+        body_check!(check_report, $($action($body);)* $($op($input);)*);
         const REPORTS: &[Route] = &[
             $(Route::one_way(stringify!($action), $priority, $managers),)*
+            $(Route::one_way(stringify!($op), $high, FmOnly),)*
         ];
 
         impl FmReport {
             #[deny(unreachable_patterns)]
-            pub(super) fn decode_parts(
+            fn decode_action(
+                action: &str,
                 headers: &Headers,
                 src: &mut DecodeBuf<'_>,
             ) -> std::result::Result<Self, CodecError> {
-                let action = Properties::from_headers(headers)
-                    .map_err(CodecError::invalid_payload)?.action;
-                Ok(match action.as_str() {
+                Ok(match action {
                     $(stringify!($action) => {
                         let wrap = $wrap;
                         wrap(FmPayload::<$body>::decode(headers, src, stringify!($action))?)
@@ -157,6 +211,26 @@ macro_rules! reports {
             $(pub(super) async fn $method(&mut self, body: &$body) -> Result<()> {
                 self.send_body(body, stringify!($action), $priority).await
             })*
+            $(pub(super) async fn $send(&mut self, body: &$input) -> Result<()> {
+                self.send_body(body, stringify!($op), $high).await
+            })*
+        }
+
+        pub(super) fn fm_call(
+            headers: &Headers,
+            src: &mut DecodeBuf<'_>,
+        ) -> std::result::Result<one_way::Call, CodecError> {
+            let action = Properties::from_headers(headers)
+                .map_err(CodecError::invalid_payload)?.action;
+            let report = match action.as_str() {
+                $(stringify!($op) => {
+                    operations::check(headers)?;
+                    let wrap = $report;
+                    wrap(one_way::Budgeted::<$input>::default().decode(src)?)
+                },)*
+                _ => return FmReport::decode_action(&action, headers, src).map(one_way::Call::Report),
+            };
+            Ok(one_way::Call::ManagerReport(Box::new(report)))
         }
     };
 }
@@ -189,30 +263,33 @@ reports! {
         |payload| Self::ServiceTypeStatus { enabled: true, payload };
     ServiceTypeDisabled(ServiceTypeUpdate) => service_type_disabled, false, FmOnly,
         |payload| Self::ServiceTypeStatus { enabled: false, payload };
+
+    @operations
+    NodeUpgradeReply(NodeUpgradeReply) => node_upgrade_reply, false,
+        |body| ManagerReport::Application { cancel: false, body };
+    CancelApplicationUpgradeReply(NodeUpgradeReply) => cancel_application_upgrade_reply, false,
+        |body| ManagerReport::Application { cancel: true, body };
+    NodeFabricUpgradeReply(NodeFabricUpgradeReply) => node_fabric_upgrade_reply, true,
+        |body| ManagerReport::Fabric { cancel: false, body };
+    CancelFabricUpgradeReply(NodeFabricUpgradeReply) => cancel_fabric_upgrade_reply, true,
+        |body| ManagerReport::Fabric { cancel: true, body };
+    PartitionNotification(PartitionNotification) => partition_notification, false,
+        ManagerReport::Partitions;
 }
 
 pub(super) const GENERATION_UPDATE: Route = Route::one_way("GenerationUpdate", true, Both);
+pub(super) const SERVICE_BUSY: Route = Route::one_way("ServiceBusy", true, Both);
 
 const NODE_ROUTES: &[Route] = &[
     Route::request(Method::GenerationProposal),
     GENERATION_UPDATE,
     Route::one_way("ChangeConfigurationReply", true, FmOnly),
-    Route::one_way("ServiceBusy", true, Both),
-    Route::one_way("PartitionNotificationReply", false, FmOnly),
-    Route::one_way("NodeUpgradeRequest", false, FmOnly),
-    Route::one_way("CancelApplicationUpgradeRequest", false, FmOnly),
-    Route::one_way("NodeFabricUpgradeRequest", true, FmOnly),
-    Route::one_way("CancelFabricUpgradeRequest", true, FmOnly),
+    SERVICE_BUSY,
 ];
 
 const FM_ROUTES: &[Route] = &[
     Route::request(Method::NodeUp),
     Route::request(Method::LfumUpload),
-    Route::one_way("NodeUpgradeReply", false, FmOnly),
-    Route::one_way("CancelApplicationUpgradeReply", false, FmOnly),
-    Route::one_way("NodeFabricUpgradeReply", true, FmOnly),
-    Route::one_way("CancelFabricUpgradeReply", true, FmOnly),
-    Route::one_way("PartitionNotification", false, FmOnly),
 ];
 
 const PEER_ROUTES: &[Route] = &[
