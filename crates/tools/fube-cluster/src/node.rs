@@ -3413,16 +3413,15 @@ pub(crate) mod report_tests {
         if let Some(duration) = lease {
             options.lease_duration = duration;
         }
-        if launch.profile == ServiceProfile::StatefulPeerIdle {
+        if launch.profile.peer_replicas() {
             options.service_package_version_instance = Some(1);
         }
         if launch.profile.stateful() {
-            options.profile =
-                if launch.profile == ServiceProfile::StatefulPeerIdle && launch.placement == 2 {
-                    fube_hosting::local::Profile::VolatileStatefulLifecycle
-                } else {
-                    fube_hosting::local::Profile::VolatileStatefulFmPrimary
-                };
+            options.profile = if launch.profile.peer_replicas() && launch.placement != 1 {
+                fube_hosting::local::Profile::VolatileStatefulLifecycle
+            } else {
+                fube_hosting::local::Profile::VolatileStatefulFmPrimary
+            };
             if launch.profile == ServiceProfile::StatefulSingleton {
                 options.lease_duration = Duration::from_secs(2);
             }
@@ -3461,8 +3460,9 @@ pub(crate) mod report_tests {
             authority,
         )
         .map_err(err)?;
-        if let Some(peer) = launch.peers.first() {
-            node.bind_peer(peer.node.clone()).map_err(err)?;
+        if !launch.peers.is_empty() {
+            node.bind_peers(launch.peers.iter().map(|p| p.node.clone()).collect())
+                .map_err(err)?;
         }
         Ok((node, store))
     }

@@ -6,7 +6,8 @@ The contract follows the [Fube RA port design](RustRaPort.md#native-reliability-
 and [native message catalog](NativeRaProtocol.md). The Rust sketches
 describe the target API, not a complete available implementation.
 [R9 logical FM transport](#r9-logical-fm-transport) is opt-in through
-`LogicalNode`. Held-result replay is not enabled.
+`LogicalNode`. Only an explicit exact retry can supersede a qualified
+unsent build or final configuration result.
 
 ## Decision
 
@@ -882,9 +883,9 @@ Discovery and the `FmAuthority` grant remain host responsibilities.
    and joined. A failed dial leaves the joined predecessor disconnected.
 3. On `Connected`, the candidate negotiates via the native generation
    messages. `route()` exposes progress. `activate_fm(id)` requires
-   reconciliation, a current grant and no unresolved work. A held FM
-   result permits negotiation but **blocks activation**. R9e must prove
-   explicit replay before introducing any exception.
+   reconciliation and a current grant. A held FM result permits
+   negotiation but **blocks activation** unless the exact replay below
+   has completed. Never activate on submission alone.
 
 | Route state | Permitted progress |
 |---|---|
@@ -892,7 +893,7 @@ Discovery and the `FmAuthority` grant remain host responsibilities.
 | Connecting | After confirmed closure, dial the authorized candidate. Recheck the grant after waits. Reject late completions, frames and revocations for another lifetime, even at the same address. |
 | Negotiating | A proposal does not switch authority. Defer an update during unresolved local execution. An accepted update changes receive authority without draining held logical results. |
 | Uploading | Require the matching LFUM exchange, not just equal generations or a cleared flag. After loss only the same exact session can retry an outstanding frozen inventory. |
-| Reconciling | Do not admit ordinary control or send held work. No recovery commands are enabled yet. |
+| Reconciling | No ordinary control or sends to FM. After the host probe, `authorize_replay(binding, action)` permits one matching retry. |
 | Active | Enable ordinary control only for the revalidated binding. The FM still decides whether to accept a result. |
 
 Loss at any stage fences that binding without rolling back an accepted
@@ -908,6 +909,11 @@ offline peer traffic and successful activation after a correlated retry.
 They do not qualify a running native FM or a live application takeover.
 
 ### R9e. Completed copy with an unsent result
+
+**Implemented for a live volatile Primary.** The
+[replay gate](../../crates/libs/fube-node/src/control/controlled/logical/replay.rs)
+accepts exactly one successful held result, not a prefix of a mixed
+queue. Keep polling `drive` and `next_event` during recovery.
 
 1. Lose the FM during a volatile replacement build. Let the same Primary
    finish it. Hold the **unsubmitted** successful result with its original
@@ -926,7 +932,9 @@ They do not qualify a running native FM or a live application takeover.
    `AddReplica` from committed intent.
 4. Revalidate the candidate, Primary, partition, epoch, service, target
    Node and replica lifetimes, retained request, successful build and
-   absence of removal. The [RA replay branch](../../crates/libs/fube-ra/src/peer.rs#L945-L985)
+   absence of removal. Call `authorize_replay` with the candidate binding
+   and original `ActionId`, then send the retry on that FM link. The
+   [RA replay branch](../../crates/libs/fube-ra/src/peer.rs#L945-L985)
    can regenerate the reply without another `BuildIdle`. Never submit an
    incomplete build as a replay: other branches can start work again.
 5. Only the core may supersede the held action. Bind the admitted retry
@@ -935,32 +943,50 @@ They do not qualify a running native FM or a live application takeover.
    to that ticket. Require an applied command and a successful result for
    the same native obligation.
    `Retained`, matching bytes or the FM session at collection prove none
-   of this. Preserve ordering and emit one response with a fresh action ID.
-   On ambiguity keep the work and refuse recovery.
+   of this. Until `activate_fm`, both receipts remain observable and
+   neither is eligible. Activation rechecks the binding, grant, committed
+   snapshot and command evidence. The [core](../../crates/libs/fube-node/src/control/dispatch/core.rs)
+   removes only the proven predecessor, exposing one fresh action for
+   `start_send`. On ambiguity keep the work and refuse recovery.
 
-Test a hidden second receipt, a byte-identical result from another
-operation, duplicate retry, changed grant or incarnation, pending removal,
-failed build and uncertain write. Require one original copy, no unsolicited
-send, one accepted build and **no vote** until separate admission. Prove
-one admission, acknowledged data through promotion and normal teardown.
-Keep the configured-link refusal as a control.
+The [live cases](../../crates/tools/fube-cluster/src/node/report_tests/controlled/logical.rs)
+remove and delete the original Idle, verify disposal and build its fresh
+replacement. They collect the result on either side of FM closure, hold
+copy past a wire deadline, and check one copy per lifetime, one accepted
+result, **no vote** until separate admission, data through promotion and
+normal teardown. Changed instance, duplicate retry, revocation and two
+identical replies from different operations fail closed. The configured
+profile still refuses takeover during copy or with a late reply.
 
 ### R9f-g. Later recovery cases
 
-**R9f:** For a late final `End` during removal, admission or promotion,
-bound the wait and recheck the same owners, bindings, intent, final native
-result and stable configuration including endpoints and progress. For
-promotion, replay the completed swap, not an earlier admission. Preserve
-acknowledged direct writes even while advertised routing is withdrawn.
-Reject intermediate results and prove no repeated activation or allocation.
+**R9f implemented:** the same protocol handles late final `End` during
+Secondary retirement, admission and planned transfer. Wait for the
+successful RAP completion and compare the full stable configuration,
+including endpoints and progress. A retired Secondary participates only
+after confirmed close and acknowledged deletion; its LFUM omits the local
+tombstone. An LFUM ACK does not replace the report ACK. For a transfer,
+match the old Primary's original intent and committed forwarded
+configuration to the promoted Primary's completed swap. Retry that
+configuration as FM intent (`phase0_duration = i64::MAX`), not the earlier
+admission or a fresh demotion. Direct writes survive while advertised
+routing is withdrawn, with no repeated role change or allocation.
 
-**R9g:** Interrupt promotion at progress, deactivation and activation,
-in both participant arrival orders. A serial handshake can raise one
-receive floor while a peer still sends at the old generation. Coordinate
-the transition or prove phase-specific retry across mixed generations.
-Never relabel an old frame, count an unsent peer reply, restart the
-election or infer completion from a role. Keep these cases blocked until
-separately qualified.
+**R9g implemented with a host-coordinated barrier:** connect and propose
+in either order, but wait for `inventory_ready()` on **all** participants
+and drain transport-owned peer input before sending **any** generation
+update. A local check cannot see a remote frame in transit. Complete the
+original peer phases on their exact bindings at the old generation, then
+negotiate inventories and explicitly replay the final result. Do not
+relabel an old frame or infer completion from a role.
+
+Live 3/2 failover interrupts the two survivors at unsent `GetLSNReply`,
+`DeactivateReply` and `ActivateReply`, each in both arrival orders. A
+healthy two-node planned transfer skips deactivation and covers the
+other two interruptions. These are loopback sessions with real application
+children and a test FM ledger, not native FM, Federation or Kubernetes
+qualification. Mixed-generation phase rescue and Node restart are outside
+this profile.
 
 ## Downstream integration: Kuberic
 

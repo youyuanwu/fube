@@ -97,7 +97,7 @@ impl ControlledNode {
                     || *replayed
                     || !self.negotiation_ready(target)
                     || !self.drained(activation.is_some())
-                    || !self.exact_replay(&frame)?
+                    || !self.exact_replay(&frame, None)?
                 {
                     return Err("candidate requires a drained exact recovery replay".into());
                 }
@@ -159,7 +159,7 @@ impl ControlledNode {
         Ok(ControlEvent::ProposalApplied)
     }
 
-    fn exact_replay(&self, frame: &Incoming) -> Result<bool> {
+    pub(super) fn exact_replay(&self, frame: &Incoming, held: Option<&ra::Effect>) -> Result<bool> {
         let snapshot = self.snapshot();
         let Some(state) = snapshot.committed else {
             return Ok(false);
@@ -179,7 +179,11 @@ impl ControlledNode {
                         r.fm_request.as_deref() == Some(&body)
                             && r.ready
                             && r.build.as_ref().is_some_and(|b| b.result == Some(0))
-                            && r.add_reply().is_some_and(|reply| reply.error == 0)
+                            && r.add_reply().is_some_and(|reply| {
+                                reply.error == 0 && held.is_none_or(|effect| {
+                                    matches!(effect, ra::Effect::AddReplicaReply(body) if *body == reply)
+                                })
+                            })
                     }))
             }
             wire::FmIncoming::DoReconfiguration(payload) => {
@@ -208,6 +212,7 @@ impl ControlledNode {
                             .map(|c| &c.request)
                     });
                 Ok(header == self.fm.link.generation()
+                    && matches!(held, None | Some(ra::Effect::DoReconfigurationReply(_)))
                     && body.phase0_duration == i64::MAX
                     && body.configuration.unit.current == state.body.unit.current
                     && retained == Some(&body.configuration)

@@ -481,6 +481,10 @@ pub struct Node {
     failure_fenced: bool,
     pending: VecDeque<Pending>,
     commands: VecDeque<CommandReceipt>,
+    // Session-local witnesses only. Neither a callback nor an enqueued command
+    // proves which FM command produced an emitted operation.
+    pub(crate) applied_intent: Option<(u64, u64)>,
+    pub(crate) completed_rap: Option<u64>,
     effects: VecDeque<ra::Dispatched>,
     receipts: VecDeque<EffectReceipt>,
     receipt_base: u128,
@@ -607,6 +611,8 @@ impl Node {
             failure_fenced: false,
             pending: VecDeque::new(),
             commands: VecDeque::new(),
+            applied_intent: None,
+            completed_rap: None,
             effects: VecDeque::new(),
             receipts: VecDeque::new(),
             receipt_base: 0,
@@ -2875,6 +2881,25 @@ impl Node {
                     }
                 }
                 let front = self.pending.pop_front().unwrap();
+                if matches!(result, Ok(ra::Disposition::Applied)) {
+                    let operation = front.ticket.as_ref().unwrap().id;
+                    match &front.work {
+                        Work::AddReplica(..)
+                        | Work::Reconfigure(_, _, _, ra::ReconfigurationOrigin::Fm) => {
+                            self.applied_intent = Some((front.id, operation));
+                        }
+                        Work::Built(event) if event.error == 0 => {
+                            self.completed_rap = Some(operation);
+                        }
+                        Work::Configured(event, _)
+                            if event.error == 0
+                                && event.flags == NativeProxyFlags::END_RECONFIGURATION =>
+                        {
+                            self.completed_rap = Some(operation);
+                        }
+                        _ => {}
+                    }
+                }
                 if let Work::Open(event) = &front.work {
                     if let Some(witness) = &mut self.open_failure {
                         if witness.disposal.proof.command == front.id {

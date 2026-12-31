@@ -121,8 +121,15 @@ impl Core {
     }
 
     pub fn drained_except_peer_replies(&self, node: &Node) -> bool {
-        self.replies.is_empty()
-            && self.peer_commands.is_empty()
+        self.replies.is_empty() && self.drained_except_replies(node)
+    }
+
+    pub fn drained_except_fm_replies(&self, node: &Node) -> bool {
+        self.peer_replies.is_empty() && self.drained_except_replies(node)
+    }
+
+    fn drained_except_replies(&self, node: &Node) -> bool {
+        self.peer_commands.is_empty()
             && self.acknowledgements.is_empty()
             && self.status_capture.is_none()
             && self.status_cleanup_command.is_none()
@@ -141,6 +148,28 @@ impl Core {
             && node.control_receipts() == (0, 0)
             && node.external_pending().is_empty()
             && node.pending_lfum_uploads() == 0
+    }
+
+    pub fn supersede(&mut self, node: &Node, held: ActionId, command: u64) -> Result<()> {
+        if !self.drained_except_fm_replies(node)
+            || self.replies.len() != 2
+            || self.replies.front_id() != Some(held)
+        {
+            return Err("ambiguous recovery results".into());
+        }
+        let original = &self.replies[0];
+        let retry = &self.replies[1];
+        if node.completed_rap != Some(original.operation)
+            || node.applied_intent != Some((command, retry.operation))
+            || original.operation >= retry.operation
+            || original.entity != retry.entity
+            || original.effect != retry.effect
+            || eligibility::fm_obsolete(node, retry)
+        {
+            return Err("recovery result does not belong to the applied retry".into());
+        }
+        self.replies.pop_front();
+        Ok(())
     }
 
     pub fn discard_peer(&mut self, peer: &NodeInstance) {
@@ -185,6 +214,13 @@ impl Core {
 
     pub fn fm_replies(&self) -> impl Iterator<Item = (ActionId, &ra::Dispatched)> {
         self.replies.entries()
+    }
+
+    pub fn sole_fm_reply(&self, expected: ActionId) -> Result<&ra::Dispatched> {
+        if self.replies.len() != 1 || self.replies.front_id() != Some(expected) {
+            return Err("missing or ambiguous held result".into());
+        }
+        Ok(&self.replies[0])
     }
 
     /// Retained outbound actions in original Node handoff order, not send eligibility.

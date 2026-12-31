@@ -2,6 +2,8 @@
 use super::*;
 use std::net::SocketAddr;
 
+mod replay;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RoutePhase {
     Active,
@@ -41,6 +43,9 @@ pub struct LogicalNode {
     until: Option<Instant>,
     read: Option<Io<Incoming>>,
     retained: Option<Box<Incoming>>,
+    active_generation: GenerationNumber,
+    recovery_peers: Vec<BindingId>,
+    replay: Option<replay::Replay>,
 }
 
 impl LogicalNode {
@@ -53,6 +58,9 @@ impl LogicalNode {
         let (inner, id) = ControlledNode::new(node, ingress, description, &fm)?;
         Ok((
             Self {
+                active_generation: inner.fm_session().generation,
+                recovery_peers: vec![],
+                replay: None,
                 inner,
                 phase: RoutePhase::Active,
                 dial: None,
@@ -166,6 +174,16 @@ impl LogicalNode {
         } else {
             self.inner.fm.retire(until)?;
         }
+        if self.phase == RoutePhase::Active {
+            self.recovery_peers = self
+                .inner
+                .peers
+                .iter()
+                .filter(|p| p.live())
+                .map(|p| p.id)
+                .collect();
+        }
+        self.replay = None;
         self.inner.handover = Handover::LogicalPaused;
         self.phase = RoutePhase::Disconnected;
         self.until = None;
@@ -246,14 +264,15 @@ impl LogicalNode {
                     return Err("generation update outside logical FM grant".into());
                 }
                 // Do not freeze an incomplete copy or a private transition.
-                if !self.inner.node.execution_quiescent()
-                    || !matches!(self.inner.continuation(), Ok(None))
-                {
+                if !self.inventory_ready() {
                     self.retained = Some(Box::new(frame));
                     return Ok(());
                 }
             }
         } else {
+            if self.phase == RoutePhase::Reconciling {
+                return self.admit_replay(frame);
+            }
             if self.phase != RoutePhase::Active {
                 return Err("ordinary FM input before logical activation".into());
             }
@@ -275,13 +294,49 @@ impl LogicalNode {
         Ok(())
     }
 
-    /// No recovery command or supersession is implicit in activation.
+    fn retired_secondary(&self) -> bool {
+        let snapshot = self.inner.snapshot();
+        !snapshot.fenced
+            && snapshot.committed.is_some_and(|s| {
+                s.phase == ra::Phase::Closed
+                    && !s.fm_primary
+                    && !s.body.service.persisted
+                    && s.local_deleted
+                    && s.fm_stage == ra::FmStage::None
+                    && s.body.replica.current_role == NativeReplicaRole::None
+                    && s.body.replica.state == NativeReplicaState::Dropped
+                    && s.peer_creation
+                        .as_ref()
+                        .is_some_and(|p| p.close_completed && !p.host_down)
+                    && s.reconfiguration.as_ref().is_some_and(|c| {
+                        c.stage == ra::ConfigurationStage::Retiring
+                            && c.error == 0
+                            && c.request.unit.target == 1
+                            && c.request.unit == s.body.unit
+                    })
+            })
+    }
+
+    /// Check every participant before sending any GenerationUpdate. A local
+    /// drain alone cannot prove that a remote peer has finished its phase.
+    pub fn inventory_ready(&self) -> bool {
+        self.inner.shutdown.is_none()
+            && self.inner.node.execution_quiescent()
+            && self.inner.node.control_receipts() == (0, 0)
+            && self.inner.core.peer_commands().is_empty()
+            && self.inner.core.peer_replies().is_empty()
+            && self.inner.peer_command_error().is_none()
+            && self.inner.delivery.is_none()
+            && self.inner.bindings().all(|b| b.uncertain.is_none())
+            && (self.retired_secondary() || matches!(self.inner.continuation(), Ok(None)))
+    }
+
     pub fn activate_fm(&mut self, expected: BindingId) -> Result<()> {
         if self.phase != RoutePhase::Reconciling
             || self.inner.fm.id != expected
             || self.inner.shutdown.is_some()
-            || !self.inner.drained(false)
-            || self.inner.continuation()?.is_some()
+            || self.retained.is_some()
+            || !self.inventory_ready()
             || !self.inner.negotiation_ready(&self.session())
         {
             return Err("logical FM reconciliation is incomplete".into());
@@ -289,6 +344,12 @@ impl LogicalNode {
         if let Err(error) = self.check_route() {
             return self.fence_error(error);
         }
+        if self.replay.is_some() {
+            self.finish_replay()?;
+        } else if !self.inner.drained(false) {
+            return Err("logical FM reconciliation is incomplete".into());
+        }
+        self.active_generation = self.session().generation;
         self.inner.handover = Handover::Active;
         self.phase = RoutePhase::Active;
         self.until = None;
@@ -430,5 +491,9 @@ impl LogicalNode {
 
     pub fn terminate(&mut self) -> Result<bool> {
         self.inner.terminate()
+    }
+
+    pub async fn try_close_executor(&mut self, budget: Duration) -> Result<bool> {
+        self.inner.try_close_executor(budget).await
     }
 }

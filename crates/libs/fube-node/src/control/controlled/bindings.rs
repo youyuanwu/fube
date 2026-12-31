@@ -309,6 +309,16 @@ impl ControlledNode {
     }
 
     pub(super) fn drained(&self, continuation: bool) -> bool {
+        self.transport_drained()
+            && if continuation {
+                self.core.drained_except_peer_replies(&self.node)
+                    && self.activation_traffic_matches()
+            } else {
+                self.core.fm_quiescent(&self.node) && self.held.is_empty()
+            }
+    }
+
+    pub(super) fn transport_drained(&self) -> bool {
         self.delivery.is_none()
             && self.bindings().all(|b| b.uncertain.is_none())
             && self.proposal.is_none()
@@ -318,12 +328,6 @@ impl ControlledNode {
             && self
                 .bindings()
                 .all(|b| !matches!(b.state, State::Closing(_) | State::Failed))
-            && if continuation {
-                self.core.drained_except_peer_replies(&self.node)
-                    && self.activation_traffic_matches()
-            } else {
-                self.core.fm_quiescent(&self.node) && self.held.is_empty()
-            }
     }
 
     pub(super) fn continuation(&self) -> Result<Option<Box<Configuration>>> {

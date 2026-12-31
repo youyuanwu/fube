@@ -91,6 +91,15 @@ pub enum Admission {
     Submitted(Option<(u64, SemanticAck)>),
 }
 
+impl Admission {
+    fn from_submission(submission: Option<(u64, Option<SemanticAck>)>) -> Self {
+        match submission {
+            None => Self::Retained,
+            Some((id, ack)) => Self::Submitted(ack.map(|ack| (id, ack))),
+        }
+    }
+}
+
 pub(super) enum Update {
     Retained,
     Reject(GenerationNumber),
@@ -277,6 +286,7 @@ impl Ingress {
             &incoming,
             stopping,
         )
+        .map(Admission::from_submission)
     }
 
     pub fn fm_incoming(
@@ -295,6 +305,18 @@ impl Ingress {
             )?;
             return Ok(Admission::Submitted(None));
         }
+        self.submit_fm(node, link, incoming, stopping)
+            .map(Admission::from_submission)
+    }
+
+    pub(super) fn submit_fm(
+        &self,
+        node: &mut Node,
+        link: &wire::Link,
+        incoming: &wire::Incoming,
+        stopping: bool,
+    ) -> Result<Option<(u64, Option<SemanticAck>)>> {
+        let prepared = incoming.prepared_on(link)?;
         let wire::OneWayCall::Fm(call) = &prepared.call else {
             return Err("original typed invocation is not FM control".into());
         };
@@ -316,7 +338,7 @@ impl Ingress {
         action: &str,
         incoming: &wire::FmIncoming,
         stopping: bool,
-    ) -> Result<Admission> {
+    ) -> Result<Option<(u64, Option<SemanticAck>)>> {
         let (generation, duplicate) = wire::fm_generation(headers)?;
         if duplicate {
             return Err("duplicate FM generation header".into());
@@ -460,8 +482,8 @@ impl Ingress {
             }
         };
         match result {
-            Ok(id) => Ok(Admission::Submitted(acknowledgement.map(|ack| (id, ack)))),
-            Err(Error::Capacity) => Ok(Admission::Retained),
+            Ok(id) => Ok(Some((id, acknowledgement))),
+            Err(Error::Capacity) => Ok(None),
             Err(error) => Err(format!("{action}: {}", err(error))),
         }
     }

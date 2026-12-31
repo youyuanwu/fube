@@ -8,6 +8,8 @@ use fube_node::control::{
 };
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub(crate) mod logical;
+
 // Only the one preconfigured successor may negotiate; ordinary control changes
 // source at the RA's accepted generation update, not when its socket connects.
 struct Authority {
@@ -72,9 +74,9 @@ pub(crate) enum Interruption {
     Serving,
 }
 
-struct Host {
+struct Host<O = ControlledNode> {
     launch: Launch,
-    owner: ControlledNode,
+    owner: O,
     store: Arc<Store>,
     profile: ActualProfile,
     fm: Link,
@@ -82,13 +84,19 @@ struct Host {
     fm_id: BindingId,
     peer: Link,
     peer_id: BindingId,
+    extra_peer: Option<(BindingId, Link)>,
     traffic: Traffic,
     creates: usize,
     failed: bool,
 }
 
-impl Host {
-    async fn new(launch: &Launch, peer: Link, lease: Option<Duration>) -> Result<Self> {
+impl<O> Host<O> {
+    async fn attach(
+        launch: &Launch,
+        peer: Link,
+        lease: Option<Duration>,
+        attach: impl FnOnce(Node, &Link, &Link) -> Result<(O, BindingId, BindingId)>,
+    ) -> Result<Self> {
         let (fm, local) = links(launch).await?;
         let authority = Arc::new(Authority {
             original: launch.fm.clone(),
@@ -108,10 +116,7 @@ impl Host {
         )
         .map_err(err)?;
         let profile = actual_profile(&node)?;
-        let (mut owner, fm_id) =
-            ControlledNode::new(node, launch.ingress()?, NodeDescription::default(), &local)
-                .map_err(err)?;
-        let peer_id = owner.register_peer(peer.remote(), peer.clone())?;
+        let (owner, fm_id, peer_id) = attach(node, &local, &peer)?;
         Ok(Self {
             launch: launch.clone(),
             owner,
@@ -122,10 +127,30 @@ impl Host {
             fm_id,
             peer,
             peer_id,
+            extra_peer: None,
             traffic: Traffic::default(),
             creates: 0,
             failed: false,
         })
+    }
+
+    fn work(&self) -> std::path::PathBuf {
+        self.profile
+            .runtime_root
+            .join("deployment/HostingLocalStatefulApp_App1/work")
+    }
+}
+
+impl Host {
+    async fn new(launch: &Launch, peer: Link, lease: Option<Duration>) -> Result<Self> {
+        Self::attach(launch, peer, lease, |node, local, peer| {
+            let (mut owner, fm_id) =
+                ControlledNode::new(node, launch.ingress()?, NodeDescription::default(), local)
+                    .map_err(err)?;
+            let peer_id = owner.register_peer(peer.remote(), peer.clone())?;
+            Ok((owner, fm_id, peer_id))
+        })
+        .await
     }
 
     async fn command(&mut self, message: furpc::Message) -> Result<()> {
@@ -268,12 +293,6 @@ impl Host {
             return Err("matching upload did not advance send generation".into());
         }
         Ok(())
-    }
-
-    fn work(&self) -> std::path::PathBuf {
-        self.profile
-            .runtime_root
-            .join("deployment/HostingLocalStatefulApp_App1/work")
     }
 
     fn observed(&self, role: &str, last: i64) -> bool {
@@ -1130,9 +1149,19 @@ async fn attach_before_start(launch: &Launch, fail_early: bool) -> Result<()> {
 async fn peer_links(primary: &Launch, secondary: &Launch) -> Result<(Link, Link)> {
     let listener = TcpListener::bind("127.0.0.1:0").await.map_err(err)?;
     let address = listener.local_addr().map_err(err)?;
-    let (source, target) = tokio::join!(dial_peer(primary, address), async {
+    let peer = primary
+        .peers
+        .iter()
+        .find(|p| p.node == secondary.node)
+        .ok_or("missing destination")?;
+    let origin = secondary
+        .peers
+        .iter()
+        .find(|p| p.node == primary.node)
+        .ok_or("missing source")?;
+    let (source, target) = tokio::join!(dial_peer_to(primary, peer, address), async {
         let (stream, _) = listener.accept().await.map_err(err)?;
-        accept_peer(secondary, stream).await
+        accept_peer_from(secondary, origin, stream).await
     });
     Ok((source?, target?))
 }

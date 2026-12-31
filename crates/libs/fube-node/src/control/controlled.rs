@@ -462,6 +462,10 @@ impl ControlledNode {
     pub fn process_status(&self) -> Option<fube_hosting::local::ProcessStatus> {
         self.node.activation().process_status()
     }
+
+    pub fn instance_disposal(&self) -> Option<local::InstanceDisposal> {
+        self.node.instance_disposal()
+    }
     /// Snapshot the bounded output of the owned application, without exposing its lease.
     pub fn application_logs(&self) -> Vec<String> {
         self.node.activation().logs()
