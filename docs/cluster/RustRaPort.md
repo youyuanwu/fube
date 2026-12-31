@@ -1869,7 +1869,8 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R6. Remaining RA dependencies | [R6a](#r6a-independent-fm-and-fmm-generations) separates generations and LFUM uploads. [R6b](#r6b-independent-node-registration-and-initial-uploads) separates startup readiness. [R6c](#r6c-remote-fm-service-epoch-check) checks remote FM epochs. [R6d](#r6d-live-manager-routing) binds live manager links. [R6e](#r6e-application-and-fabric-upgrades) covers upgrades and cancellation, [R6f](#r6f-partition-notifications-and-servicebusy) partition status, [R6g](#r6g-client-queries-and-faults) client operations and [R6h](#r6h-health-and-resource-reporting) reporting. | Complete for the bounded RA endpoints. Deployment adapters, persisted service execution and native handler/interoperability qualification are separate gates. |
 | R7. Persisted lifecycle | [R7a restart](#r7a-persisted-singleton-restart) and [R7b StandBy promotion](#r7b-persisted-standby-primary-promotion) extend the singleton store model. [R7c rebuild](#r7c-persisted-idle-and-secondary-rebuild) and [R7d activation](#r7d-persisted-secondary-activation) cover a 2/1 destination. [R7e build](#r7e-persisted-primary-idle-build) and [R7f removal](#r7f-persisted-primary-idle-removal) cover its Primary. [R7g admission](#r7g-persisted-secondary-admission) joins them. [R7h recovery](#r7h-persisted-pair-recovery) and [R7i redirect](#r7i-persisted-candidate-redirect) reconfigure a reopened pair. [R7j](#r7j-interrupted-pair-recovery) through [R7m](#r7m-repeated-redirects-and-recovery) cover interrupted and repeated rounds. | [Complete for the bounded RA/store model](#r7n-model-qualification). |
 | R8. Live persisted execution | [R8a](#r8a-fresh-local-persisted-primary) through [R8e](#r8e-live-secondary-admission) open, restart, promote and build a live persisted pair. [R8f](#r8f-singleton-app-host-crash) through [R8k](#r8k-live-candidate-redirect) recover singleton and pair app hosts under explicit FM control. [R8l](#r8l-interrupted-live-progress) through [R8s](#r8s-repeated-and-redirected-interruptions) recover interrupted rounds through activation and End. | [Complete for bounded app-host recovery](#r8t-live-qualification). Independent Node process loss is outside this scope. |
-| R9. [Logical FM transport](ExternalRaDispatch.md#r9-logical-fm-transport) | [R9a-b](ExternalRaDispatch.md#r9a-b-typed-operations-on-configured-links) complete the configured FM, bootstrap and peer contract and native fixture checks. [R9c-d](ExternalRaDispatch.md#r9c-d-independent-progress-and-route-authority) cover bounded receipt scheduling and opt-in ordinary FM route recovery. | [R9e](ExternalRaDispatch.md#r9e-completed-copy-with-an-unsent-result) and [R9f-g](ExternalRaDispatch.md#r9f-g-later-recovery-cases) complete the live volatile scope: exact replacement build and late End replay, coordinated transfer and 3/2 failover. No implicit resend, FM discovery or Node restart. |
+| R9. [Logical FM transport](ExternalRaDispatch.md#r9-logical-fm-transport) | [R9a-b](ExternalRaDispatch.md#r9a-b-typed-operations-on-configured-links) complete the configured FM, bootstrap and peer contract and native fixture checks. [R9c-d](ExternalRaDispatch.md#r9c-d-independent-progress-and-route-authority) cover bounded receipt scheduling and opt-in ordinary FM route recovery. | [R9e](ExternalRaDispatch.md#r9e-completed-copy-with-an-unsent-result) and [R9f-g](ExternalRaDispatch.md#r9f-g-later-recovery-cases) complete the live volatile scope: exact replacement build and late End replay, coordinated transfer and 3/2 failover with peer links intact. No implicit resend, FM discovery or Node restart. |
+| R10. [Replay after peer exit](#r10-replay-after-peer-exit) | Planned: a completed volatile removal or failover can leave a held final result on a survivor after the predecessor's Node and links disappear. | Prove one fenced predecessor is no longer required, preserve exact survivor bindings, then separately qualify replacement and attach-before-start under real process loss. |
 
 For each increment, port native state-machine cases with the same starting
 state, inputs, timers, committed state and outgoing actions. Use a scripted
@@ -3616,6 +3617,21 @@ uses `LogicalNode` with a host barrier before generation updates, then
 correlated inventory and an exact retry before activation. Configured
 links keep their original drain requirements. This is not a port of FM
 rebuild or Federation.
+
+#### R10. Replay after peer exit
+
+**Next, planned for volatile 3/2 `LogicalNode` only.** Keep the two
+surviving Nodes, RAs and applications alive. Unlike R9, terminate the old
+Primary or Secondary and its Node before recovery. Separate three decisions:
+the host confirms and commits the loss, Fube validates whether the completed
+native configuration permits exact replay, and the FM separately authorizes
+any replacement. A disconnected peer is not necessarily a dropped member.
+
+Follow the [R10a-d acceptance order](ExternalRaDispatch.md#r10-replay-after-peer-exit):
+prove the exception for one held `DoReconfigurationReply`, expose fenced
+peer replacement and attach-before-start, then qualify process loss,
+survivor fencing, data continuity and cleanup. This does not recover the
+lost Node's state or extend persisted, configured-link or multi-loss recovery.
 
 #### Action inventory and ownership
 

@@ -7,7 +7,8 @@ and [native message catalog](NativeRaProtocol.md). The Rust sketches
 describe the target API, not a complete available implementation.
 [R9 logical FM transport](#r9-logical-fm-transport) is opt-in through
 `LogicalNode`. Only an explicit exact retry can supersede a qualified
-unsent build or final configuration result.
+unsent build or final configuration result. [R10](#r10-replay-after-peer-exit)
+is planned for recovery after a peer Node and its application both exit.
 
 ## Decision
 
@@ -761,9 +762,9 @@ and stale-request cases, not a dispatcher rewrite of the request.
 ## R9. Logical FM transport
 
 **A second profile, selected only at fresh attachment.**
-[youyuanwu/kuberic#242](https://github.com/youyuanwu/kuberic/pull/242)
-exposes a circular wait: after FM loss a live Primary can finish copy,
-but its unsent `AddReplicaReply` needs an active route. The configured
+Configured links can encounter a circular wait: after FM loss a live
+Primary can finish copy, but its unsent `AddReplicaReply` needs an active
+route. The configured
 [rebind checks](../../crates/libs/fube-node/src/control/controlled/bindings.rs#L292-L423)
 require the reply to drain before installing that route. A longer timeout
 or reusing the generation cannot break the cycle.
@@ -983,10 +984,99 @@ relabel an old frame or infer completion from a role.
 Live 3/2 failover interrupts the two survivors at unsent `GetLSNReply`,
 `DeactivateReply` and `ActivateReply`, each in both arrival orders. A
 healthy two-node planned transfer skips deactivation and covers the
-other two interruptions. These are loopback sessions with real application
+other two interruptions. The [3/2 fixture](../../crates/tools/fube-cluster/src/node/report_tests/controlled/logical.rs#L860-L926)
+drops the old Primary's replica but keeps its Node and peer links alive
+until teardown. These are loopback sessions with real application
 children and a test FM ledger, not native FM, Federation or Kubernetes
 qualification. Mixed-generation phase rescue and Node restart are outside
 this profile.
+
+## R10. Replay after peer exit
+
+**Planned, not implemented.** In a volatile 3/2 partition, A.1 exits
+with its application. The host confirms termination and commits the loss.
+B and C complete the FM-directed removal of a Secondary or promotion of
+B after Primary loss. The FM disappears before accepting B's unsent
+`DoReconfigurationReply`. B and C must be able to finish recovery without
+contacting A.1 or restarting either survivor.
+
+R9 [captures live peer binding IDs at FM revocation](../../crates/libs/fube-node/src/control/controlled/logical.rs#L177-L185).
+Its [replay gate](../../crates/libs/fube-node/src/control/controlled/logical/replay.rs#L12-L30)
+requires a live original binding for every configured peer. If A.1 exits
+before revocation the capture is short; if it exits later the binding is
+no longer live. Neither case justifies accepting whichever peers respond.
+
+### R10a. Prove one predecessor is no longer required
+
+Keep `authorize_replay(binding, action)` strict. Add an opt-in form for
+**one** fenced predecessor, not a survivor list or a permanent change to
+peer membership. The host attests to physical termination and committed
+loss for the exact Node and replica incarnations. Fube must independently
+establish all of the following:
+
+1. **Transport:** retain the association between the configured predecessor
+   and its closed `BindingId` even if closure preceded FM revocation.
+   Require confirmed join, settled attempts and no retained input, queued
+   action or pending command needing that peer. EOF, a failed join or a
+   missing binding record is insufficient. Every other configured peer
+   must still have its original live binding from revocation.
+2. **Native result:** the surviving Ready Primary's retained removal or
+   failover request marks that exact predecessor down and Dropped. The
+   committed transition completed successfully, the stable configuration
+   no longer requires it as an active member, and the sole held, unsubmitted
+   final reply matches that configuration and successful RAP completion.
+   Preserve previous and current configuration quorum checks. A role,
+   intermediate configuration or earlier admission cannot supply this proof.
+3. **Lifetime:** bind the proof to the candidate FM binding, session and
+   grant, original `ActionId`, partition, epoch, retained intent, completed
+   result and exact peer identities. Recheck at authorization, retry
+   admission (including deferred admission) and activation. Require the
+   [R9 applied ticket and fresh result](#r9e-completed-copy-with-an-unsent-result)
+   before superseding anything. On revocation or changed evidence, discard
+   the permission, retain the held result and refuse activation.
+
+This exception applies only to replay of the completed configuration.
+It never excuses a missing copy target, replacement awaiting admission or
+required survivor. It supplies no peer vote, report ACK, deletion proof or
+placement authority. Keep build replay and configured links unchanged.
+
+### R10b. Replace the fenced peer
+
+Only after FM acceptance, commitment of the two-voter result and a separate
+assignment of A.2 may B and C replace A.1. Expose
+`LogicalNode::replace_peer_after_fencing` only under active control with
+no pending recovery grant or replay. Delegate to the
+[configured owner](../../crates/libs/fube-node/src/control/controlled/bindings.rs#L228-L281)
+and [RA](../../crates/libs/fube-ra/src/peer.rs#L404-L457), not mutable access
+to the inner Node. Preserve the [replacement sequence and errors](#peer-link-registration-and-replacement):
+drain work, confirm closure, require a newer instance of the same Node ID,
+and update RA and ingress together. Only `Busy` is retryable within the
+original deadline.
+
+`register_peer` binds an already assigned incarnation; it cannot assign
+one. Reject late A.1 traffic even at the same address. Never transfer a
+held frame to A.2. Require explicit FM build and separate admission before
+the new Idle can vote.
+
+### R10c. Attach before application startup
+
+Expose `LogicalNode::start` with the [configured owner's contract](../../crates/libs/fube-node/src/control/controlled.rs#L482-L491).
+Allow the host to attach the bootstrapped Node, register peers, then start
+the application. The same owner must drive [cleanup](#local-supervision-after-attachment)
+after partial startup, terminal failure and normal shutdown. This changes
+the embedding API, not the native protocol.
+
+### R10d. Qualify physical loss
+
+Use three real Node hosts and application children. Commit a write, terminate
+A.1 and its child, close both A.1 links and keep B-C live. Run with A.1 as
+Primary and as Secondary. Keep A.1 absent throughout recovery.
+
+| Interruption or control | Required evidence |
+|---|---|
+| Lose FM before and after B collects the unsent final reply. For promotion also hold `GetLSNReply`, `DeactivateReply` and `ActivateReply` separately, in both survivor arrival orders. | Finish original peer phases before any generation update. Reconcile matching survivor inventories, apply the exact retry and accept one result. No new election, repeated role change or allocation. Read the acknowledged value and commit another write. |
+| Replace A.1 through the public API on both survivors. Inject late A.1 traffic. | Reject stale identities, build A.2 once, prove no early vote, then admit it and verify data and teardown. Separately fail startup after attachment and check child and link cleanup. |
+| Omit or mismatch the fence, leave A.1 live or the transition incomplete, lose B-C, change a survivor incarnation, leave an uncertain write or revoke the candidate. | Refuse recovery without consuming the held result. Exercise changes between authorization, admission and activation. Keep R9 all-links-live successes and configured-link refusals as controls. |
 
 ## Downstream integration: Kuberic
 
@@ -1001,6 +1091,36 @@ Coordinate readiness before starting that exchange or explicitly budget
 the wait for copy. Delay discovery and copy independently, including a
 copy that outlasts one receive deadline. These are integration constraints,
 not SF constants.
+
+### Logical recovery after pair exit
+
+[youyuanwu/kuberic#242](https://github.com/youyuanwu/kuberic/pull/242)
+describes the [downstream coordination](https://github.com/youyuanwu/kuberic/blob/490b3a1031b41e905c96793a33c407f61f3f1f37/docs/replica-manager/fm-handover.md#connection-lifecycle)
+needed alongside R10. Kuberic owns termination evidence, loss and assignment
+decisions, successor authority and source identity. Validate the dialer's
+actual source address or independently verify Node identity; a logical
+dial does not select a local IP. Keep Pod identities and Kubernetes policy
+outside Fube.
+
+1. Connect and propose to all required participants. Before **any**
+   `GenerationUpdate`, require `inventory_ready()` everywhere and account
+   for host-held and in-transit peer work. Bind readiness to the owner,
+   round, intent and participant identities. Invalidate it on change.
+2. Confirm **each Node consumed its LFUM ACK** for this candidate via the
+   matching upload completion and transition to `Reconciling`. Sending
+   the ACK is not proof. A second `GenerationProposal` is invalid outside
+   `Negotiating`. These readiness signals are host coordination, not new
+   RA wire messages.
+3. Validate inventories and repair lineage. For a held result, wait for
+   replay authorization before retrying. A drained Node has no action to
+   supersede; it can activate directly, but restrict FM dispatch to the
+   exact recovery intent until validated. Never classify a written result
+   as unsubmitted. Commit the outcome before publishing routing.
+
+Qualify delayed, duplicate and stale readiness signals and real pair loss
+on fresh disposable pairs in isolated KinD. Keep configured links as the
+default. Loss of a replacement before admission still requires a separate
+retirement and allocation decision.
 
 ### Configured links
 
