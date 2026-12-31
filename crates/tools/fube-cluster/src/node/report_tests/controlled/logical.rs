@@ -7,6 +7,8 @@ use fube_node::control::{
 
 type Participant = Host<LogicalNode>;
 
+pub(crate) mod process;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Loss {
     Copy,
@@ -17,6 +19,7 @@ pub(crate) enum Loss {
     Peer(ActionKind, bool),
     PrimaryExit,
     SecondaryExit,
+    SurvivorBeforeRetry,
     SurvivorRebound,
     Refuse(Refusal),
 }
@@ -31,7 +34,11 @@ pub(crate) enum Refusal {
 
 impl Participant {
     async fn logical(launch: &Launch, peer: Link) -> Result<Self> {
-        Self::attach(launch, peer, None, |node, local, peer| {
+        Self::attach_logical(launch, peer, launch.placement != 1).await
+    }
+
+    async fn attach_logical(launch: &Launch, peer: Link, idle: bool) -> Result<Self> {
+        Self::attach(launch, peer, None, idle, |node, local, peer| {
             let (mut owner, id) = LogicalNode::new(
                 node,
                 launch.ingress()?,
@@ -85,18 +92,22 @@ impl Participant {
             .ok_or("missing exact peer route".into())
     }
 
-    async fn dispatch(
-        &mut self,
-        other: Option<&mut Participant>,
-        action: PendingAction,
-    ) -> Result<()> {
+    async fn write_action(&mut self, action: &PendingAction) -> Result<()> {
         let route = match &action.destination {
             Destination::Peer(target) => self.route_to(target)?.0,
             Destination::Manager(_) => self.fm_id,
         };
         self.owner.start_send(action.id, route, wire::deadline())?;
         self.expect(RouteEvent::Control(ControlEvent::Written(action.id)))
-            .await?;
+            .await
+    }
+
+    async fn dispatch(
+        &mut self,
+        other: Option<&mut Participant>,
+        action: PendingAction,
+    ) -> Result<()> {
+        self.write_action(&action).await?;
         if let Some(other) = other {
             let (id, link) = other.route_to(&self.launch.node)?;
             let frame = link
@@ -302,7 +313,22 @@ async fn drive_group(
         if Instant::now() >= until {
             return Err(format!(
                 "logical participants stalled: {:?}",
-                hosts.iter().map(|h| h.owner.pending()).collect::<Vec<_>>()
+                hosts
+                    .iter()
+                    .map(|h| {
+                        let state = h.owner.control().snapshot().committed;
+                        (
+                            h.owner.pending(),
+                            state.map(|s| {
+                                (
+                                    s.body.replica.current_role,
+                                    s.reconfiguration.as_ref().map(|r| r.stage),
+                                    s.swap.as_ref().map(|r| r.stage),
+                                )
+                            }),
+                        )
+                    })
+                    .collect::<Vec<_>>()
             ));
         }
         for index in 0..hosts.len() {
@@ -323,6 +349,22 @@ async fn drive_group(
         }
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
+}
+
+async fn rebind_survivors(primary: &mut Participant, other: &mut Participant) -> Result<()> {
+    for host in [&mut *primary, &mut *other] {
+        host.owner
+            .retire_peer_link(host.peer_id, wire::deadline())?;
+        host.expect(RouteEvent::Control(ControlEvent::Closed(host.peer_id)))
+            .await?;
+    }
+    assert!(primary.owner.activate_fm(primary.fm_id).is_err());
+    let (source, target) = peer_links(&primary.launch, &other.launch).await?;
+    for (host, link) in [(primary, source), (other, target)] {
+        host.peer_id = host.owner.register_peer(link.remote(), link.clone())?;
+        host.peer = link;
+    }
+    Ok(())
 }
 
 async fn recover(
@@ -350,9 +392,11 @@ async fn recover(
             .offers()
             .iter()
             .any(|a| a.kind == peer_kind),
-        Loss::Unsent | Loss::PrimaryExit | Loss::SecondaryExit | Loss::SurvivorRebound => {
-            p.owner.control().offers().iter().any(|a| a.kind == kind)
-        }
+        Loss::Unsent
+        | Loss::PrimaryExit
+        | Loss::SecondaryExit
+        | Loss::SurvivorRebound
+        | Loss::SurvivorBeforeRetry => p.owner.control().offers().iter().any(|a| a.kind == kind),
         _ => {
             p.work().join(format!("{}.held", barrier.unwrap())).exists()
                 && (loss != Loss::Retirement || s.owner.pending().drained)
@@ -387,7 +431,11 @@ async fn recover(
         Loss::Copy => state
             .remote_idle(&other.launch.node)
             .is_some_and(|r| !r.ready && r.build.as_ref().is_some_and(|b| b.result.is_none())),
-        Loss::Unsent | Loss::PrimaryExit | Loss::SecondaryExit | Loss::SurvivorRebound => true,
+        Loss::Unsent
+        | Loss::PrimaryExit
+        | Loss::SecondaryExit
+        | Loss::SurvivorRebound
+        | Loss::SurvivorBeforeRetry => true,
         _ => false,
     };
     if !interrupted
@@ -466,6 +514,43 @@ async fn recover(
             "bad recovery probe for {loss:?}: {leader:?} / {follower:?}"
         ));
     }
+    if exited.is_some() {
+        let state = primary
+            .owner
+            .control()
+            .snapshot()
+            .committed
+            .ok_or("missing survivor state")?;
+        let stable = state
+            .configuration
+            .as_ref()
+            .ok_or("missing stable configuration")?;
+        for inventory in [
+            &leader,
+            follower.as_ref().ok_or("missing survivor inventory")?,
+        ] {
+            if inventory.unit != stable.unit
+                || inventory.service != stable.service
+                || inventory.local_deleted
+                || inventory.replicas.0.len() != 2
+                || !stable.replicas.0.iter().all(|member| {
+                    inventory.replicas.0.iter().any(|info| {
+                        let r = &info.description;
+                        r.node == member.node
+                            && r.id == member.id
+                            && r.instance == member.instance
+                            && r.current_role == member.current_role
+                            && r.up
+                            && r.state == NativeReplicaState::Ready
+                    })
+                })
+            {
+                return Err(format!(
+                    "inventory disagrees with completed membership: {inventory:?}"
+                ));
+            }
+        }
+    }
     other.owner.activate_fm(other.fm_id)?;
     if let Some(&(closed, ref old)) = exited {
         let owner = &mut primary.owner;
@@ -485,6 +570,23 @@ async fn recover(
             Err(PeerReplacementError::NotActive)
         );
     } else {
+        if let Some((id, link)) = &primary.extra_peer {
+            let peer = primary
+                .launch
+                .peers
+                .iter()
+                .find(|p| p.node == *link.remote())
+                .unwrap();
+            let live = Placement {
+                node: peer.node.clone(),
+                replica: peer.replica,
+                incarnation: peer.incarnation,
+            };
+            assert!(primary
+                .owner
+                .authorize_replay_after_peer_exit(primary.fm_id, held.id, *id, &live)
+                .is_err());
+        }
         primary.owner.authorize_replay(primary.fm_id, held.id)?;
     }
     if primary
@@ -495,9 +597,18 @@ async fn recover(
     {
         return Err("replay permit acted as completion".into());
     }
-    primary
-        .input(retry(&primary.launch.generation, other.owner.control())?)
-        .await?;
+    let message = retry(&primary.launch.generation, other.owner.control())?;
+    if loss == Loss::SurvivorBeforeRetry {
+        rebind_survivors(primary, other).await?;
+        assert!(primary.input(message).await.is_err());
+        primary
+            .expect(RouteEvent::Control(ControlEvent::Closed(primary.fm_id)))
+            .await?;
+        assert_eq!(primary.owner.pending().actions, before);
+        assert!(primary.owner.control().offers().is_empty());
+        return Ok(());
+    }
+    primary.input(message).await?;
     if primary.owner.activate_fm(primary.fm_id).is_ok() {
         return Err("queued retry acted as completion".into());
     }
@@ -507,18 +618,7 @@ async fn recover(
     .await?;
     if loss == Loss::SurvivorRebound {
         let pending = primary.owner.pending().actions;
-        for host in [&mut *primary, &mut *other] {
-            host.owner
-                .retire_peer_link(host.peer_id, wire::deadline())?;
-            host.expect(RouteEvent::Control(ControlEvent::Closed(host.peer_id)))
-                .await?;
-        }
-        assert!(primary.owner.activate_fm(primary.fm_id).is_err());
-        let (source, target) = peer_links(&primary.launch, &other.launch).await?;
-        for (host, link) in [(&mut *primary, source), (&mut *other, target)] {
-            host.peer_id = host.owner.register_peer(link.remote(), link.clone())?;
-            host.peer = link;
-        }
+        rebind_survivors(primary, other).await?;
         assert!(primary.owner.activate_fm(primary.fm_id).is_err());
         assert_eq!(primary.owner.pending().actions, pending);
         assert!(primary.owner.control().offers().is_empty());
@@ -560,21 +660,26 @@ async fn seed(ledger: &mut Ledger, p: &mut Participant, s: &mut Participant) -> 
     let reply = p.traffic.add_reply.take().ok_or("missing Primary reply")?;
     let endpoint = reply.replica.service_endpoint.clone();
     ledger.reply(0, reply, false)?;
+    seed_write(p, &endpoint).await?;
+    Ok(endpoint)
+}
+
+async fn seed_write(p: &mut Participant, endpoint: &str) -> Result<()> {
     let end = wire::deadline();
-    while !data_request(&endpoint, b"read\n").await?.starts_with("OK ") {
+    while !data_request(endpoint, b"read\n").await?.starts_with("OK ") {
         if Instant::now() >= end {
             return Err("Primary not ready".into());
         }
         p.owner.drive(Instant::now())?;
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
-    if !data_request(&endpoint, b"write\n")
+    if !data_request(endpoint, b"write\n")
         .await?
         .contains("committed=1")
     {
         return Err("seed write failed".into());
     }
-    Ok(endpoint)
+    Ok(())
 }
 
 async fn replace_idle(

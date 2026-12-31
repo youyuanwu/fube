@@ -8,8 +8,8 @@ describe the target API, not a complete available implementation.
 [R9 logical FM transport](#r9-logical-fm-transport) is opt-in through
 `LogicalNode`. Only an explicit exact retry can supersede a qualified
 unsent build or final configuration result. [R10](#r10-replay-after-peer-exit)
-adds a bounded exception for one fenced peer. Process qualification is
-still in progress.
+adds a bounded exception for one fenced peer after volatile 3/2 failover
+or removal.
 
 ## Decision
 
@@ -994,7 +994,7 @@ this profile.
 
 ## R10. Replay after peer exit
 
-**R10a-c implemented; R10d in progress.** In a volatile 3/2 partition, A.1 exits
+**Implemented for volatile 3/2.** In this profile, A.1 exits
 with its application. The host confirms termination and commits the loss.
 B and C complete the FM-directed removal of a Secondary or promotion of
 B after Primary loss. The FM disappears before accepting B's unsent
@@ -1070,25 +1070,30 @@ the embedding API, not the native protocol.
 
 ### R10d. Qualify physical loss
 
-**Current evidence:** the [loopback cases](../../crates/tools/fube-cluster/src/node/report_tests/controlled/logical.rs)
-use embedded Node owners and real application children. After a Primary
-drop or Secondary application loss, the fixture processes the old Node's
-report, shuts down that owner and joins both links before delivering the
-configuration. It interrupts FM with the final result held, checks stale
-fences and survivor rebinding, verifies reads and writes, and replaces the
-peer placement on both survivors. A separate case fences partial startup.
-This is not abrupt Node process loss or a full replacement build.
-
-**Remaining qualification:**
-Use three real Node hosts and application children. Commit a write, terminate
-A.1 and its child, close both A.1 links and keep B-C live. Run with A.1 as
-Primary and as Secondary. Keep A.1 absent throughout recovery.
+The [process cases](../../crates/tools/fube-cluster/src/node/report_tests/controlled/logical/process.rs)
+run A.1 in the standalone Node binary. B and C are embedded `LogicalNode`
+owners so the fixture can stop at exact unsent actions. All three use real
+application children. After an acknowledged write, force A.1 to exit as
+Primary or Secondary. Verify the original Node and application process
+groups have stopped, join both links and record `NodeDown` before asking
+the test FM to reconfigure. No final report or deletion reply from A.1
+is required. Keep B-C live and A.1 absent throughout recovery.
 
 | Interruption or control | Required evidence |
 |---|---|
 | Lose FM before and after B collects the unsent final reply. For promotion also hold `GetLSNReply`, `DeactivateReply` and `ActivateReply` separately, in both survivor arrival orders. | Finish original peer phases before any generation update. Reconcile matching survivor inventories, apply the exact retry and accept one result. No new election, repeated role change or allocation. Read the acknowledged value and commit another write. |
 | Replace A.1 through the public API on both survivors. Inject late A.1 traffic. | Reject stale identities, build A.2 once, prove no early vote, then admit it and verify data and teardown. Separately fail startup after attachment and check child and link cleanup. |
 | Omit or mismatch the fence, leave A.1 live or the transition incomplete, lose B-C, change a survivor incarnation, leave an uncertain write or revoke the candidate. | Refuse recovery without consuming the held result. Exercise changes between authorization, admission and activation. Keep R9 all-links-live successes and configured-link refusals as controls. |
+
+After Secondary loss, the unchanged Primary's RAP can use the first build
+request to [clean up the retired remote](../../crates/libs/fube-runtime/src/remote_replicas.rs)
+without a build reply. Retry the **same** `AddReplica` from the FM ledger,
+not a new allocation. Require one actual copy and a separate configuration
+before transferring Primary to A.2. Read the three committed writes there
+and commit a fourth. The [embedded cases](../../crates/tools/fube-cluster/src/node/report_tests/controlled/logical.rs)
+also exercise reported loss, partial startup and link rebinding. This is
+not three independent logical Node processes, an FM process restart or
+Kubernetes qualification.
 
 ## Downstream integration: Kuberic
 

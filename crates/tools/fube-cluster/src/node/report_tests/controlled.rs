@@ -95,6 +95,7 @@ impl<O> Host<O> {
         launch: &Launch,
         peer: Link,
         lease: Option<Duration>,
+        idle: bool,
         attach: impl FnOnce(Node, &Link, &Link) -> Result<(O, BindingId, BindingId)>,
     ) -> Result<Self> {
         let (fm, local) = links(launch).await?;
@@ -103,11 +104,12 @@ impl<O> Host<O> {
             successor: successor(launch),
             changed: AtomicBool::new(false),
         });
-        let (mut node, store) = create_node_with_authority(launch, 32, authority, lease).await?;
-        let arguments = if launch.placement == 1 {
-            "--stateful-primary"
-        } else {
+        let (mut node, store) =
+            create_node_with_authority(launch, 32, authority, lease, idle).await?;
+        let arguments = if idle {
             "--stateful-lifecycle --data-replicator"
+        } else {
+            "--stateful-primary"
         };
         node.start(
             &launch.package,
@@ -143,13 +145,19 @@ impl<O> Host<O> {
 
 impl Host {
     async fn new(launch: &Launch, peer: Link, lease: Option<Duration>) -> Result<Self> {
-        Self::attach(launch, peer, lease, |node, local, peer| {
-            let (mut owner, fm_id) =
-                ControlledNode::new(node, launch.ingress()?, NodeDescription::default(), local)
-                    .map_err(err)?;
-            let peer_id = owner.register_peer(peer.remote(), peer.clone())?;
-            Ok((owner, fm_id, peer_id))
-        })
+        Self::attach(
+            launch,
+            peer,
+            lease,
+            launch.placement != 1,
+            |node, local, peer| {
+                let (mut owner, fm_id) =
+                    ControlledNode::new(node, launch.ingress()?, NodeDescription::default(), local)
+                        .map_err(err)?;
+                let peer_id = owner.register_peer(peer.remote(), peer.clone())?;
+                Ok((owner, fm_id, peer_id))
+            },
+        )
         .await
     }
 

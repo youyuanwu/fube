@@ -7149,14 +7149,49 @@ async fn logical_node_rejects_rebound_survivor_before_activation() {
     logical_three(Loss::SurvivorRebound).await;
 }
 
-async fn logical_three(loss: Loss) {
-    let fixture = Fixture::new("logical-failover");
+#[tokio::test]
+async fn logical_node_rejects_rebound_survivor_before_retry() {
+    logical_process(Loss::SurvivorBeforeRetry).await;
+}
+
+#[tokio::test]
+async fn logical_node_recovers_after_process_exit() {
+    for loss in [Loss::PrimaryExit, Loss::SecondaryExit, Loss::Promotion, Loss::Admission] {
+        logical_process(loss).await;
+    }
+}
+
+#[tokio::test]
+async fn logical_node_finishes_pending_peer_phases_after_primary_process_exit() {
+    use fube_node::control::dispatch::ActionKind;
+    for kind in [ActionKind::GetLsnReply, ActionKind::DeactivateReply, ActionKind::ActivateReply] {
+        for reverse in [false, true] {
+            logical_process(Loss::Peer(kind, reverse)).await;
+        }
+    }
+}
+
+fn logical_launches(fixture: &Fixture) -> (Cluster, [Launch; 3]) {
     let mut config = fixture.config();
     config.profile = ServiceProfile::StatefulThree;
     config.app = support::binary("hosting-local-app", "FUBE_CLUSTER_STATEFUL_APP");
-    let mut cluster = Cluster::new(config).unwrap();
+    let cluster = Cluster::new(config).unwrap();
     cluster.prepare().unwrap();
     let launches = std::array::from_fn(|i| cluster.ledger.placements[i].launch.clone());
+    (cluster, launches)
+}
+
+async fn logical_process(loss: Loss) {
+    let fixture = Fixture::new("logical-process");
+    let (mut cluster, launches) = logical_launches(&fixture);
+    let result = Box::pin(logical::process::run(&launches, &cluster.config.executable, loss)).await;
+    assert_eq!(cluster.shutdown().await["clean"], true);
+    result.unwrap_or_else(|e| panic!("{loss:?}: {e}"));
+}
+
+async fn logical_three(loss: Loss) {
+    let fixture = Fixture::new("logical-failover");
+    let (mut cluster, launches) = logical_launches(&fixture);
     let result = logical::run_three(&launches, loss).await;
     assert_eq!(cluster.shutdown().await["clean"], true);
     result.unwrap_or_else(|e| panic!("{loss:?}: {e}"));
