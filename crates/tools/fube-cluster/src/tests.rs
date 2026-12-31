@@ -7111,6 +7111,11 @@ async fn logical_node_rejects_unproven_replay() {
 }
 
 #[tokio::test]
+async fn logical_node_rejects_replacement_of_a_ready_idle_after_link_loss() {
+    logical_case(Loss::Refuse(logical::Refusal::ReplaceReadyIdle)).await;
+}
+
+#[tokio::test]
 async fn logical_node_late_end() {
     for loss in [Loss::Admission, Loss::Retirement, Loss::Promotion] {
         logical_case(loss).await;

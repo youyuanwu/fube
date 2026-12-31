@@ -1047,7 +1047,14 @@ placement authority. Keep build replay and configured links unchanged.
 Only after FM acceptance, commitment of the two-voter result and a separate
 assignment of A.2 may B and C replace A.1. Call
 `LogicalNode::replace_peer_after_fencing` only under active control with
-no pending recovery grant or replay. It delegates to the
+no pending recovery grant or replay. Activation alone can leave the fresh
+`DoReconfigurationReply` queued. The logical owner returns `Busy` until
+local execution and receipts drain and no configuration reply remains
+queued or in flight. A successful write still does not prove FM acceptance;
+the host must check that separately. Reject missing or transitional membership
+and any predecessor still Up, including a Ready Idle that cannot yet vote.
+
+The logical owner then delegates to the
 [configured owner](../../crates/libs/fube-node/src/control/controlled/bindings.rs#L228-L281)
 and [RA](../../crates/libs/fube-ra/src/peer.rs#L404-L457), not mutable access
 to the inner Node. Preserve the [replacement sequence and errors](#peer-link-registration-and-replacement):

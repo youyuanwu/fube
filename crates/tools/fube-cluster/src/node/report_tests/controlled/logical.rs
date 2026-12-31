@@ -30,6 +30,7 @@ pub(crate) enum Refusal {
     Duplicate,
     Revoked,
     Ambiguous,
+    ReplaceReadyIdle,
 }
 
 impl Participant {
@@ -351,20 +352,29 @@ async fn drive_group(
     }
 }
 
-async fn rebind_survivors(primary: &mut Participant, other: &mut Participant) -> Result<()> {
-    for host in [&mut *primary, &mut *other] {
+async fn close_pair(primary: &mut Participant, other: &mut Participant) -> Result<()> {
+    for host in [primary, other] {
         host.owner
             .retire_peer_link(host.peer_id, wire::deadline())?;
         host.expect(RouteEvent::Control(ControlEvent::Closed(host.peer_id)))
             .await?;
     }
-    assert!(primary.owner.activate_fm(primary.fm_id).is_err());
+    Ok(())
+}
+
+async fn reconnect_pair(primary: &mut Participant, other: &mut Participant) -> Result<()> {
     let (source, target) = peer_links(&primary.launch, &other.launch).await?;
     for (host, link) in [(primary, source), (other, target)] {
         host.peer_id = host.owner.register_peer(link.remote(), link.clone())?;
         host.peer = link;
     }
     Ok(())
+}
+
+async fn rebind_survivors(primary: &mut Participant, other: &mut Participant) -> Result<()> {
+    close_pair(primary, other).await?;
+    assert!(primary.owner.activate_fm(primary.fm_id).is_err());
+    reconnect_pair(primary, other).await
 }
 
 async fn recover(
@@ -626,6 +636,16 @@ async fn recover(
     }
     primary.owner.activate_fm(primary.fm_id)?;
     let offers = primary.owner.control().offers();
+    if let Some((_, old)) = exited {
+        let result = primary
+            .owner
+            .replace_peer_after_fencing(&old.node, replacement(old));
+        if result != Err(PeerReplacementError::Busy) || primary.owner.control().offers() != offers {
+            return Err(format!(
+                "replacement did not preserve the unsent replay: {result:?}"
+            ));
+        }
+    }
     if offers.len() != 1
         || offers[0].kind != kind
         || offers[0].scope != held.scope
@@ -736,6 +756,27 @@ async fn refuse(
     mut build: AddReplica,
     reason: Refusal,
 ) -> Result<()> {
+    if reason == Refusal::ReplaceReadyIdle {
+        pump(p, s, |p, _| {
+            !p.traffic.idle_adds.is_empty() && p.owner.pending().drained
+        })
+        .await?;
+        let ready = &p.traffic.idle_adds[0].replica;
+        assert_eq!(ready.current_role, NativeReplicaRole::Idle);
+        assert_eq!(ready.state, NativeReplicaState::Ready);
+        let old = Placement {
+            node: ready.node.clone(),
+            replica: ready.id,
+            incarnation: ready.instance,
+        };
+        close_pair(p, s).await?;
+        assert!(matches!(
+            p.owner
+                .replace_peer_after_fencing(&old.node, replacement(&old)),
+            Err(PeerReplacementError::Rejected(ra::Failure::Unsupported(_)))
+        ));
+        return reconnect_pair(p, s).await;
+    }
     let count = 1 + usize::from(reason == Refusal::Ambiguous);
     pump(p, s, |p, s| {
         p.owner.control().pending_fm_replies().count() == 1 && s.owner.inventory_ready()

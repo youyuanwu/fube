@@ -470,8 +470,8 @@ impl LogicalNode {
         self.inner.retire_peer_link(id, until)
     }
 
-    /// Requires a separate host-authorized assignment after predecessor
-    /// termination. Replay permission never authorizes a new placement.
+    /// The host must confirm predecessor termination, FM acceptance of the
+    /// completed configuration and a separate assignment. A write is not an ACK.
     pub fn replace_peer_after_fencing(
         &mut self,
         old: &NodeInstance,
@@ -479,10 +479,36 @@ impl LogicalNode {
     ) -> std::result::Result<(), PeerReplacementError> {
         if self.phase != RoutePhase::Active
             || self.replay.is_some()
+            || self.inner.shutdown.is_some()
             || !self.inner.fm_available()
             || !self.inner.peers.iter().any(|p| p.link.remote() == old)
         {
             return Err(PeerReplacementError::NotActive);
+        }
+        // Activation exposes the regenerated reply; it hasn't necessarily
+        // left the Node yet. Keep the original placement until it does.
+        if self.retained.is_some()
+            || !self.inner.node.execution_quiescent()
+            || self.inner.node.control_receipts() != (0, 0)
+            || self
+                .inner
+                .core
+                .fm_replies()
+                .any(|(_, reply)| matches!(reply.effect, ra::Effect::DoReconfigurationReply(_)))
+        {
+            return Err(PeerReplacementError::Busy);
+        }
+        if self.inner.snapshot().committed.is_none_or(|state| {
+            state.phase != ra::Phase::Ready
+                || state.configuration.as_ref().is_none_or(|stable| {
+                    stable.unit != state.body.unit
+                        || stable.unit.previous != Epoch::default()
+                        || stable.replicas.0.iter().any(|r| &r.node == old && r.up)
+                })
+        }) {
+            return Err(PeerReplacementError::Rejected(ra::Failure::Unsupported(
+                "logical peer replacement requires completed membership",
+            )));
         }
         self.inner.replace_peer_after_fencing(old, new)
     }
