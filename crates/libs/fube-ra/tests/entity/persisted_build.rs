@@ -127,6 +127,11 @@ async fn persisted_idle_creation_copy_and_ready_are_separate_commits() {
 
 #[tokio::test]
 async fn persisted_admission_waits_for_both_owners_and_replays_only_committed_results() {
+    let (store, primary, _) = admitted(true).await;
+    finish(&store, &primary).await;
+}
+
+async fn admitted(uncertain_end: bool) -> (Store, Executor, Arc<Hooks>) {
     let timeout = Duration::from_millis(75);
     let (store, primary, hooks, add) = promoted(timeout).await;
     let (other_store, other_hooks) = controlled_store(timeout).await;
@@ -267,7 +272,7 @@ async fn persisted_admission_waits_for_both_owners_and_replays_only_committed_re
         &primary,
         &hooks,
         Command::CompleteConfiguration(Box::new(final_update)),
-        true,
+        uncertain_end,
     )
     .await;
     assert!(
@@ -286,6 +291,104 @@ async fn persisted_admission_waits_for_both_owners_and_replays_only_committed_re
     assert_eq!(effects(&primary), done);
     assert_eq!(operations(&hooks), writes);
     finish(&other_store, &secondary).await;
+    (store, primary, hooks)
+}
+
+#[tokio::test]
+async fn secondary_rejoin_joins_creation_and_configuration_before_durable_build() {
+    let (store, primary, hooks) = admitted(false).await;
+    let stable = state(&primary);
+    let mut report = capture_lfum_at_generation(
+        &primary,
+        8,
+        stable.persisted_membership().unwrap(),
+        Epoch::default(),
+        true,
+    )
+    .await;
+    let unit = &mut report.units.0[0];
+    unit.report_from_primary = false;
+    let p = &mut unit.replicas.0[0].description;
+    p.service_endpoint.clear();
+    p.replication_endpoint.clear();
+    let s = &mut unit.replicas.0[1].description;
+    let previous = s.node.clone();
+    s.node.instance += 1;
+    s.instance += 1;
+    s.state = NativeReplicaState::StandBy;
+    s.replication_endpoint = "returning".into();
+    let source = s.node.clone();
+    let mut request = (*stable.body).clone();
+    request.replica = s.clone();
+    request.replica.state = NativeReplicaState::InBuild;
+    request.replica.replication_endpoint.clear();
+    let header = generation_header(8);
+    assert!(primary
+        .bind_persisted_rejoin(&previous, &source, &report)
+        .is_err());
+    assert!(primary
+        .complete_lfum_upload(report.upload, &admission().fm_source, &header)
+        .unwrap());
+    primary
+        .bind_persisted_rejoin(&previous, &source, &report)
+        .unwrap();
+    let add = || Command::AddReplica {
+        body: Box::new(request.clone()),
+        source: admission().fm_source,
+        generation: header.clone(),
+    };
+    let (entered, release) = hooks.pause(true);
+    let ticket = primary.submit(add()).unwrap();
+    tokio::select! {
+        result = entered => result.unwrap(),
+        result = ticket.wait(WAIT) => panic!("AddReplica did not reach storage: {result:?}"),
+    }
+    release.send(()).unwrap();
+    assert!(ticket.wait(WAIT).await.is_err());
+    assert_eq!(state(&primary), stable);
+    assert!(effects(&primary).is_empty());
+    let actions = committed(&primary, &hooks, add(), false).await;
+    let update = configured(&actions);
+    let [_, Effect::PeerCreateReplica { body, .. }] = &actions[..] else {
+        panic!("expected CreateReplica")
+    };
+    let mut reply = CreateReplicaReply {
+        unit: body.replica.0.unit.clone(),
+        replica: body.replica.0.replica.clone(),
+        error: 0,
+    };
+    reply.unit.previous = reply.unit.current;
+    reply.replica.previous_role = NativeReplicaRole::Secondary;
+    reply.replica.current_role = NativeReplicaRole::Idle;
+    run(
+        &primary,
+        Command::CreateReplicaReply {
+            body: Box::new(reply),
+            source,
+            generation: header.clone(),
+        },
+    )
+    .await;
+    assert!(effects(&primary).is_empty());
+    run(&primary, add()).await;
+    assert_eq!(effects(&primary), actions[..1]);
+    let mut stale = update.clone();
+    stale.replicas.0[1].instance -= 1;
+    assert_eq!(
+        run(&primary, Command::CompleteConfiguration(Box::new(stale))).await,
+        Disposition::IgnoredStale
+    );
+    assert!(effects(&primary).is_empty());
+    let actions = committed(
+        &primary,
+        &hooks,
+        Command::CompleteConfiguration(Box::new(update)),
+        true,
+    )
+    .await;
+    assert!(
+        matches!(&actions[..], [Effect::BuildIdle { replica, .. }] if replica.node == report.units.0[0].replicas.0[1].description.node)
+    );
     finish(&store, &primary).await;
 }
 

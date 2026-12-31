@@ -1,0 +1,506 @@
+use super::*;
+use fube_local_host::process::OwnedApp;
+use fube_node::local::{Error, PersistedNodeWatch};
+use fubst::serde::{from_slice, to_vec};
+use std::path::Path;
+
+const CHILD: &str = "FUBE_SECONDARY_CHILD";
+
+fn current_log(root: &Path, id: ra::EntityId) -> Uuid {
+    let partition = Uuid::from_bytes_le(id);
+    let replica = pair::idle().replica;
+    let work = root.join("data");
+    let log = fube_log::OverlayLog::resume(
+        &work.join(format!("{partition}_{replica}.stlog")),
+        partition,
+    )
+    .unwrap();
+    log.resolve_alias(&format!("Log_{partition}_{replica}"))
+        .unwrap()
+        .unwrap()
+}
+
+fn binding() -> ra::RestartBinding {
+    ra::RestartBinding {
+        local: pair::idle().node,
+        ..singleton_binding()
+    }
+}
+
+fn options(root: &Path) -> Options {
+    let mut options = singleton_options(root);
+    options.profile = Profile::PersistedStatefulPair;
+    options.service_package_version_instance = Some(1);
+    let context = options.node.as_mut().unwrap();
+    context.id = "05".repeat(16);
+    context.name = "node2".into();
+    context.instance = binding().local.instance;
+    options
+}
+
+fn publish(root: &Path, name: &str, data: Vec<u8>) {
+    let temporary = root.join(format!("{name}.tmp"));
+    fs::write(&temporary, data).unwrap();
+    fs::rename(temporary, root.join(name)).unwrap();
+}
+
+fn drive(node: &mut Node) -> Vec<ra::Effect> {
+    node.drive()
+        .unwrap_or_else(|e| panic!("{e:?} {:?}", node.activation().logs()));
+    for command in node.take_command_receipts() {
+        command.result.unwrap();
+    }
+    node.take_effect_receipts()
+        .into_iter()
+        .map(|r| r.dispatch.effect)
+        .collect()
+}
+
+async fn child(root: PathBuf) {
+    let binding = binding();
+    let store = binding
+        .create_new(root.join("ra.sqlite"), Default::default())
+        .await
+        .unwrap();
+    let mut node = Node::new(
+        Activation::new(options(&root)).unwrap(),
+        Arc::new(store),
+        binding.initial_admission(),
+        Default::default(),
+    )
+    .unwrap();
+    let source = singleton_binding().local;
+    node.bind_peer(source.clone()).unwrap();
+    node.start(&root.join("pkg"), "fabric:/Local", &[]).unwrap();
+    drive_until(&mut node, |n| n.package_registration().registered).await;
+    let header = GenerationHeader {
+        number: binding.fm.generation,
+        for_fm_replica: false,
+    };
+    let until = Instant::now() + WAIT * 2;
+    let mut created = false;
+    let mut activated = false;
+    loop {
+        if !created && root.join("create").exists() {
+            let request = from_slice(&fs::read(root.join("create")).unwrap()).unwrap();
+            node.create_replica_from_peer(request, &source, &header)
+                .unwrap();
+            created = true;
+        }
+        if !activated && root.join("activate").exists() {
+            let request = from_slice(&fs::read(root.join("activate")).unwrap()).unwrap();
+            node.activate_replica_from_peer(request, &source, &header)
+                .unwrap();
+            activated = true;
+        }
+        for effect in drive(&mut node) {
+            match effect {
+                ra::Effect::PeerCreateReplicaReply { body, .. } => {
+                    publish(&root, "created", to_vec(&body).unwrap())
+                }
+                ra::Effect::PeerActivateReply { body, .. } => {
+                    let logs = node.activation().logs();
+                    let diagnostics = logs
+                        .iter()
+                        .find_map(|s| s.strip_prefix("LOCAL_TXN_IDLE "))
+                        .unwrap();
+                    publish(
+                        &root,
+                        "host",
+                        serde_json::to_vec(&(node.persisted_node_report().unwrap(), diagnostics))
+                            .unwrap(),
+                    );
+                    publish(&root, "activated", to_vec(&body).unwrap());
+                }
+                _ => {}
+            }
+        }
+        assert!(Instant::now() < until);
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+#[tokio::test]
+async fn secondary_process_rejoins_the_surviving_primary() {
+    if let Some(root) = std::env::var_os(CHILD) {
+        return child(root.into()).await;
+    }
+    singleton(Scenario::Rejoin).await;
+}
+
+fn add(body: &AddInstance, placement: &Placement, role: NativeReplicaRole) -> AddReplica {
+    AddReplica {
+        replica: Replica {
+            node: placement.node.clone(),
+            id: placement.replica,
+            instance: placement.incarnation,
+            version: body.service.version.clone(),
+            current_role: role,
+            state: NativeReplicaState::InBuild,
+            ..Default::default()
+        },
+        ..body.clone()
+    }
+}
+
+async fn admit(
+    primary: &mut Node,
+    child: &mut OwnedApp,
+    root: &Path,
+    id: ra::EntityId,
+    header: &GenerationHeader,
+) {
+    let fm = primary.fm_session().source;
+    let old = pair::idle();
+    let source = primary.snapshot(id).committed.unwrap();
+    primary
+        .add_replica_from_fm(
+            add(&source.body, &old, NativeReplicaRole::Idle),
+            &fm,
+            header,
+        )
+        .unwrap();
+    let until = Instant::now() + WAIT;
+    let mut created = false;
+    let mut activated = false;
+    loop {
+        assert!(
+            child.check_alive().is_ok() && Instant::now() < until,
+            "{:?}",
+            child.logs()
+        );
+        if !created && root.join("created").exists() {
+            let reply = from_slice(&fs::read(root.join("created")).unwrap()).unwrap();
+            primary
+                .create_replica_reply_from_peer(reply, &old.node, header)
+                .unwrap();
+            created = true;
+        }
+        if !activated && root.join("activated").exists() {
+            let reply = from_slice(&fs::read(root.join("activated")).unwrap()).unwrap();
+            primary
+                .activate_reply_from_peer(reply, &old.node, header)
+                .unwrap();
+            activated = true;
+        }
+        for effect in drive(primary) {
+            match effect {
+                ra::Effect::PeerCreateReplica { body, .. } => {
+                    publish(root, "create", to_vec(&body).unwrap())
+                }
+                ra::Effect::AddReplicaReply(ready) => {
+                    assert_eq!(ready.error, 0);
+                    let mut intent = DoReconfiguration::default();
+                    let config = &mut intent.configuration;
+                    config.service = source.body.service.clone();
+                    config.unit = ready.unit;
+                    config.unit.previous = config.unit.current;
+                    config.unit.current.configuration += 1;
+                    let mut p = source.body.replica.clone();
+                    p.previous_role = NativeReplicaRole::Primary;
+                    let mut s = ready.replica;
+                    s.previous_role = NativeReplicaRole::Idle;
+                    s.current_role = NativeReplicaRole::Secondary;
+                    config.replicas.0 = vec![p, s];
+                    for member in &mut config.replicas.0 {
+                        member.first_lsn = -1;
+                        member.last_lsn = -1;
+                        member.service_endpoint.clear();
+                        member.replication_endpoint.clear();
+                    }
+                    primary.reconfigure_from_fm(intent, &fm, header).unwrap();
+                }
+                ra::Effect::PeerActivate { body, .. } => {
+                    publish(root, "activate", to_vec(&body).unwrap())
+                }
+                ra::Effect::DoReconfigurationReply(reply) => {
+                    assert_eq!(reply.error, 0);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+pub(crate) async fn run(primary: &mut Node, id: ra::EntityId, header: &GenerationHeader) {
+    let fixture = Fixture::new(2);
+    let root = &fixture.0;
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args([
+            "--exact",
+            "crash::rejoin::secondary_process_rejoins_the_surviving_primary",
+            "--nocapture",
+        ])
+        .env(CHILD, root);
+    let mut child = None;
+    OwnedApp::start(&mut child, command).unwrap();
+    let mut child = child.unwrap();
+    admit(primary, &mut child, root, id, header).await;
+    let (report, diagnostics): (_, String) =
+        serde_json::from_slice(&fs::read(root.join("host")).unwrap()).unwrap();
+    let mut watch =
+        PersistedNodeWatch::observe(options(root), child.status(), binding(), report).unwrap();
+    let original = primary.snapshot(id).committed.unwrap();
+    let address = &original.body.replica.service_endpoint;
+    let commit = request(address, "POST", "large/9").await["commit"]
+        .as_i64()
+        .unwrap();
+    let until = Instant::now() + WAIT;
+    while request(&diagnostics, "GET", "diagnostics").await["provider"]["rows"]["9"] != commit {
+        assert!(Instant::now() < until);
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+    child.cleanup().unwrap();
+    let (mut startup, store) = loop {
+        match watch
+            .prepare_after_node_down(
+                child.status(),
+                &binding(),
+                &root.join("ra.sqlite"),
+                22,
+                Default::default(),
+                Default::default(),
+            )
+            .await
+        {
+            Ok(pair) => break pair,
+            Err(Error::Activation(fube_hosting::local::LocalError::Busy))
+                if Instant::now() < until =>
+            {
+                tokio::time::sleep(Duration::from_millis(2)).await
+            }
+            Err(error) => panic!("{error:?}"),
+        }
+    };
+    let original_log = current_log(root, id);
+    let fm = primary.fm_session().source;
+    startup
+        .accept_node_up_ack(
+            &fm,
+            header,
+            &NodeUpAck {
+                activated: true,
+                activation_sequence: 1,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    startup.commit_reopen().await.unwrap();
+    let mut secondary = startup.into_node().unwrap();
+    secondary
+        .start(&root.join("pkg"), "fabric:/Local", &[])
+        .unwrap();
+    let diagnostics = standby(&mut secondary, id, commit).await;
+    let mut header = header.clone();
+    header.number.generation += 1;
+    let p = pair_inventory(primary, id, &header).await;
+    let s = upload_pair_inventory(&mut secondary, id, &header).await;
+    let old = pair::idle().node;
+    let survivor = &original.body.replica.node;
+    let local = secondary.snapshot(id).committed.unwrap();
+    let returning = &local.body.replica.node;
+    let mut wrong = p.clone();
+    wrong.units.0[0].replicas.0[0].description.instance += 1;
+    assert!(secondary
+        .bind_persisted_rejoin(&old, survivor, &wrong)
+        .is_err());
+    let mut wrong = s.clone();
+    wrong.units.0[0].replicas.0[1].description.instance += 1;
+    assert!(primary
+        .bind_persisted_rejoin(&old, returning, &wrong)
+        .is_err());
+    assert!(primary
+        .bind_persisted_rejoin(returning, returning, &s)
+        .is_err());
+    secondary.bind_persisted_rejoin(&old, survivor, &p).unwrap();
+    primary.bind_persisted_rejoin(&old, returning, &s).unwrap();
+    let placement = Placement {
+        node: returning.clone(),
+        replica: local.body.replica.id,
+        incarnation: local.body.replica.instance,
+    };
+    let intent = add(&original.body, &placement, NativeReplicaRole::Secondary);
+    let mut stale = intent.clone();
+    stale.replica.instance -= 1;
+    assert!(primary.add_replica_from_fm(stale, &fm, &header).is_err());
+    let pending = request(address, "POST", "large/11");
+    tokio::pin!(pending);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(150), &mut pending)
+            .await
+            .is_err()
+    );
+    rebuild(primary, &mut secondary, &intent, &header, &mut pending).await;
+    let version = pending.await["commit"].as_i64().unwrap();
+    assert!(version > commit);
+    activation::replicate(address, &diagnostics, commit).await;
+    assert_eq!(
+        request(&diagnostics, "GET", "diagnostics").await["provider"]["rows"]["11"],
+        version
+    );
+    secondary
+        .close(original.body.unit.id.clone(), ra::CloseMode::Close)
+        .unwrap();
+    drive_until(&mut secondary, |n| {
+        n.snapshot(id).committed.is_some_and(|s| s.down_standby())
+    })
+    .await;
+    retire(&mut secondary, &store).await;
+    assert_eq!(current_log(root, id), original_log, "unexpected full copy");
+}
+
+async fn rebuild(
+    p: &mut Node,
+    s: &mut Node,
+    intent: &AddReplica,
+    header: &GenerationHeader,
+    pending: &mut (impl std::future::Future<Output = Value> + Unpin),
+) {
+    let id = intent.unit.id.guid.0;
+    let fm = p.fm_session().source;
+    let before = p.snapshot(id).committed.unwrap();
+    let primary = &before.body.replica.node;
+    let secondary = &intent.replica.node;
+    let placement = |r: &Replica| Placement {
+        node: r.node.clone(),
+        replica: r.id,
+        incarnation: r.instance,
+    };
+    let from_fm = Ingress::new(
+        pair::PROFILE,
+        true,
+        intent.unit.id.clone(),
+        fm,
+        placement(&before.body.replica),
+        vec![placement(&intent.replica)],
+    )
+    .unwrap();
+    let message = add_replica_message(intent, header).unwrap();
+    from_fm.fm(p, &message, false).unwrap();
+    let until = Instant::now() + WAIT;
+    let mut retry = Instant::now() + Duration::from_millis(100);
+    let mut dropped = None;
+    let mut completed = None;
+    let mut role_changes = 0;
+    let mut opens = 0;
+    loop {
+        for effect in drive(p) {
+            match effect {
+                ra::Effect::PeerCreateReplica { body, .. } => {
+                    let mut stale = (*body).clone();
+                    stale.deactivation.catchup_lsn += 1;
+                    assert!(s.create_replica_from_peer(stale, primary, header).is_err());
+                    s.create_replica_from_peer(*body, primary, header).unwrap();
+                }
+                ra::Effect::PeerActivate { body, .. } => {
+                    assert_eq!(body.configuration.unit, intent.unit);
+                    assert_eq!(
+                        p.snapshot(id)
+                            .committed
+                            .unwrap()
+                            .persisted_membership()
+                            .unwrap()
+                            .replicas
+                            .0[1]
+                            .state,
+                        NativeReplicaState::InBuild
+                    );
+                    let mut stale = (*body).clone();
+                    stale.configuration.replicas.0[1].instance -= 1;
+                    assert!(s
+                        .activate_replica_from_peer(stale, primary, header)
+                        .is_err());
+                    s.activate_replica_from_peer(*body, primary, header)
+                        .unwrap();
+                }
+                ra::Effect::AddReplicaReply(reply) => {
+                    assert!(dropped.is_some());
+                    assert_eq!(reply.error, 0);
+                    assert_eq!(reply.unit, intent.unit);
+                    assert_eq!(
+                        reply.replica,
+                        s.snapshot(id).committed.unwrap().body.replica
+                    );
+                    completed = Some(reply);
+                }
+                _ => {}
+            }
+        }
+        for effect in drive(s) {
+            match effect {
+                ra::Effect::RuntimeOpen { .. } => opens += 1,
+                ra::Effect::UpdateConfiguration { .. } => role_changes += 1,
+                ra::Effect::PeerCreateReplicaReply { body, .. } => {
+                    assert!(p
+                        .create_replica_reply_from_peer((*body).clone(), &pair::idle().node, header)
+                        .is_err());
+                    p.create_replica_reply_from_peer(*body, secondary, header)
+                        .unwrap();
+                }
+                ra::Effect::PeerActivateReply { body, .. } => {
+                    if dropped.is_none() {
+                        // Even the new ActiveSecondary cannot vote until the
+                        // Primary accepts the reply and refreshes RAP.
+                        assert!(
+                            tokio::time::timeout(Duration::from_millis(100), &mut *pending)
+                                .await
+                                .is_err()
+                        );
+                        dropped = Some(body);
+                        from_fm.fm(p, &message, false).unwrap();
+                        continue;
+                    }
+                    assert_eq!(dropped.as_ref(), Some(&body));
+                    p.activate_reply_from_peer(*body, secondary, header)
+                        .unwrap();
+                }
+                _ => {}
+            }
+        }
+        let state = p.snapshot(id).committed.unwrap();
+        if completed.is_some() && state.pair_recovery_stage().is_none() {
+            assert_eq!(state.body, before.body);
+            assert_eq!(state.primary_deactivation, before.primary_deactivation);
+            assert_eq!((opens, role_changes), (1, 1));
+            break;
+        }
+        if state.pair_recovery_stage() == Some(ra::PairRecoveryStage::Build)
+            && Instant::now() >= retry
+        {
+            from_fm.fm(p, &message, false).unwrap();
+            retry = Instant::now() + Duration::from_millis(100);
+        }
+        assert!(
+            Instant::now() < until,
+            "stalled {:?} {:?} {:?} {:?}",
+            state.pair_recovery_stage(),
+            s.snapshot(id).committed.unwrap().pair_recovery_stage(),
+            p.activation().logs(),
+            s.activation().logs()
+        );
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    from_fm.fm(p, &message, false).unwrap();
+    loop {
+        for effect in drive(p) {
+            match effect {
+                ra::Effect::AddReplicaReply(reply) => {
+                    assert_eq!(Some(reply), completed);
+                    return;
+                }
+                ra::Effect::PeerCreateReplica { .. }
+                | ra::Effect::BuildIdle { .. }
+                | ra::Effect::PeerActivate { .. }
+                | ra::Effect::UpdateConfiguration { .. } => {
+                    panic!("completed AddReplica restarted work")
+                }
+                _ => {}
+            }
+        }
+        assert!(Instant::now() < until);
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}

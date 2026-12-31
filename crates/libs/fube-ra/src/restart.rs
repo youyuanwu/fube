@@ -30,6 +30,27 @@ impl SavedNode {
     }
 }
 
+impl EntityState {
+    pub fn persisted_secondary_peer(&self) -> Result<PersistedPeer> {
+        let member = self
+            .reopenable_membership()
+            .filter(|_| {
+                ready_persisted_secondary(&self.body)
+                    && self.phase == Phase::Ready
+                    && self.pair_recovery_stage().is_none()
+                    && self
+                        .reconfiguration
+                        .as_ref()
+                        .is_none_or(|r| r.stage == ConfigurationStage::Complete)
+            })
+            .ok_or(Failure::Admission("expected stable persisted Secondary"))?;
+        Ok(PersistedPeer {
+            primary: member.remote,
+            history: member.history,
+        })
+    }
+}
+
 impl RestartBinding {
     /// The supervisor must first fence the old Node and application and retain
     /// the surviving FM's exact Ready Primary description. No clean Close or
@@ -44,7 +65,6 @@ impl RestartBinding {
     ) -> Result<(store::Store, PersistedReopen)> {
         if settings.max_entities != 1
             || !settings.persisted_local_primary
-            || settings.persisted_pair
             || ready.replica.node != self.local
             || !ready_persisted_singleton(ready)
         {
@@ -60,6 +80,57 @@ impl RestartBinding {
                 node,
                 settings,
                 Some(Predecessor::CrashedPrimary(ready)),
+            )
+            .await?;
+        Ok((
+            store,
+            PersistedReopen {
+                discovery,
+                id: ready.unit.id.guid.0,
+            },
+        ))
+    }
+
+    /// After physical fencing, compare the entire stable Secondary record,
+    /// including the historical Primary and its deactivation information.
+    pub async fn open_crashed_secondary(
+        &self,
+        path: impl AsRef<Path>,
+        ready: &AddInstance,
+        peer: &PersistedPeer,
+        now_ticks: u64,
+        node: NodeDescription,
+        settings: Settings,
+    ) -> Result<(store::Store, PersistedReopen)> {
+        if settings.max_entities != 1
+            || ready.replica.node != self.local
+            || !settings.persisted_pair
+            || !ready_persisted_secondary(ready)
+        {
+            return Err(Failure::Unsupported("expected a stable persisted replica"));
+        }
+        let member = Membership {
+            remote: peer.primary.clone(),
+            history: peer.history.clone(),
+            intermediate: Epoch::default(),
+            unconfirmed_peer: None,
+        };
+        member.validate(ready)?;
+        let expected = Record {
+            key: entity_key(ready.unit.id.guid.0),
+            value: encode_membership(ready, Phase::Ready, &member)?,
+        };
+        let (store, discovery) = self
+            .open_inventory(
+                path,
+                Default::default(),
+                now_ticks,
+                node,
+                settings,
+                Some(Predecessor::CrashedSecondary(
+                    &expected,
+                    self.local.instance,
+                )),
             )
             .await?;
         let id = ready.unit.id.guid.0;

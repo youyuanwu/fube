@@ -21,7 +21,24 @@ impl Membership {
         let remote = &self.remote;
         let unit = &body.unit;
         let stable = unit.previous == Epoch::default();
+        // Outside a reconfiguration the returning voter opens S/I with
+        // PC == CC. The surviving Primary still has no PC.
+        let reopening = unit.previous == unit.current
+            && !stable
+            && local.previous_role == Secondary
+            && local.current_role == Idle
+            && matches!(local.state, InBuild | StandBy)
+            && remote.current_role == Primary
+            && remote.previous_role == Primary
+            && remote.state == Ready
+            && self.intermediate == Epoch::default();
+        let refreshing = stable
+            && local.current_role == Primary
+            && matches!(local.state, Ready | StandBy)
+            && remote.current_role == Secondary
+            && remote.state == InBuild;
         let recovery = !stable
+            && !reopening
             && matches!(
                 (local.previous_role, remote.previous_role),
                 (Primary, Secondary) | (Secondary, Primary)
@@ -44,7 +61,9 @@ impl Membership {
                 return Err(Failure::Admission("invalid unconfirmed peer history"));
             }
         }
-        let roles = if recovery {
+        let roles = if reopening {
+            true
+        } else if recovery {
             let intermediate = self.intermediate == unit.current;
             let promoted = self.history.epoch == unit.current;
             // A local restart replaces any of these states with StandBy,
@@ -116,7 +135,10 @@ impl Membership {
             }
         };
         if !roles
-            || (!recovery && (!matches!(local.state, StandBy | Ready) || remote.state != Ready))
+            || (!recovery
+                && !reopening
+                && !refreshing
+                && (!matches!(local.state, StandBy | Ready) || remote.state != Ready))
             || unit.target != 2
             || unit.minimum != 1
             || body.service.target != 2

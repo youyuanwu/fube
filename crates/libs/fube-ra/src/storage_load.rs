@@ -9,6 +9,7 @@ mod restart;
 enum Predecessor<'a> {
     Retired(&'a Record),
     CrashedPrimary(&'a AddInstance),
+    CrashedSecondary(&'a Record, u64),
 }
 
 enum Fixed {
@@ -565,6 +566,11 @@ impl StandbyDiscovery {
         let crashed = match expected {
             None => None,
             Some(Predecessor::Retired(row)) if records.as_slice() == std::slice::from_ref(row) => {
+                None
+            }
+            Some(Predecessor::CrashedSecondary(row, instance))
+                if previous == instance && records.as_slice() == std::slice::from_ref(row) =>
+            {
                 None
             }
             Some(Predecessor::CrashedPrimary(ready))

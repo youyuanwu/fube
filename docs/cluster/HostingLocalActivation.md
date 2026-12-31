@@ -331,6 +331,22 @@ copy. The fixture checks the replicated value through local diagnostics;
 the Secondary publishes no service endpoint and cannot accept writes.
 This profile does not enable live removal or automatic recovery.
 
+### Persisted Secondary Node loss
+
+For [R11c](RustRaPort.md#r11c-persisted-secondary-node-loss), use
+`Node::persisted_node_report` and `PersistedNodeWatch::observe` with
+the original `PersistedStatefulPair` options and explicit Node context.
+Only the admitted Ready Secondary is eligible. Keep the Primary alive
+and follow the [physical fencing and startup sequence](#persisted-singleton-node-loss)
+on the failed side. Do not attach a peer from disk.
+
+After Existing reopen, upload and acknowledge both LFUM inventories.
+Call `Node::bind_persisted_rejoin` on each side with the same fenced
+Secondary predecessor, the authenticated opposite Node and its inventory.
+Drive both owners and dispatch FM `AddReplica` for the returned Secondary,
+not a fresh Idle allocation. The Primary receives one configuration update
+to exclude the old incarnation and a separate refresh after activation.
+
 ### Persisted pair host replacement
 
 After stable P/S admission, [R8g](RustRaPort.md#r8g-configured-pair-app-host-crashes)

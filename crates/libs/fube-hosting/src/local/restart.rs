@@ -16,7 +16,7 @@ pub struct PersistedHostReport {
 
 impl Activation {
     pub fn persisted_host_report(&self) -> LocalResult<PersistedHostReport> {
-        if self.profile() != Profile::PersistedStatefulPrimaryLifecycle
+        if !self.profile().persisted()
             || !self.registered
             || self.stopping
             || self.failure.is_some()
@@ -61,7 +61,7 @@ impl PersistedHostWatch {
         report: PersistedHostReport,
     ) -> LocalResult<Self> {
         let context = options.node.as_ref().ok_or(LocalError::InvalidOptions)?;
-        if options.profile != Profile::PersistedStatefulPrimaryLifecycle
+        if !options.profile.persisted()
             || options.profile != report.package.profile
             || context.id != report.node_id
             || context.instance != report.instance

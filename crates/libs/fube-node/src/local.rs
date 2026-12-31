@@ -37,7 +37,8 @@ mod restart;
 use rap_client::RapClient;
 use rap_intake::Incoming;
 pub use restart::{
-    PersistedSingletonReport, PersistedSingletonWatch, PersistedStartup, VolatileStartup,
+    PersistedNodeReport, PersistedNodeReport as PersistedSingletonReport, PersistedNodeWatch,
+    PersistedNodeWatch as PersistedSingletonWatch, PersistedStartup, VolatileStartup,
     VolatileStartup as StatelessStartup,
 };
 
@@ -1192,7 +1193,7 @@ impl Node {
         let base = &body.replica.0;
         if self.activation.is_persisted_successor() {
             let state = self.recovery_peer_state(&base.unit.id, source, generation)?;
-            if !state.accepts_recovery_create(&body) {
+            if !state.accepts_recovery_create(&body) && !self.ra.accepts_rejoin_create(&body) {
                 return Err(Error::Unsupported);
             }
             return self.enqueue(Work::PeerCreate(
@@ -1356,6 +1357,7 @@ impl Node {
                     .committed
                     .is_some_and(|s| {
                         s.persisted_build_primary()
+                            || s.rejoining_secondary()
                             || s.fm_primary
                                 && s.body.replica.current_role == NativeReplicaRole::Primary
                                 && ra::completed_primary_change(&s)
@@ -2245,9 +2247,9 @@ impl Node {
                 || snapshot.fenced
                 || !self.ra.is_peer(&body.replica.node)
                 || generation.number != self.generation_state().receive
-                || snapshot
-                    .committed
-                    .is_none_or(|s| !s.accepts_persisted_build(body))
+                || snapshot.committed.is_none_or(|s| {
+                    !s.accepts_persisted_build(body) && !self.ra.accepts_secondary_rejoin(body)
+                })
                 || to_vec(body).map_err(|_| Error::Protocol)?.len() > ADD_BODY
             {
                 return Err(Error::Unsupported);

@@ -100,22 +100,38 @@ pub fn valid_persisted_primary(body: &AddInstance) -> bool {
 
 /// Stable persisted 1/1 inventory, including a completed StandBy promotion.
 pub fn ready_persisted_singleton(body: &AddInstance) -> bool {
+    ready_persisted(body, 1)
+        && body.replica.current_role == NativeReplicaRole::Primary
+        && !body.replica.service_endpoint.is_empty()
+}
+
+fn ready_persisted(body: &AddInstance, target: i32) -> bool {
     let replica = &body.replica;
     body.service.persisted
         && body.service.stateful
-        && body.service.target == 1
+        && body.service.target == target
         && body.service.minimum == 1
-        && body.unit.target == 1
+        && body.unit.target == target
         && body.unit.minimum == 1
         && body.unit.previous == Epoch::default()
         && replica.instance < i64::MAX
         && replica.previous_role == NativeReplicaRole::None
-        && replica.current_role == NativeReplicaRole::Primary
         && replica.state == NativeReplicaState::Ready
         && replica.up
         && replica.version == body.service.version
-        && !replica.service_endpoint.is_empty()
         && !replica.replication_endpoint.is_empty()
+}
+
+pub fn ready_persisted_secondary(body: &AddInstance) -> bool {
+    ready_persisted(body, 2)
+        && body.replica.current_role == NativeReplicaRole::Secondary
+        && body.replica.service_endpoint.is_empty()
+}
+
+#[derive(Serialize, Deserialize)]
+pub struct PersistedPeer {
+    primary: Replica,
+    history: ReplicaDeactivationInfo,
 }
 
 pub fn valid_persisted_pair_open(body: &AddInstance) -> bool {

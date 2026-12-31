@@ -5,6 +5,8 @@ use fube_node::control::ingress::{Ingress, Placement};
 mod activation;
 #[path = "process.rs"]
 mod process;
+#[path = "rejoin.rs"]
+pub(super) mod rejoin;
 
 fn kill_host(node: &Node) {
     let pid = node.activation().process_status().unwrap().pid;
@@ -15,7 +17,7 @@ fn kill_host(node: &Node) {
         .success());
 }
 
-async fn retire(node: &mut Node, store: &Store) {
+pub(super) async fn retire(node: &mut Node, store: &Store) {
     let root = node.activation().root().unwrap().to_owned();
     assert!(!node.terminate().unwrap());
     drive_until(node, Node::quiescent).await;
@@ -393,7 +395,7 @@ async fn standby(node: &mut Node, id: ra::EntityId, commit: i64) -> String {
     address
 }
 
-async fn upload_pair_inventory(
+async fn pair_inventory(
     node: &mut Node,
     id: ra::EntityId,
     header: &GenerationHeader,
@@ -410,6 +412,19 @@ async fn upload_pair_inventory(
     })
     .await;
     let inventory = node.take_lfum_inventory().unwrap().unwrap();
+    assert!(node
+        .complete_lfum_upload(inventory.upload, &fm, header)
+        .unwrap());
+    assert_eq!(inventory.units.0[0].unit.id.guid.0, id);
+    inventory
+}
+
+async fn upload_pair_inventory(
+    node: &mut Node,
+    id: ra::EntityId,
+    header: &GenerationHeader,
+) -> ra::LfumInventory {
+    let inventory = pair_inventory(node, id, header).await;
     let [unit] = inventory.units.0.as_slice() else {
         panic!("missing pair inventory")
     };
@@ -432,9 +447,6 @@ async fn upload_pair_inventory(
                 .contains(replica));
         }
     }
-    assert!(node
-        .complete_lfum_upload(inventory.upload, &fm, header)
-        .unwrap());
     inventory
 }
 

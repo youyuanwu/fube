@@ -182,6 +182,7 @@ impl Executor {
             Failure::Admission("inconsistent persisted recovery reports"),
         )?;
         view.recovery_peer = Some(PairBinding {
+            rejoin: false,
             local_instance: local.instance,
             peer,
             candidate,
@@ -189,6 +190,124 @@ impl Executor {
             generation: inventory.generation.clone(),
         });
         view.peers.push(source.clone());
+        Ok(())
+    }
+
+    /// Stable CC only. The supervisor independently fences `previous` and
+    /// authenticates the opposite owner's current ordinary-FM inventory.
+    pub fn bind_persisted_rejoin(
+        &self,
+        previous: &NodeInstance,
+        source: &NodeInstance,
+        inventory: &LfumInventory,
+    ) -> Result<()> {
+        let mut view = lock(&self.shared.view);
+        let invalid = || Failure::Admission("inconsistent persisted Secondary rejoin");
+        let [unit] = inventory.units.0.as_slice() else {
+            return Err(invalid());
+        };
+        let [p, s] = unit.replicas.0.as_slice() else {
+            return Err(invalid());
+        };
+        let state = view
+            .entities
+            .get(&unit.unit.id.guid.0)
+            .filter(|snapshot| !snapshot.fenced)
+            .and_then(|snapshot| snapshot.committed.as_deref())
+            .ok_or_else(invalid)?;
+        let local = &state.body.replica;
+        let primary = local.current_role == Primary;
+        let member = state.reopenable_membership().ok_or_else(invalid)?;
+        if !self.shared.settings.persisted_pair
+            || !view.accepting
+            || !view.node.activation.activated
+            || view.stats.outstanding != 0
+            || view.recovery_peer.is_some()
+            || view.lfum_sequence == 0
+            || view.generations.upload_pending
+            || view.generations.send != view.generations.receive
+            || state.phase != Phase::Ready
+            || !local.up
+            || state.runtime.is_none()
+            || state.usage.is_none()
+            || state.pair_recovery.is_some()
+            || state
+                .reconfiguration
+                .as_ref()
+                .is_some_and(|r| r.stage != ConfigurationStage::Complete)
+            || inventory.owner != Owner::Fm
+            || inventory.upload == 0
+            || inventory.source != self.shared.fm_authority.source()
+            || inventory.generation != view.generations.receive
+            || !inventory.any_replica_found
+            || unit.local_deleted
+            || unit.report_from_primary == primary
+            || unit.unit != state.body.unit
+            || unit.service != state.body.service
+            || unit.unit.previous != Epoch::default()
+            || unit.intermediate != Epoch::default()
+            || [p, s]
+                .iter()
+                .any(|r| r.intermediate_role != NativeReplicaRole::None)
+            || to_vec(unit).map_err(|_| Failure::Capacity)?.len()
+                > self.shared.settings.max_command_bytes
+        {
+            return Err(invalid());
+        }
+        let (live, saved, returning, old) = if primary {
+            if view.peers.as_slice() != std::slice::from_ref(previous)
+                || s.description.node != *source
+            {
+                return Err(invalid());
+            }
+            (local, &p.description, &s.description, &member.remote)
+        } else {
+            if !view.activation_seeded || !view.peers.is_empty() || p.description.node != *source {
+                return Err(invalid());
+            }
+            (&p.description, &member.remote, local, &s.description)
+        };
+        let mut expected = live.clone();
+        expected.first_lsn = -1;
+        expected.last_lsn = -1;
+        expected.service_endpoint.clear();
+        expected.replication_endpoint.clear();
+        if expected != *saved
+            || live.current_role != Primary
+            || !live.up
+            || live.state != Ready
+            || (!primary && (live.first_lsn, live.last_lsn) != (-1, -1))
+            || live.service_endpoint.is_empty()
+            || live.replication_endpoint.is_empty()
+            || old.node != *previous
+            || old.state != Ready
+            || !old.up
+            || !old.service_endpoint.is_empty()
+            || (!primary && (old.first_lsn, old.last_lsn) != (-1, -1))
+            || old.current_role != Secondary
+            || old.previous_role != NativeReplicaRole::None
+            || returning.previous_role != NativeReplicaRole::None
+            || returning.current_role != Secondary
+            || !valid_recovery_peer(old, returning)
+            || returning.node.instance <= previous.instance
+            || old.instance.checked_add(1) != Some(returning.instance)
+        {
+            return Err(invalid());
+        }
+        let binding = PairBinding {
+            local_instance: local.instance,
+            peer: if primary {
+                returning.clone()
+            } else {
+                live.clone()
+            },
+            candidate: primary,
+            history: LiveHistory::Shared,
+            generation: inventory.generation.clone(),
+            rejoin: true,
+        };
+        view.recovery_peer = Some(binding);
+        view.peers = vec![source.clone()];
         Ok(())
     }
 }
