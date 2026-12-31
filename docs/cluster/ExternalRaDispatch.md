@@ -347,19 +347,23 @@ queues turns; do not impose a global order across destinations.
 Preserve native dependencies such as a report retry waiting for its command
 receipt and a service notification write preceding work completion.
 
-`Adapter::capture` takes up to 32 effect receipts only when **both** reply
-FIFOs are empty. A missing peer can strand an `Activate` at the head,
-prevent collection of later FM replies and eventually stall local effects.
-Rebinding is not an escape if the RA still needs configuration completion.
-The same limit applies to a stalled FM. Report the blocked target, age and
-buffer occupancy. At the host's drain or shutdown deadline, report failure
-and outstanding work rather than claiming progress or discarding a head.
+The [shared core](../../crates/libs/fube-node/src/control/dispatch/core.rs)
+collects an ordered prefix. Each reply FIFO holds up to 32 actions. Check
+the destination before removing each receipt. A held FM reply does not
+block peer or local receipts, or hide another FM result if it fits.
+At a full destination, leave that receipt and the suffix on the Node.
+External actions cannot pass their uncollected observations. Neither
+route loss nor a down flag authorizes discarding a native action.
 
-Keep the whole-batch reservation initially. A later bounded prefix drain
-must reserve destination slots before removal and leave the suffix intact.
-Independent local capacity or per-peer queues require separate ordering
-and shutdown tests. Neither route loss nor a down flag alone authorizes
-discarding a native action.
+`ControlledNode` backpressures ordinary FM admission at 30 occupied
+positions and peer admission at 31, leaving room for peer and local
+progress. Charge the destination FIFO plus pending Node commands and the
+larger of completed commands or uncollected effects (including RA output
+and the current RAP write). A command can emit multiple effects: admission
+is not permission to overflow a FIFO. Generation exchanges use separate
+capacity; completion traffic and authorized recovery replay do not compete
+for ordinary FM admission. Configured replay still requires its drain.
+At the shutdown deadline report remaining obligations, not a false drain.
 
 ### Send lifecycle
 
@@ -561,8 +565,8 @@ variant and entire typed result, including replica order. A remove result
 can have the same body type as an add result. Neither `ChangeConfiguration`
 nor `DataLossReport` is a successful configuration reply. These checks
 are evidence only, not native replay, FM acceptance or authority to retire
-a reply. A sole visible result can hide later receipts: collection waits
-for **both** response queues to empty before transferring another batch.
+a reply. A sole visible result can still hide later receipts before
+collection or behind a full destination. Check both receipt counts.
 
 A drain is not proof of origin. `Dispatched` does not identify an FM
 session, and `fm_session()` at collection time cannot identify who caused
@@ -842,16 +846,16 @@ These are wire and correlation checks, not FM takeover evidence.
 
 ### R9c-d. Independent progress and route authority
 
-**R9c:** Fix receipt scheduling before adding a connection manager.
-[Core capture](../../crates/libs/fube-node/src/control/dispatch/core.rs#L286-L311)
-waits for both reply queues to empty. Separate sockets alone would still
-strand peer receipts and the regenerated result behind the held FM reply.
-Reserve bounded capacity for negotiation, recovery responses, independent
-peer work and local completions **before admission**, including mixed
-receipt batches. Preserve [committed order and barriers](#ordering-and-ownership);
-do not scan past a dependent head. Saturate ordinary FM work and prove
-backpressure without losing receipts or stalling eligible peers, RAP
-callbacks, lease renewal or shutdown.
+**R9c complete for configured links.** [Bounded prefix collection](#ordering-and-capacity)
+preserves [committed order and barriers](#ordering-and-ownership). Node
+tests cover mixed batches, hidden receipts, exact retry and generation
+negotiation through LFUM completion with held FM results. The
+[two-app pressure case](../../crates/tools/fube-cluster/src/node/report_tests/controlled.rs)
+withholds 30 activation replies, observes backpressure, waits past the
+Primary's initial lease and completes peer creation and one RAP build.
+The successful result follows all 30 original actions. Both hosts shut
+down without writing those replies. This tests an unsent FIFO head, not
+progress through an uncertain write or authority to move results.
 
 **R9d:** Keep one Node, one effect consumer and one dispatch core. The
 host supplies or revokes an exact session and route, observes progress

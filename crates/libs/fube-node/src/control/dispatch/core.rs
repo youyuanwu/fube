@@ -1,7 +1,7 @@
 //! Native dispatch state. No physical links, wire clients or transport waits.
 use super::{eligibility, peer_target, ActionId, Destination, ManagerId, PendingAction, Queue};
 use crate::control::{err, ticks, Result};
-use crate::local::{FmWork, LocalDisposition, Node};
+use crate::local::{FmWork, LocalDisposition, Node, SLOTS};
 use fube_ra::{entity as ra, protocol::*};
 use std::{collections::VecDeque, time::Duration};
 use tokio::time::Instant;
@@ -138,6 +138,7 @@ impl Core {
                     )
             })
             && node.execution_quiescent()
+            && node.control_receipts() == (0, 0)
             && node.external_pending().is_empty()
             && node.pending_lfum_uploads() == 0
     }
@@ -215,7 +216,7 @@ impl Core {
     }
 
     pub fn track_peer_command(&mut self, id: u64) -> Result<()> {
-        if self.peer_commands.len() == 32 {
+        if self.peer_commands.len() == SLOTS {
             return Err("peer command observation capacity".into());
         }
         self.peer_commands.push(id);
@@ -223,7 +224,7 @@ impl Core {
     }
 
     pub fn track_acknowledgement(&mut self, acknowledgement: (u64, SemanticAck)) -> Result<()> {
-        if self.acknowledgements.len() == 32 {
+        if self.acknowledgements.len() == SLOTS {
             return Err("semantic acknowledgement observation capacity".into());
         }
         self.acknowledgements.push(acknowledgement);
@@ -250,8 +251,51 @@ impl Core {
         self.peer_replies.pop_front()
     }
 
+    pub fn ordinary_fm_room(&self, node: &Node) -> bool {
+        // Leave a peer turn and a local completion even under sustained FM input.
+        self.replies.len() + node.control_load() < SLOTS - 2
+    }
+
+    pub fn peer_room(&self, node: &Node) -> bool {
+        self.peer_commands.len() < SLOTS
+            && self.peer_replies.len() + node.control_load() < SLOTS - 1
+    }
+
     pub fn capture(&mut self, node: &mut Node, retired_peers: &[NodeInstance], now: Instant) {
-        for (id, dispatch) in node.take_ordered_external(32 - self.escrow.len()) {
+        // Reserve only the next destination. Never skip an untransferable head.
+        while let Some((id, receipt)) = node.front_receipt() {
+            let destination = match receipt.disposition {
+                LocalDisposition::LocalResponse => {
+                    PendingAction::describe(id, &receipt.dispatch).map(|action| action.destination)
+                }
+                _ => None,
+            };
+            match destination {
+                Some(Destination::Peer(peer)) if !retired_peers.contains(&peer) => {
+                    if self.peer_replies.len() == SLOTS {
+                        break;
+                    }
+                    let dispatch = node.pop_receipt().dispatch;
+                    if let ra::Effect::PeerCreateReplicaReply { body, .. } = &dispatch.effect {
+                        self.peer_last_reply = Some((**body).clone());
+                    }
+                    self.peer_replies.push(id, dispatch);
+                }
+                Some(Destination::Manager(ManagerId::Fm)) => {
+                    if self.replies.len() == SLOTS {
+                        break;
+                    }
+                    self.replies.push(id, node.pop_receipt().dispatch);
+                }
+                Some(Destination::Manager(ManagerId::Fmm)) => {
+                    unreachable!("ordinary FM replies only")
+                }
+                _ => {
+                    node.pop_receipt();
+                }
+            }
+        }
+        for (id, dispatch) in node.take_ordered_external(SLOTS - self.escrow.len()) {
             if matches!(dispatch.effect, ra::Effect::RequestReportRetry)
                 && self.escrow.iter().any(|item| {
                     item.original.entity == dispatch.entity
@@ -282,35 +326,6 @@ impl Core {
                 submitted: None,
                 sent: false,
             });
-        }
-        // Receipt capacity is separate from original external-effect escrow.
-        // Never transfer a whole receipt batch unless all 32 slots are free.
-        if self.replies.is_empty() && self.peer_replies.is_empty() {
-            for (id, receipt) in node.take_ordered_receipts() {
-                if !matches!(receipt.disposition, LocalDisposition::LocalResponse) {
-                    continue;
-                }
-                let Some(action) = PendingAction::describe(id, &receipt.dispatch) else {
-                    continue;
-                };
-                match action.destination {
-                    Destination::Peer(peer) => {
-                        if retired_peers.contains(&peer) {
-                            continue;
-                        }
-                        if let ra::Effect::PeerCreateReplicaReply { body, .. } =
-                            &receipt.dispatch.effect
-                        {
-                            self.peer_last_reply = Some((**body).clone());
-                        }
-                        self.peer_replies.push(id, receipt.dispatch);
-                    }
-                    Destination::Manager(ManagerId::Fm) => self.replies.push(id, receipt.dispatch),
-                    Destination::Manager(ManagerId::Fmm) => {
-                        unreachable!("ordinary FM replies only")
-                    }
-                }
-            }
         }
     }
     pub fn commands(&mut self, node: &mut Node, now: Instant) -> Result<()> {
@@ -775,6 +790,7 @@ impl Core {
     pub fn replica_drained(&self, node: &Node) -> bool {
         let replica_work = |dispatch: &ra::Dispatched| dispatch.effect.is_replica_reporting();
         self.replies.is_empty()
+            && node.control_receipts().1 == 0
             && self.report_pending.is_none()
             && !self
                 .acknowledgements

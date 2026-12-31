@@ -295,7 +295,6 @@ impl ControlledNode {
             && self.proposal.is_none()
             && self.responses.is_empty()
             && !self.uploads.is_pending()
-            && self.node.control_receipts() == (0, 0)
             && self.node.last_error().is_none()
             && self
                 .bindings()

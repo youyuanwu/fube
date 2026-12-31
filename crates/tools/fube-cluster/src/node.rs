@@ -3398,17 +3398,21 @@ pub(crate) mod report_tests {
         launch: &Launch,
         maximum: usize,
     ) -> Result<(Node, Arc<Store>)> {
-        create_node_with_authority(launch, maximum, Arc::new(launch.fm.clone())).await
+        create_node_with_authority(launch, maximum, Arc::new(launch.fm.clone()), None).await
     }
 
     async fn create_node_with_authority(
         launch: &Launch,
         maximum: usize,
         authority: Arc<dyn ra::FmAuthority>,
+        lease: Option<Duration>,
     ) -> Result<(Node, Arc<Store>)> {
         private_dir(&launch.directory)?;
         private_dir(&launch.directory.join("hosting"))?;
         let mut options = Options::new(launch.directory.join("hosting"));
+        if let Some(duration) = lease {
+            options.lease_duration = duration;
+        }
         if launch.profile == ServiceProfile::StatefulPeerIdle {
             options.service_package_version_instance = Some(1);
         }

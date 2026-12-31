@@ -285,7 +285,7 @@ async fn revoked_fm_preserves_obsolete_head_until_native_revalidation_is_allowed
 }
 
 #[tokio::test]
-async fn held_fm_head_does_not_hide_buffered_receipt_counts() {
+async fn held_fm_head_exposes_later_results_but_only_the_head_is_eligible() {
     let mut f = Fixture::new().await;
     let first = f.queue_reply().await;
     let next = f.request(43).await;
@@ -307,7 +307,6 @@ async fn held_fm_head_does_not_hide_buffered_receipt_counts() {
     }
     assert_eq!(f.owner.local_status().pending_commands, 0);
     assert_eq!(f.owner.pending().command_receipts, 1);
-    f.owner.collect(Instant::now()).unwrap();
     assert_eq!(f.owner.pending().effect_receipts, 1);
     let ids = |owner: &ControlledNode| {
         owner
@@ -316,14 +315,16 @@ async fn held_fm_head_does_not_hide_buffered_receipt_counts() {
             .collect::<Vec<_>>()
     };
     assert_eq!(ids(&f.owner), [first]);
+    f.owner.collect(Instant::now()).unwrap();
+    let [head, second] = ids(&f.owner)[..] else {
+        panic!("expected both collected replies")
+    };
+    assert_eq!(head, first);
+    assert!(first < second);
+    assert!(f.owner.start_send(second, f.id, until).is_err());
     f.owner.start_send(first, f.id, until).unwrap();
     assert_eq!(event(&mut f.owner).await, ControlEvent::Written(first));
-    assert!(ids(&f.owner).is_empty());
-    f.owner.collect(Instant::now()).unwrap();
-    let [second] = ids(&f.owner)[..] else {
-        panic!("expected one deferred reply")
-    };
-    assert_ne!(first, second);
+    assert_eq!(ids(&f.owner), [second]);
     assert_eq!(f.owner.pending().effect_receipts, 0);
     f.finish().await;
 }
@@ -762,32 +763,35 @@ async fn reconnect_requires_owned_join_and_explicit_activation() {
 }
 
 #[tokio::test]
-async fn a_full_command_queue_retains_the_original_input_for_exactly_one_retry() {
+async fn fm_pressure_counts_hidden_receipts_and_retains_the_original_until_a_send() {
     let mut f = Fixture::new().await;
-    for sequence in 1..=32 {
+    for sequence in 1..=30 {
         let frame = f.request(sequence).await;
         assert!(matches!(
             f.owner.admit_fm(f.id, frame).unwrap(),
             Admission::Accepted
         ));
     }
-    let frame = f.request(33).await;
+    let frame = f.request(31).await;
     let Admission::Retained(frame) = f.owner.admit_fm(f.id, frame).unwrap() else {
         panic!("command accepted without capacity");
     };
     let until = deadline();
-    while f.owner.pending().command_receipts == 0 {
+    while f.owner.pending().executing {
         assert!(Instant::now() < until);
         f.owner.drive().unwrap();
         tokio::task::yield_now().await;
     }
-    assert!(!f.owner.pending().drained);
+    assert_eq!(f.owner.pending().effect_receipts, 30);
+    let Admission::Retained(frame) = f.owner.admit_fm(f.id, *frame).unwrap() else {
+        panic!("uncollected results did not retain their slots");
+    };
     f.owner.collect(Instant::now()).unwrap();
-    assert!(matches!(
-        f.owner.admit_fm(f.id, *frame).unwrap(),
-        Admission::Accepted
-    ));
-    for sequence in 1..=33 {
+    let Admission::Retained(frame) = f.owner.admit_fm(f.id, *frame).unwrap() else {
+        panic!("collection released unsent results");
+    };
+    let mut retained = Some(frame);
+    for sequence in 1..=31 {
         loop {
             assert!(Instant::now() < until);
             f.owner.drive().unwrap();
@@ -803,6 +807,12 @@ async fn a_full_command_queue_retains_the_original_input_for_exactly_one_retry()
                         .sequence,
                     sequence
                 );
+                if let Some(frame) = retained.take() {
+                    assert!(matches!(
+                        f.owner.admit_fm(f.id, *frame).unwrap(),
+                        Admission::Accepted
+                    ));
+                }
                 break;
             }
             tokio::task::yield_now().await;
@@ -820,6 +830,15 @@ async fn a_full_command_queue_retains_the_original_input_for_exactly_one_retry()
 #[tokio::test]
 async fn proposal_decision_precedes_update_and_upload_completes_independently() {
     let mut f = Fixture::new().await;
+    for sequence in 1..=30 {
+        f.owner.node.queue_test_response(
+            sequence as u64,
+            ra::Effect::NodeActivateReply(NodeActivationReply { sequence }),
+        );
+    }
+    f.owner.collect(Instant::now()).unwrap();
+    let held = f.owner.pending();
+    assert!(!held.drained);
     let mut header = f.local.generation();
     header.number.generation += 1;
     let fm = f.fm.clone();
@@ -873,6 +892,6 @@ async fn proposal_decision_precedes_update_and_upload_completes_independently() 
     });
     assert!(matches!(completed, ControlEvent::Upload(_)));
     assert_eq!(f.owner.generation_state().send, header.number);
-    assert!(f.owner.pending().drained);
+    assert_eq!(f.owner.pending(), held);
     f.finish().await;
 }

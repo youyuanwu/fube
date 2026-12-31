@@ -5,9 +5,8 @@ use crate::control::{
     ingress::{self, Ingress},
     reject_deprecated,
 };
+use crate::local::SLOTS;
 use fube_ra::protocol::*;
-
-const SLOTS: usize = 32;
 
 fn matches_activation(config: &Configuration, source: &NodeInstance, body: &ActivateReply) -> bool {
     // The RA replies with the stable unit and roles, not the transition request.
@@ -78,6 +77,16 @@ impl ControlledNode {
             return Ok(Admission::Accepted);
         }
         let stopping = self.shutdown.is_some();
+        let completion = matches!(
+            &frame.prepared_on(link)?.call,
+            wire::OneWayCall::Fm(
+                wire::FmIncoming::ReplicaUpReply(_)
+                    | wire::FmIncoming::ServiceTypeNotificationReply(_)
+                    | wire::FmIncoming::ServiceTypeEnabledReply(_)
+                    | wire::FmIncoming::ServiceTypeDisabledReply(_)
+                    | wire::FmIncoming::ReplicaEndpointUpdatedReply(_)
+            )
+        );
         match &self.handover {
             Handover::Negotiating {
                 target,
@@ -93,19 +102,7 @@ impl ControlledNode {
                     return Err("candidate requires a drained exact recovery replay".into());
                 }
             }
-            Handover::Draining(_)
-                if !self.handover.ordinary()
-                    || !matches!(
-                        &frame.prepared_on(link)?.call,
-                        wire::OneWayCall::Fm(
-                            wire::FmIncoming::ReplicaUpReply(_)
-                                | wire::FmIncoming::ServiceTypeNotificationReply(_)
-                                | wire::FmIncoming::ServiceTypeEnabledReply(_)
-                                | wire::FmIncoming::ServiceTypeDisabledReply(_)
-                                | wire::FmIncoming::ReplicaEndpointUpdatedReply(_)
-                        )
-                    ) =>
-            {
+            Handover::Draining(_) if !self.handover.ordinary() || !completion => {
                 return Err("only completion traffic allowed during FM drain".into());
             }
             Handover::Fenced { .. } | Handover::Prepared { .. } => return Err("fenced FM".into()),
@@ -114,7 +111,12 @@ impl ControlledNode {
         if reject_deprecated(&self.node, &frame, &mut self.rejected)? {
             return Ok(Admission::Accepted);
         }
-        if self.core.acknowledgements().len() == SLOTS {
+        if self.core.acknowledgements().len() == SLOTS
+            || (!completion
+                && !stopping
+                && matches!(self.handover, Handover::Active)
+                && !self.core.ordinary_fm_room(&self.node))
+        {
             return Ok(Admission::Retained(Box::new(frame)));
         }
         match self
@@ -234,7 +236,7 @@ impl ControlledNode {
         if !self.handover.ordinary() {
             return Err("peer ingress paused during handover".into());
         }
-        if self.core.peer_commands().len() == SLOTS || !self.held.is_empty() {
+        if !self.core.peer_room(&self.node) || !self.held.is_empty() {
             return Ok(Admission::Retained(Box::new(frame)));
         }
         match self.ingress.peer_incoming(
@@ -286,7 +288,7 @@ impl ControlledNode {
 
     pub(super) fn release_held(&mut self) -> Result<()> {
         if let Some((id, frame)) = self.held.front() {
-            if self.core.peer_commands().len() == SLOTS {
+            if !self.core.peer_room(&self.node) {
                 return Ok(());
             }
             let Some(route) = self.peers.iter().find(|p| p.id == *id && p.live()) else {

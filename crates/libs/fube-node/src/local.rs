@@ -23,7 +23,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-const SLOTS: usize = 32;
+pub(crate) const SLOTS: usize = 32;
 const MAX_HOST_REPLACEMENT_HISTORY: usize = 32;
 const BODY: usize = 64 * 1024;
 // Includes native RAP's runtime/remote/flags wrapper, RA normalization and full
@@ -783,7 +783,14 @@ impl Node {
         &mut self,
         maximum: usize,
     ) -> Vec<(ActionId, ra::Dispatched)> {
-        self.external.take_up_to(maximum).collect()
+        // An uncollected receipt may still precede this external action.
+        let ready = self
+            .external
+            .entries()
+            .take(maximum)
+            .take_while(|(id, _)| id.0 < self.receipt_base)
+            .count();
+        self.external.take_up_to(ready).collect()
     }
     pub(crate) fn admit_fm(
         &self,
@@ -1370,6 +1377,16 @@ impl Node {
     pub(crate) fn control_receipts(&self) -> (usize, usize) {
         (self.commands.len(), self.receipts.len())
     }
+
+    /// Charge commands still executing and effects not yet visible to dispatch.
+    /// Completed commands occupy observation slots until collection.
+    pub(crate) fn control_load(&self) -> usize {
+        let effects = self.ra.statistics().effects
+            + self.effects.len()
+            + self.receipts.len()
+            + usize::from(self.sending.is_some());
+        self.pending.len() + self.commands.len().max(effects)
+    }
     pub(crate) fn check_candidate(&self, target: &ra::FmSession) -> Result<()> {
         self.with_generation_state(|state| {
             self.authority.admit(
@@ -1461,20 +1478,16 @@ impl Node {
         self.commands.drain(..).collect()
     }
     pub fn take_effect_receipts(&mut self) -> Vec<EffectReceipt> {
-        self.take_ordered_receipts()
-            .map(|(_, receipt)| receipt)
-            .collect()
-    }
-    pub(crate) fn take_ordered_receipts(
-        &mut self,
-    ) -> impl Iterator<Item = (ActionId, EffectReceipt)> + '_ {
-        // Every local disposition occupies one position, even when it produces no send.
-        let base = self.receipt_base;
         self.receipt_base += self.receipts.len() as u128;
-        self.receipts
-            .drain(..)
-            .enumerate()
-            .map(move |(index, receipt)| (ActionId(base + index as u128), receipt))
+        self.receipts.drain(..).collect()
+    }
+    pub(crate) fn front_receipt(&self) -> Option<(ActionId, &EffectReceipt)> {
+        Some((ActionId(self.receipt_base), self.receipts.front()?))
+    }
+    pub(crate) fn pop_receipt(&mut self) -> EffectReceipt {
+        let receipt = self.receipts.pop_front().expect("reserved receipt head");
+        self.receipt_base += 1;
+        receipt
     }
     pub fn pending_commands(&self) -> usize {
         self.pending.len()
@@ -4252,7 +4265,7 @@ mod ingress_tests {
     }
 
     #[tokio::test]
-    async fn adapter_preserves_handoff_order_across_queues_and_deferred_receipts() {
+    async fn adapter_preserves_handoff_order_across_queues_and_peer_retirement() {
         let (mut node, store) = control_node(GenerationNumber::default()).await;
         let mut adapter = Adapter::default();
         let old = NodeInstance {
@@ -4302,7 +4315,7 @@ mod ingress_tests {
         assert_eq!(first[1].scope, scope);
         assert_eq!(first[2].destination, Destination::Peer(other.clone()));
 
-        // External work can transfer while the original reply batch is still held.
+        // Both FM receipts transfer while the original peer batch is still held.
         for effect in [
             ra::Effect::NodeDeactivateReply(NodeActivationReply { sequence: 2 }),
             ra::Effect::ServiceTypeStatus {
@@ -4321,16 +4334,76 @@ mod ingress_tests {
         adapter.retire_peer(&old).unwrap();
         let held = adapter.pending_actions();
         assert_eq!(held[..2], first[1..]);
-        assert_eq!(held[2].kind, ActionKind::ServiceTypeEnabled);
+        assert_eq!(held[2].kind, ActionKind::NodeDeactivateReply);
+        assert_eq!(held[2].scope, ActionScope::Node);
+        assert_eq!(held[3].kind, ActionKind::ServiceTypeEnabled);
+        assert!(held[2].id < held[3].id);
         adapter.retire_peer(&other).unwrap();
         adapter.capture(&mut node);
         let remaining = adapter.pending_actions();
         assert_eq!(remaining.len(), 3);
         assert_eq!(remaining[0], first[1]);
-        assert_eq!(remaining[1].kind, ActionKind::NodeDeactivateReply);
-        assert_eq!(remaining[1].scope, ActionScope::Node);
-        assert!(remaining[1].id < held[2].id);
-        assert_eq!(remaining[2], held[2]);
+        assert_eq!(remaining[1..], held[2..]);
+        close_control_node(node, store).await;
+    }
+
+    #[tokio::test]
+    async fn mixed_receipts_stop_at_capacity_and_resume_without_skipping_the_suffix() {
+        let (sender, fm) = links(false).await;
+        let (mut node, store) = control_node(sender.generation().number).await;
+        let mut adapter = Adapter::default();
+        let reply = ra::Effect::NodeActivateReply(NodeActivationReply { sequence: 1 });
+        for op in 0..SLOTS - 1 {
+            node.queue_test_response(op as u64, reply.clone());
+        }
+        adapter.capture(&mut node);
+        let peer = ra::Effect::PeerCreateReplica {
+            target: NodeInstance::default(),
+            body: Box::default(),
+        };
+        for effect in [
+            reply.clone(),
+            peer.clone(),
+            ra::Effect::LocalStatefulOpenReply(Box::default()),
+            reply,
+            peer,
+            ra::Effect::ServiceTypeStatus {
+                enabled: true,
+                body: Box::default(),
+            },
+        ] {
+            node.effects.push_back(ra::Dispatched {
+                operation: 99,
+                entity: [1; 16],
+                effect,
+            });
+            node.effect().unwrap();
+        }
+        adapter.capture(&mut node);
+        assert_eq!(adapter.replies().len(), SLOTS);
+        assert_eq!(adapter.peer_replies().len(), 1);
+        assert_eq!(node.control_receipts(), (0, 3));
+        assert_eq!(node.external_pending().len(), 1);
+        let before = adapter.pending_actions();
+        adapter.advance(&mut node, Some(&sender)).await.unwrap();
+        fm.receive(crate::control::wire::deadline())
+            .await
+            .unwrap()
+            .unwrap();
+        adapter.capture(&mut node);
+        adapter.capture(&mut node);
+        let after = adapter.pending_actions();
+        assert_eq!(after[..SLOTS], before[1..]);
+        assert_eq!(after[SLOTS].id, ActionId(SLOTS as u128 + 2));
+        assert_eq!(after[SLOTS].kind, ActionKind::NodeActivateReply);
+        assert_eq!(after[SLOTS + 1].kind, ActionKind::CreateReplica);
+        assert_eq!(after[SLOTS + 2].kind, ActionKind::ServiceTypeEnabled);
+        assert_eq!(after.len(), SLOTS + 3);
+        assert!(after.windows(2).all(|pair| pair[0].id < pair[1].id));
+        assert_eq!(node.control_receipts(), (0, 0));
+        assert!(node.external_pending().is_empty());
+        sender.close().await.unwrap();
+        fm.close().await.unwrap();
         close_control_node(node, store).await;
     }
 

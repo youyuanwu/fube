@@ -7040,6 +7040,11 @@ async fn controlled_node_completed_build_replays_to_successor_without_another_co
 }
 
 #[tokio::test]
+async fn controlled_node_build_and_shutdown_progress_under_fm_pressure() {
+    controlled_node_case(node::report_tests::controlled::Interruption::FmPressure).await;
+}
+
+#[tokio::test]
 async fn controlled_node_refuses_takeover_during_copy_and_with_a_late_build_reply() {
     controlled_node_case(node::report_tests::controlled::Interruption::Copy).await;
 }
