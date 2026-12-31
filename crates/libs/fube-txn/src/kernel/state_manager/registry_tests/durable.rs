@@ -2266,8 +2266,10 @@ async fn durable_primary_buffers_through_the_record_limit_and_waits_for_group_co
     .await
     .unwrap();
     runtime.wait_publications().await;
+    // The size-triggered batch can still be flushing its physical index.
+    // Let that marker settle with group commit paused; End must stay buffered.
+    until(|| manager.log.inner.current_flush().is_none()).await;
     assert!(!end.flush.is_completed());
-    assert!(manager.log.inner.current_flush().is_none());
     pause.complete(Ok(()));
     until(|| end.result.is_completed()).await;
     assert!(end.result.wait().await.is_ok());
