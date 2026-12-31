@@ -495,6 +495,9 @@ fn validate_source(
 }
 
 #[cfg(test)]
+mod native_tests;
+
+#[cfg(test)]
 pub(crate) mod tests {
     use super::*;
     use fube_ra::protocol::*;
@@ -511,20 +514,6 @@ pub(crate) mod tests {
     }
 
     pub(crate) async fn links_to(peer: bool, remote: NodeInstance) -> (Link, Link) {
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let sender = connect(
-            listener.local_addr().unwrap(),
-            if peer { Role::Peer } else { Role::Node },
-            deadline(),
-        );
-        let (sender, receiver) = tokio::join!(sender, async {
-            let (stream, _) = listener.accept().await.unwrap();
-            accept(stream, if peer { Role::Peer } else { Role::Fm }, deadline()).await
-        });
-        let local = NodeInstance {
-            id: [1; 16],
-            instance: 10,
-        };
         let generation = GenerationHeader {
             number: GenerationNumber {
                 owner: [9; 16],
@@ -532,6 +521,30 @@ pub(crate) mod tests {
             },
             for_fm_replica: false,
         };
+        bound_links(
+            if peer { Role::Peer } else { Role::Node },
+            remote,
+            generation,
+        )
+        .await
+    }
+
+    pub(super) async fn bound_links(
+        role: Role,
+        remote: NodeInstance,
+        generation: GenerationHeader,
+    ) -> (Link, Link) {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let sender = connect(listener.local_addr().unwrap(), role, deadline());
+        let (sender, receiver) = tokio::join!(sender, async {
+            let (stream, _) = listener.accept().await.unwrap();
+            accept(stream, role.counterpart(), deadline()).await
+        });
+        let local = NodeInstance {
+            id: [1; 16],
+            instance: 10,
+        };
+        let peer = role == Role::Peer;
         (
             (if peer { Link::new_peer } else { Link::new })(
                 sender.unwrap(),
@@ -881,6 +894,50 @@ pub(crate) mod tests {
             assert!(result.unwrap_err().contains(expected));
             assert!(node.is_live());
         }
+        node.close().await.unwrap();
+        fm.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn late_lfum_reply_cannot_complete_a_new_upload_on_the_same_link() {
+        let (node, fm) = links(false).await;
+        let old = fm.generation();
+        let mut current = old.clone();
+        current.number.generation += 1;
+        let upload = |header: &GenerationHeader| {
+            LfumUploadRequest::new(&LfumUpload {
+                generation: header.number.clone(),
+                ..Default::default()
+            })
+            .unwrap()
+        };
+        // Drop the first caller only after the request reached the FM.
+        let first = tokio::select! {
+            result = node.lfum_upload(upload(&old)) => panic!("unexpected first response: {result:?}"),
+            incoming = fm.receive(deadline()) => incoming.unwrap().unwrap(),
+        };
+        let (result, ()) = tokio::join!(node.lfum_upload(upload(&current)), async {
+            let second = fm.receive(deadline()).await.unwrap().unwrap();
+            first
+                .reply
+                .unwrap()
+                .lfum_upload(&fm, |body| {
+                    assert_eq!(body.generation, old.number);
+                    Ok(old)
+                })
+                .await
+                .unwrap();
+            second
+                .reply
+                .unwrap()
+                .lfum_upload(&fm, |body| {
+                    assert_eq!(body.generation, current.number);
+                    Ok(current.clone())
+                })
+                .await
+                .unwrap();
+        });
+        assert_eq!(result.unwrap(), Some(current));
         node.close().await.unwrap();
         fm.close().await.unwrap();
     }

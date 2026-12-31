@@ -357,6 +357,26 @@ mod tests {
     }
 
     #[test]
+    fn raw_generation_update_accepts_an_empty_body_only_for_the_master() {
+        let mut master = generation();
+        master.for_fm_replica = true;
+        let empty = fmm_generation_update_message(&master).unwrap();
+        let ordinary =
+            generation_update_message(&GenerationUpdate::default(), &generation()).unwrap();
+        let generation_id = HeaderId::new(GENERATION_HEADER).unwrap();
+        for valid in [&empty, &ordinary] {
+            super::super::predecode(valid).unwrap();
+        }
+        for invalid in [
+            rebuild(&empty, ordinary.body().clone(), |_| true),
+            rebuild(&ordinary, Body::default(), |_| true),
+            rebuild(&empty, Body::default(), |id| id != generation_id),
+        ] {
+            assert!(super::super::predecode(&invalid).is_err());
+        }
+    }
+
+    #[test]
     fn generation_update_intake_preserves_body_header_and_ordinary_fm_failure_order() {
         fn previous_decode(message: &Message) -> Result<(GenerationUpdate, GenerationHeader)> {
             super::super::predecode(message)?;

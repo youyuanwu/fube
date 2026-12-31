@@ -605,6 +605,31 @@ previous work and is not this slice's production. The producer's HEAD names the
 commit base and source digest also binds dirty sources during development;
 final delivery produces again at the clean reviewed implementation head.
 
+## Configured Node wire qualification (R9b)
+
+Run this separate Rust test **after** compiler-free acceptance, using the
+accepted bundle and the fresh `--out` directory from that same run. The
+bundle identifies the codec inputs, not a prebuilt Node. Cargo builds the
+Node from the checkout under test. The test is ignored by default; it
+neither builds the oracle nor substitutes model bytes.
+
+```sh
+FUBE_RA_BUNDLE=/absolute/bundle FUBE_RA_VERIFIED=/absolute/new/rust-output \
+  cargo test --locked -p fube-node --lib \
+    control::wire::native_tests::configured_links_match_native_fixtures -- --ignored --exact
+```
+
+The [matrix](../../crates/libs/fube-node/src/control/wire/native_tests.rs)
+assembles native actor, action, priority, generation and body fixtures.
+It sends them through configured loopback links and compares typed sends
+with the independent Rust output already read by C++. Compare that output
+byte-for-byte, not the two producers' noncanonical object padding. The
+matrix requires a case for every one-way route on each receiving role,
+including peer versus FM `DoReconfiguration`, the deprecated rejection
+path, and both forms of `GenerationUpdate`. It exercises both sides of
+each correlated method on FM and FMM links. The links add their own source
+and correlation headers. No native FM, RA or Federation process runs here.
+
 ## Separate actual-native helper evidence
 
 The helper producer is **not part of, and does not change**, the 116-case,

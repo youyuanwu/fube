@@ -400,7 +400,26 @@ pub(super) fn discard(
     let action = Properties::from_headers(headers)
         .map_err(CodecError::invalid_payload)?
         .action;
-    contract::check_body(&action, src)
+    if action != GENERATION_UPDATE.action {
+        return contract::check_body(&action, src);
+    }
+    // RebuildContext sends an epoch only from FM. Preserve body-first errors.
+    let empty = src.is_empty();
+    if !empty {
+        contract::check_body(&action, src)?;
+    }
+    match (
+        empty,
+        super::operations::generation(headers)?.for_fm_replica,
+    ) {
+        (true, false) => Err(CodecError::invalid_payload(
+            "FM GenerationUpdate requires an epoch",
+        )),
+        (false, true) => Err(CodecError::invalid_payload(Error::Protocol(
+            "FMM generation control is not supported",
+        ))),
+        _ => Ok(()),
+    }
 }
 
 #[cfg(test)]

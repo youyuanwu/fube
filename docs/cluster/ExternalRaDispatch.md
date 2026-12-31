@@ -831,12 +831,14 @@ the shared action. Keep source, binding and generation available to
 admission. Neither a decoded variant nor an action named `Reply` grants
 authority to answer a correlated call.
 
-**R9b:** Cross-test generated clients against existing receivers and vice
-versa, plus the independent [native codec fixtures](../../tests/ra_protocol/README.md).
-Reject duplicate rows, wrong roles, malformed bodies, invalid headers and
-stale correlations. Migrate configured links first, including their
-[session allowlists](../../crates/libs/fube-node/src/control/wire/session.rs#L476).
-Keep any raw compatibility wrapper on the same dispatch path.
+**R9b complete for configured links.** The
+[native fixture gate](../../tests/ra_protocol/README.md#configured-node-wire-qualification-r9b)
+exercises every configured one-way route and both sides of all three
+correlated methods. It supplements the independent factory, malformed
+input and role tests. The raw decoder now distinguishes the empty FMM
+`GenerationUpdate` from FM's required epoch body. A cancelled LFUM
+caller's late reply cannot complete a newer upload on the same link.
+These are wire and correlation checks, not FM takeover evidence.
 
 ### R9c-d. Independent progress and route authority
 
