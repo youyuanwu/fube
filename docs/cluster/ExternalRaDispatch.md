@@ -1095,7 +1095,21 @@ is required. Keep B-C live and A.1 absent throughout recovery.
 After Secondary loss, the unchanged Primary's RAP can use the first build
 request to [clean up the retired remote](../../crates/libs/fube-runtime/src/remote_replicas.rs)
 without a build reply. Retry the **same** `AddReplica` from the FM ledger,
-not a new allocation. Require one actual copy and a separate configuration
+not a new allocation. An exact retry while the volatile build is pending
+preserves the original applied FM admission. After Ready, the replay
+command must still supply its own applied ticket and matching new result.
+
+The process cases lose the FM route a second time under both the promoted
+and unchanged Primary. Interrupt either the unsent `AddReplicaReply` or
+the replacement's `ActivateReply`. B and C now negotiate their second
+successor while A.2 negotiates its first. Finish old-generation peer work
+before any update and reconcile all three inventories. For build, require
+the two voters to agree and compare the Primary's Ready Idle with A.2's
+InBuild self-report. For admission, require all three active views to
+agree. Reject the prior FM binding and A.1's exit proof. Only strict
+all-peers-live replay applies to this round.
+
+Require one actual copy and a separate configuration
 before transferring Primary to A.2. Read the three committed writes there
 and commit a fourth. The [embedded cases](../../crates/tools/fube-cluster/src/node/report_tests/controlled/logical.rs)
 also exercise reported loss, partial startup and link rebinding. This is

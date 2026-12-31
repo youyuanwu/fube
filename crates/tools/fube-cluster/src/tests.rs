@@ -7160,8 +7160,15 @@ async fn logical_node_rejects_rebound_survivor_before_retry() {
 }
 
 #[tokio::test]
-async fn logical_node_recovers_after_process_exit() {
-    for loss in [Loss::PrimaryExit, Loss::SecondaryExit, Loss::Promotion, Loss::Admission] {
+async fn logical_node_recovers_after_process_exit_and_again_during_replacement_activation() {
+    for loss in [Loss::PrimaryExit, Loss::SecondaryExit] {
+        logical_process(loss).await;
+    }
+}
+
+#[tokio::test]
+async fn logical_node_recovers_after_process_exit_and_again_with_unsent_replacement_build() {
+    for loss in [Loss::Promotion, Loss::Admission] {
         logical_process(loss).await;
     }
 }

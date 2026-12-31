@@ -2752,6 +2752,34 @@ impl Node {
             ),
         }
     }
+    // An exact retry during copy still belongs to the original FM admission.
+    // After Ready the retry must instead prove its own reply's ticket.
+    fn retries_pending_build(&self, request: &AddReplica) -> bool {
+        let Some((_, original)) = self.applied_intent else {
+            return false;
+        };
+        if request.service.persisted {
+            return false;
+        }
+        let snapshot = self.ra.snapshot(request.unit.id.guid.0);
+        let Some(idle) = snapshot
+            .committed
+            .as_ref()
+            .and_then(|state| state.remote_idle(&request.replica.node))
+        else {
+            return false;
+        };
+        !snapshot.fenced
+            && idle.fm_operation == Some(original)
+            && idle.fm_request.as_deref() == Some(request)
+            && idle.removal.is_none()
+            && !idle.ready
+            && idle
+                .build
+                .as_ref()
+                .is_some_and(|build| build.result.is_none())
+    }
+
     fn pending(&mut self) -> Result<()> {
         let Some(front) = self.pending.front() else {
             return Ok(());
@@ -2884,6 +2912,7 @@ impl Node {
                 if matches!(result, Ok(ra::Disposition::Applied)) {
                     let operation = front.ticket.as_ref().unwrap().id;
                     match &front.work {
+                        Work::AddReplica(request, ..) if self.retries_pending_build(request) => {}
                         Work::AddReplica(..)
                         | Work::Reconfigure(_, _, _, ra::ReconfigurationOrigin::Fm) => {
                             self.applied_intent = Some((front.id, operation));

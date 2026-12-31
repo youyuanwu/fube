@@ -377,6 +377,30 @@ async fn rebind_survivors(primary: &mut Participant, other: &mut Participant) ->
     reconnect_pair(primary, other).await
 }
 
+fn check_membership(inventory: &FailoverUnitInfo, stable: &Configuration) -> Result<()> {
+    if inventory.unit != stable.unit
+        || inventory.service != stable.service
+        || inventory.local_deleted
+        || inventory.replicas.0.len() != stable.replicas.0.len()
+        || !stable.replicas.0.iter().all(|member| {
+            inventory.replicas.0.iter().any(|info| {
+                let r = &info.description;
+                r.node == member.node
+                    && r.id == member.id
+                    && r.instance == member.instance
+                    && r.current_role == member.current_role
+                    && r.up
+                    && r.state == NativeReplicaState::Ready
+            })
+        })
+    {
+        return Err(format!(
+            "inventory disagrees with completed membership: {inventory:?}"
+        ));
+    }
+    Ok(())
+}
+
 async fn recover(
     primary: &mut Participant,
     other: &mut Participant,
@@ -489,7 +513,6 @@ async fn recover(
     {
         return Err(format!("unexpected result before negotiation: {before:?}"));
     }
-    let held = &before[0];
     let (leader, follower) = if reverse {
         let follower = other.inventory().await?;
         (primary.inventory().await?, follower)
@@ -535,33 +558,28 @@ async fn recover(
             .configuration
             .as_ref()
             .ok_or("missing stable configuration")?;
-        for inventory in [
-            &leader,
+        assert_eq!(stable.replicas.0.len(), 2);
+        check_membership(&leader, stable)?;
+        check_membership(
             follower.as_ref().ok_or("missing survivor inventory")?,
-        ] {
-            if inventory.unit != stable.unit
-                || inventory.service != stable.service
-                || inventory.local_deleted
-                || inventory.replicas.0.len() != 2
-                || !stable.replicas.0.iter().all(|member| {
-                    inventory.replicas.0.iter().any(|info| {
-                        let r = &info.description;
-                        r.node == member.node
-                            && r.id == member.id
-                            && r.instance == member.instance
-                            && r.current_role == member.current_role
-                            && r.up
-                            && r.state == NativeReplicaState::Ready
-                    })
-                })
-            {
-                return Err(format!(
-                    "inventory disagrees with completed membership: {inventory:?}"
-                ));
-            }
-        }
+            stable,
+        )?;
     }
     other.owner.activate_fm(other.fm_id)?;
+    replay(primary, other, loss, exited, &before, retry).await
+}
+
+async fn replay(
+    primary: &mut Participant,
+    other: &mut Participant,
+    loss: Loss,
+    exited: Option<&(BindingId, Placement)>,
+    before: &[PendingAction],
+    retry: impl FnOnce(&GenerationHeader, &ControlledNode) -> Result<furpc::Message>,
+) -> Result<()> {
+    let [held] = before else {
+        return Err("expected exactly one held result".into());
+    };
     if let Some(&(closed, ref old)) = exited {
         let owner = &mut primary.owner;
         assert!(owner.authorize_replay(primary.fm_id, held.id).is_err());
@@ -647,7 +665,7 @@ async fn recover(
         }
     }
     if offers.len() != 1
-        || offers[0].kind != kind
+        || offers[0].kind != held.kind
         || offers[0].scope != held.scope
         || offers[0].id <= held.id
     {

@@ -254,13 +254,10 @@ async fn exercise(
     primary
         .input(do_reconfiguration_message(&intent, &generation).map_err(err)?)
         .await?;
-    recover(
-        primary,
-        voter,
-        loss,
-        Some(&(closed, placement)),
-        |header, _| do_reconfiguration_message(&intent, header).map_err(err),
-    )
+    let exited = (closed, placement);
+    recover(primary, voter, loss, Some(&exited), |header, _| {
+        do_reconfiguration_message(&intent, header).map_err(err)
+    })
     .await?;
     if loss == Loss::SurvivorBeforeRetry {
         assert!(ledger.prepare_node_restart(lost).is_err());
@@ -287,7 +284,18 @@ async fn exercise(
     {
         return Err("lost committed state or repeated a survivor role change".into());
     }
-    Box::pin(replace(ledger, lost, primary, voter)).await
+    let second = match loss {
+        Loss::PrimaryExit | Loss::SecondaryExit => RepairLoss::Activation(exited),
+        Loss::Promotion | Loss::Admission => RepairLoss::Build(exited),
+        _ => RepairLoss::None,
+    };
+    Box::pin(replace(ledger, lost, primary, voter, second)).await
+}
+
+enum RepairLoss {
+    None,
+    Build((BindingId, Placement)),
+    Activation((BindingId, Placement)),
 }
 
 async fn replace(
@@ -295,6 +303,7 @@ async fn replace(
     lost: usize,
     primary: &mut Participant,
     voter: &mut Participant,
+    second: RepairLoss,
 ) -> Result<()> {
     let predecessor = ledger.placements[lost].observed_body()?;
     let old = predecessor.replica.node.clone();
@@ -326,9 +335,9 @@ async fn replace(
         peer.incarnation = launch.incarnation;
     }
     let (source, target) = peer_links(&primary.launch, &launch).await?;
-    let (second, extra) = peer_links(&voter.launch, &launch).await?;
+    let (voter_link, extra) = peer_links(&voter.launch, &launch).await?;
     primary.bind_extra(source)?;
-    voter.bind_extra(second)?;
+    voter.bind_extra(voter_link)?;
     // Even on the new Channel with a current generation, A.1's reply
     // cannot be admitted as evidence about A.2.
     let stale = CreateReplicaReply {
@@ -350,7 +359,7 @@ async fn replace(
     let mut fresh = Participant::attach_logical(&launch, target, true).await?;
     let result = async {
         fresh.bind_extra(extra)?;
-        rebuild(ledger, primary, voter, &mut fresh).await
+        rebuild(ledger, primary, voter, &mut fresh, second).await
     }
     .await;
     result.and(fresh.shutdown().await)
@@ -361,6 +370,7 @@ async fn rebuild(
     primary: &mut Participant,
     voter: &mut Participant,
     fresh: &mut Participant,
+    second: RepairLoss,
 ) -> Result<()> {
     let launch = fresh.launch.clone();
     let lost = usize::from(launch.placement - 1);
@@ -378,14 +388,21 @@ async fn rebuild(
     primary
         .input(add_replica_message(&build, &launch.generation).map_err(err)?)
         .await?;
+    let mut tick = Instant::now();
+    let build_held = |p: &Participant| {
+        p.owner
+            .control()
+            .offers()
+            .iter()
+            .any(|a| a.kind == ActionKind::AddReplicaReply)
+    };
     if leader == 0 {
         // The unchanged Primary's first RAP request cleans the retired
         // remote. Only a later exact FM retry starts the replacement copy.
-        let mut tick = Instant::now();
         for _ in 0..4 {
             let retry_at = Instant::now() + Duration::from_millis(100);
             drive_group(&mut [primary, voter, fresh], |hosts| {
-                !hosts[0].traffic.idle_adds.is_empty()
+                build_held(hosts[0])
                     || (Instant::now() >= retry_at
                         && hosts[0]
                             .owner
@@ -399,7 +416,7 @@ async fn rebuild(
                             }))
             })
             .await?;
-            if !primary.traffic.idle_adds.is_empty() {
+            if build_held(primary) {
                 break;
             }
             tick += Duration::from_secs(11);
@@ -411,6 +428,25 @@ async fn rebuild(
                 .input(add_replica_message(&retry, &launch.generation).map_err(err)?)
                 .await?;
         }
+    }
+    if let RepairLoss::Build(ref exited) = second {
+        drive_group(&mut [primary, voter, fresh], |hosts| build_held(hosts[0])).await?;
+        let before = Box::pin(reconcile_repair(
+            primary,
+            voter,
+            fresh,
+            exited,
+            ActionKind::AddReplicaReply,
+        ))
+        .await?;
+        let retry = ledger
+            .idle_retry(leader, tick + Duration::from_secs(11))
+            .ok_or("missing retained build intent")?;
+        assert_eq!(retry, build);
+        replay(primary, voter, Loss::Unsent, None, &before, |header, _| {
+            add_replica_message(&retry, header).map_err(err)
+        })
+        .await?;
     }
     drive_group(&mut [primary, voter, fresh], |hosts| {
         !hosts[0].traffic.idle_adds.is_empty()
@@ -440,8 +476,14 @@ async fn rebuild(
         .start_repair_configuration(Instant::now())?
         .ok_or("FM refused repair admission")?;
     primary
-        .input(do_reconfiguration_message(&admission, &launch.generation).map_err(err)?)
+        .input(do_reconfiguration_message(&admission, &primary.launch.generation).map_err(err)?)
         .await?;
+    if let RepairLoss::Activation(ref exited) = second {
+        Box::pin(recover_activation(
+            ledger, primary, voter, fresh, exited, &admission,
+        ))
+        .await?;
+    }
     drive_group(&mut [primary, voter, fresh], |hosts| {
         hosts[0].traffic.configuration.is_some()
     })
@@ -462,7 +504,7 @@ async fn rebuild(
     }
     let transfer = ledger.request_primary_transfer_to(lost, Instant::now())?;
     primary
-        .input(do_reconfiguration_message(&transfer, &launch.generation).map_err(err)?)
+        .input(do_reconfiguration_message(&transfer, &primary.launch.generation).map_err(err)?)
         .await?;
     drive_group(&mut [primary, voter, fresh], |hosts| {
         hosts[2].traffic.configuration.is_some()
@@ -484,6 +526,165 @@ async fn rebuild(
         return Err("replacement lost acknowledged data".into());
     }
     Ok(())
+}
+
+async fn recover_activation(
+    ledger: &mut Ledger,
+    primary: &mut Participant,
+    voter: &mut Participant,
+    fresh: &mut Participant,
+    exited: &(BindingId, Placement),
+    admission: &DoReconfiguration,
+) -> Result<()> {
+    drive_group(&mut [primary, voter, fresh], |hosts| {
+        hosts[2]
+            .owner
+            .control()
+            .offers()
+            .iter()
+            .any(|a| a.kind == ActionKind::ActivateReply)
+    })
+    .await?;
+    let state = primary
+        .owner
+        .control()
+        .snapshot()
+        .committed
+        .ok_or("missing repair Primary")?;
+    if primary.owner.inventory_ready()
+        || !state.reconfiguration.as_ref().is_some_and(|c| {
+            c.stage == ra::ConfigurationStage::Activate && c.request == admission.configuration
+        })
+    {
+        return Err("expected pending replacement activation".into());
+    }
+    let before = reconcile_repair(
+        primary,
+        voter,
+        fresh,
+        exited,
+        ActionKind::DoReconfigurationReply,
+    )
+    .await?;
+    let retry = ledger
+        .configuration_retry(Instant::now() + Duration::from_secs(11))
+        .ok_or("missing exact repair retry")?;
+    assert_eq!(&retry, admission);
+    replay(
+        primary,
+        voter,
+        Loss::Admission,
+        None,
+        &before,
+        |header, _| do_reconfiguration_message(&retry, header).map_err(err),
+    )
+    .await
+}
+
+async fn reconcile_repair(
+    primary: &mut Participant,
+    voter: &mut Participant,
+    fresh: &mut Participant,
+    (closed, old): &(BindingId, Placement),
+    kind: ActionKind,
+) -> Result<Vec<PendingAction>> {
+    let prior = primary.launch.generation.number.clone();
+    let previous_fm = primary.fm_id;
+    // A.2 joined on the first successor; B and C have already handed over once.
+    fresh.reconnect().await?;
+    primary.reconnect().await?;
+    voter.reconnect().await?;
+    drive_group(&mut [primary, voter, fresh], |hosts| {
+        hosts.iter().all(|h| h.owner.inventory_ready())
+            && hosts[0]
+                .owner
+                .control()
+                .pending_fm_replies()
+                .next()
+                .is_some()
+    })
+    .await?;
+    let state = primary
+        .owner
+        .control()
+        .snapshot()
+        .committed
+        .ok_or("missing completed repair")?;
+    let stable = state
+        .configuration
+        .as_ref()
+        .ok_or("missing completed membership")?;
+    let before = primary.owner.pending().actions;
+    let [held] = before.as_slice() else {
+        return Err("expected a single held repair result".into());
+    };
+    if stable.replicas.0.len() != 3
+        || held.kind != kind
+        || !primary.owner.control().offers().is_empty()
+    {
+        return Err("replacement did not finish on the original generation".into());
+    }
+    let successor = primary.launch.generation.clone();
+    for host in [&*primary, &*voter, &*fresh] {
+        let generation = host.owner.control().generation_state();
+        if generation.receive != prior
+            || generation.send != prior
+            || host.launch.generation != successor
+            || host.launch.fm != primary.launch.fm
+        {
+            return Err("mixed replacement recovery rounds".into());
+        }
+    }
+    let idle = fresh
+        .inventory()
+        .await?
+        .ok_or("missing replacement inventory")?;
+    let secondary = voter.inventory().await?.ok_or("missing voter inventory")?;
+    let leader = primary
+        .inventory()
+        .await?
+        .ok_or("missing Primary inventory")?;
+    assert!(
+        leader.report_from_primary && !secondary.report_from_primary && !idle.report_from_primary
+    );
+    check_membership(&leader, stable)?;
+    if kind == ActionKind::AddReplicaReply {
+        let mut voters = stable.clone();
+        voters.replicas.0.retain(|r| r.node != fresh.launch.node);
+        check_membership(&secondary, &voters)?;
+        let mut opened = stable
+            .replicas
+            .0
+            .iter()
+            .find(|r| r.node == fresh.launch.node)
+            .unwrap()
+            .clone();
+        assert_eq!(opened.current_role, NativeReplicaRole::Idle);
+        opened.state = NativeReplicaState::InBuild;
+        opened.first_lsn = -1;
+        opened.last_lsn = -1;
+        assert!(!idle.local_deleted);
+        assert_eq!(idle.unit, stable.unit);
+        assert_eq!(idle.service, stable.service);
+        assert_eq!(idle.replicas.0.len(), 1);
+        assert_eq!(idle.replicas.0[0].description, opened);
+    } else {
+        check_membership(&secondary, stable)?;
+        check_membership(&idle, stable)?;
+    }
+    voter.owner.activate_fm(voter.fm_id)?;
+    fresh.owner.activate_fm(fresh.fm_id)?;
+    assert!(primary
+        .owner
+        .authorize_replay(previous_fm, held.id)
+        .is_err());
+    assert!(primary
+        .owner
+        .authorize_replay_after_peer_exit(primary.fm_id, held.id, *closed, old)
+        .is_err());
+    assert!(primary.owner.activate_fm(primary.fm_id).is_err());
+    assert_eq!(primary.owner.pending().actions, before);
+    Ok(before)
 }
 
 pub(crate) async fn run(launches: &[Launch; 3], executable: &Path, loss: Loss) -> Result<()> {
