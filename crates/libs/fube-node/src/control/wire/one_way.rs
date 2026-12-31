@@ -9,7 +9,9 @@ use super::{
     session::OneWaySlot,
     Headers, Link, Message, Properties, Result, Role, LIMIT,
 };
-use fube_ra::protocol::{FailoverUnitReply, GenerationHeader, GenerationUpdate};
+use fube_ra::protocol::{
+    FailoverUnitReply, GenerationHeader, GenerationUpdate, NodeInstance, RA_ACTOR,
+};
 use furpc::{
     header, ActorId, CodecError, DecodeBuf, Decoder, Error, FubstEncoder, HeaderRecord,
     OneWayClient, PeerSendService, Request,
@@ -113,6 +115,35 @@ impl Sender {
 
     pub fn submitted(&mut self) -> bool {
         self.client.get_mut().called
+    }
+
+    pub(super) async fn send_peer<T: Serialize + Sync>(
+        &mut self,
+        target: &NodeInstance,
+        body: &T,
+        route: contract::Route,
+        generation: &GenerationHeader,
+    ) -> Result<()> {
+        // DoReconfiguration is valid on both FM and peer links. The action
+        // alone cannot establish that this is a peer swap continuation.
+        self.client.get_mut().called = false;
+        if self.link.session.role() != Role::Peer
+            || self.link.kind != super::LinkKind::Peer
+            || self.link.remote() != target
+            || generation.for_fm_replica
+        {
+            return Err(
+                "peer send requires the original peer binding and generation domain".into(),
+            );
+        }
+        self.send(request(
+            body,
+            route.action,
+            RA_ACTOR,
+            route.high_priority,
+            Some(generation),
+        )?)
+        .await
     }
 
     pub(super) async fn send<T: Serialize + Send>(&mut self, request: Request<T>) -> Result<()> {
@@ -239,10 +270,6 @@ fn node(headers: &Headers, src: &mut DecodeBuf<'_>) -> std::result::Result<Call,
             peer_intake::Payload::decode_parts(headers, src, GENERATION_UPDATE.action)
                 .map(Call::GenerationUpdate)
         }
-        "ChangeConfigurationReply" => {
-            peer_intake::Payload::decode_parts(headers, src, "ChangeConfigurationReply")
-                .map(Call::Deprecated)
-        }
         _ => contract::node_call(&action, headers, src),
     }
 }
@@ -363,33 +390,21 @@ pub(super) fn discard(
     headers: &Headers,
     src: &mut DecodeBuf<'_>,
 ) -> std::result::Result<(), CodecError> {
-    use fube_ra::protocol::*;
     let action = Properties::from_headers(headers)
         .map_err(CodecError::invalid_payload)?
         .action;
     if let Some(result) = super::contract::check_command(&action, src)
         .or_else(|| super::contract::check_report(&action, src))
+        .or_else(|| super::contract::check_peer(&action, src))
         .or_else(|| super::contract::check_exchange(&action, src))
     {
         return result;
     }
-    macro_rules! body {
-        ($ty:ty) => {
-            decode_body::<$ty>(src, 4 * LIMIT).map(drop)
-        };
-    }
     match action.as_str() {
-        "GetLSN" => body!(GetLsn),
-        "GetLSNReply" => body!(GetLsnReply),
-        "CreateReplicaReply" => body!(AddInstanceReply),
-        "ChangeConfigurationReply" => body!(FailoverUnitReply),
-        "Activate" => body!(Activate),
-        "ActivateReply" => body!(ActivateReply),
-        "Deactivate" => body!(Deactivate),
-        "DeactivateReply" => body!(DeactivateReply),
-        action if action == GENERATION_UPDATE.action => body!(GenerationUpdate),
+        action if action == GENERATION_UPDATE.action => {
+            decode_body::<GenerationUpdate>(src, 4 * LIMIT).map(drop)
+        }
         action if action == SERVICE_BUSY.action && src.is_empty() => Ok(()),
-        "CreateReplica" => body!(CreateReplica),
         _ => Err(CodecError::invalid_payload(
             "unsupported native action retained at boundary",
         )),

@@ -1,76 +1,17 @@
 //! Budgeted peer bodies; placement admission still precedes factory adaptation.
+pub(in crate::control) use super::contract::PeerIncoming as Incoming;
 use super::{
-    bootstrap::unique, decode, err, one_way, Headers, Properties, Result, GENERATION_HEADER,
-    RA_ACTOR,
+    bootstrap::unique, decode, err, one_way, Headers, Result, GENERATION_HEADER, RA_ACTOR,
 };
-use fube_ra::protocol::{
-    Activate, ActivateReply, CreateReplica, CreateReplicaReply, Deactivate, DeactivateReply,
-    DoReconfiguration, GenerationHeader, GenerationUpdate, GetLsn, GetLsnReply,
-};
-use furpc::{header, CodecError, DecodeBuf, Decoder, Error, HeaderId, Message};
+use fube_ra::protocol::{GenerationHeader, GenerationUpdate};
+use furpc::{header, CodecError, DecodeBuf, Decoder, Error, HeaderId};
 use serde::{de::DeserializeOwned, Deserialize};
-
-#[derive(Clone)]
-pub(in crate::control) enum Incoming {
-    DoReconfiguration(Payload<DoReconfiguration>),
-    GetLsn(Payload<GetLsn>),
-    GetLsnReply(Payload<GetLsnReply>),
-    Deactivate(Payload<Deactivate>),
-    DeactivateReply(Payload<DeactivateReply>),
-    Activate(Payload<Activate>),
-    ActivateReply(Payload<ActivateReply>),
-    CreateReplica(Payload<CreateReplica>),
-    CreateReplicaReply(Payload<CreateReplicaReply>),
-    Unsupported,
-}
 
 #[derive(Clone)]
 pub(in crate::control) struct Payload<T> {
     headers: Headers,
     action: &'static str,
     body: T,
-}
-
-impl Incoming {
-    pub(in crate::control) fn decode(message: &Message) -> Result<(String, Self)> {
-        one_way::decode_message(message, Self::decode_parts)
-    }
-
-    pub(super) fn decode_parts(
-        headers: &Headers,
-        src: &mut DecodeBuf<'_>,
-    ) -> std::result::Result<(String, Self), CodecError> {
-        let action = Properties::from_headers(headers)
-            .map_err(CodecError::invalid_payload)?
-            .action;
-        let incoming = match action.as_str() {
-            "DoReconfiguration" => {
-                Self::DoReconfiguration(Payload::decode_parts(headers, src, "DoReconfiguration")?)
-            }
-            "GetLSN" => Self::GetLsn(Payload::decode_parts(headers, src, "GetLSN")?),
-            "GetLSNReply" => Self::GetLsnReply(Payload::decode_parts(headers, src, "GetLSNReply")?),
-            "Deactivate" => Self::Deactivate(Payload::decode_parts(headers, src, "Deactivate")?),
-            "DeactivateReply" => {
-                Self::DeactivateReply(Payload::decode_parts(headers, src, "DeactivateReply")?)
-            }
-            "Activate" => Self::Activate(Payload::decode_parts(headers, src, "Activate")?),
-            "ActivateReply" => {
-                Self::ActivateReply(Payload::decode_parts(headers, src, "ActivateReply")?)
-            }
-            "CreateReplica" => {
-                Self::CreateReplica(Payload::decode_parts(headers, src, "CreateReplica")?)
-            }
-            "CreateReplicaReply" => {
-                Self::CreateReplicaReply(Payload::decode_parts(headers, src, "CreateReplicaReply")?)
-            }
-            _ => {
-                // Preserve foreign/unknown action failures at their original admission points.
-                one_way::discard(headers, src)?;
-                Self::Unsupported
-            }
-        };
-        Ok((action, incoming))
-    }
 }
 
 #[derive(Deserialize)]
@@ -140,7 +81,7 @@ mod tests {
     use super::*;
     use fube_ra::protocol::*;
     use fubst::serde::ObjectArray;
-    use furpc::Body;
+    use furpc::{Body, Message};
 
     fn generation() -> GenerationHeader {
         GenerationHeader {

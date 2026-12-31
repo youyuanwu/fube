@@ -507,8 +507,11 @@ impl Ingress {
             .ok_or("unbound peer ingress")?;
         if stopping
             && !matches!(
-                action,
-                "CreateReplicaReply" | "GetLSNReply" | "DeactivateReply" | "ActivateReply"
+                incoming,
+                wire::PeerIncoming::CreateReplicaReply(_)
+                    | wire::PeerIncoming::GetLsnReply(_)
+                    | wire::PeerIncoming::DeactivateReply(_)
+                    | wire::PeerIncoming::ActivateReply(_)
             )
         {
             return Err("new peer lifecycle intent is not admitted during shutdown".into());
@@ -594,7 +597,9 @@ impl Ingress {
         match result {
             Ok(id) => Ok(Some(id)),
             Err(Error::Capacity) => Ok(None),
-            Err(Error::Busy) if action == "CreateReplica" => Ok(None),
+            Err(Error::Busy) if matches!(incoming, wire::PeerIncoming::CreateReplica(_)) => {
+                Ok(None)
+            }
             Err(error) => Err(format!("{action}: {}", err(error))),
         }
     }

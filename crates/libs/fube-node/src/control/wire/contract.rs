@@ -1,12 +1,13 @@
-//! Configured FM/RA operations. Direction fixes the actor and generation policy:
-//! commands carry the FM's generation; one-way reports do not inherit it.
+//! Configured FM/RA and peer operations. FM commands carry the FM's generation,
+//! peer messages use the RA's send generation, and one-way FM reports carry neither.
 use super::{
     one_way,
     operations::{self, Operation},
     peer_intake::Payload,
-    FmClient, FmPayload, FmReport, Headers, ManagerReport, NodeRequest, Properties, Result, Role,
+    FmClient, FmPayload, FmReport, Headers, ManagerReport, NodeRequest, PeerClient, Properties,
+    Result, Role,
 };
-use fube_ra::entity::Upgrade;
+use fube_ra::entity::{Effect, Upgrade};
 use fube_ra::protocol::*;
 use furpc::{CodecError, DecodeBuf, Decoder};
 
@@ -78,26 +79,19 @@ macro_rules! node_request {
     };
 }
 
-macro_rules! commands {
-    ($($action:ident($body:ty) => $method:ident, $priority:literal, $managers:ident $(, $check:ident)?;)*
-     @operations
-     $($op:ident($input:ty) => $send:ident, $high:literal, $wrap:expr;)*) => {
-        body_check!(check_command, $($action($body);)* $($op($input);)*);
-        const COMMANDS: &[Route] = &[
-            $(Route::one_way(stringify!($action), $priority, $managers),)*
-            $(Route::one_way(stringify!($op), $high, FmOnly),)*
-        ];
-
-        $(node_request!($action, $body, $method, $priority $(, $check)?);)*
-        $(node_request!($op, $input, $send, $high);)*
-
+macro_rules! payload_intake {
+    ($name:ident, $($action:ident => $variant:ident($body:ty);)*) => {
         #[derive(Clone)]
-        pub(in crate::control) enum Incoming {
-            $($action(Payload<$body>),)*
+        pub(in crate::control) enum $name {
+            $($variant(Payload<$body>),)*
             Unsupported,
         }
 
-        impl Incoming {
+        impl $name {
+            pub(in crate::control) fn decode(message: &furpc::Message) -> Result<(String, Self)> {
+                one_way::decode_message(message, Self::decode_parts)
+            }
+
             pub(super) fn decode_parts(
                 headers: &Headers,
                 src: &mut DecodeBuf<'_>,
@@ -114,7 +108,7 @@ macro_rules! commands {
                 src: &mut DecodeBuf<'_>,
             ) -> std::result::Result<Self, CodecError> {
                 Ok(match action {
-                    $(stringify!($action) => Self::$action(
+                    $(stringify!($action) => Self::$variant(
                         Payload::decode_parts(headers, src, stringify!($action))?
                     ),)*
                     _ => {
@@ -125,6 +119,27 @@ macro_rules! commands {
                 })
             }
         }
+    };
+}
+
+macro_rules! commands {
+    ($($action:ident($body:ty) => $method:ident, $priority:literal, $managers:ident $(, $check:ident)?;)*
+     @operations
+     $($op:ident($input:ty) => $send:ident, $high:literal, $wrap:expr;)*
+     @deprecated
+     $deprecated:ident($reply:ty) => $encode:ident, $urgent:literal;) => {
+        body_check!(check_command, $($action($body);)* $($op($input);)* $deprecated($reply););
+        pub(super) const DEPRECATED_REPLY: Route = Route::one_way(stringify!($deprecated), $urgent, FmOnly);
+        const COMMANDS: &[Route] = &[
+            $(Route::one_way(stringify!($action), $priority, $managers),)*
+            $(Route::one_way(stringify!($op), $high, FmOnly),)*
+            DEPRECATED_REPLY,
+        ];
+
+        $(node_request!($action, $body, $method, $priority $(, $check)?);)*
+        $(node_request!($op, $input, $send, $high);)*
+        node_request!($deprecated, $reply, $encode, $urgent);
+        payload_intake!(Incoming, $($action => $action($body);)*);
 
         // Manager operations validate generation before body decode. Ordinary
         // entity commands defer factory checks until after placement admission.
@@ -140,6 +155,9 @@ macro_rules! commands {
                     let wrap = $wrap;
                     wrap(body, header)
                 },)*
+                stringify!($deprecated) => return Payload::<$reply>::decode_parts(
+                    headers, src, DEPRECATED_REPLY.action,
+                ).map(one_way::Call::Deprecated),
                 _ => return Incoming::decode_action(action, headers, src).map(one_way::Call::Fm),
             };
             Ok(one_way::Call::Operation(Box::new(operation)))
@@ -175,6 +193,9 @@ commands! {
         |body, header| Operation::Upgrade(Upgrade::Fabric(body), true, header);
     PartitionNotificationReply(ServiceTypeUpdateReply) => partition_notification_reply, false,
         Operation::Partition;
+
+    @deprecated
+    ChangeConfigurationReply(FailoverUnitReply) => change_configuration_reply, true;
 }
 
 // Keep the public FmReport shape, including the grouped lifecycle variants.
@@ -283,7 +304,6 @@ pub(super) const SERVICE_BUSY: Route = Route::one_way("ServiceBusy", true, Both)
 const NODE_ROUTES: &[Route] = &[
     Route::request(Method::GenerationProposal),
     GENERATION_UPDATE,
-    Route::one_way("ChangeConfigurationReply", true, FmOnly),
     SERVICE_BUSY,
 ];
 
@@ -292,17 +312,42 @@ const FM_ROUTES: &[Route] = &[
     Route::request(Method::LfumUpload),
 ];
 
-const PEER_ROUTES: &[Route] = &[
-    Route::peer("CreateReplica"),
-    Route::peer("CreateReplicaReply"),
-    Route::peer("Activate"),
-    Route::peer("ActivateReply"),
-    Route::peer("Deactivate"),
-    Route::peer("DeactivateReply"),
-    Route::peer("GetLSN"),
-    Route::peer("GetLSNReply"),
-    Route::peer("DoReconfiguration"),
-];
+macro_rules! peers {
+    ($($action:ident($body:ident) => $effect:ident;)*) => {
+        const PEER_ROUTES: &[Route] = &[$(Route::peer(stringify!($action)),)*];
+        body_check!(check_peer, $($action($body);)*);
+        payload_intake!(PeerIncoming, $($action => $body($body);)*);
+
+        impl PeerClient {
+            pub(in crate::control) async fn send(
+                &mut self,
+                effect: &Effect,
+                generation: &GenerationHeader,
+            ) -> Result<()> {
+                match effect {
+                    $(Effect::$effect { target, body } => {
+                        self.sender.send_peer::<$body>(
+                            target, body, Route::peer(stringify!($action)), generation,
+                        ).await
+                    },)*
+                    _ => Err("unsupported peer control effect".into()),
+                }
+            }
+        }
+    };
+}
+
+peers! {
+    CreateReplica(CreateReplica) => PeerCreateReplica;
+    CreateReplicaReply(CreateReplicaReply) => PeerCreateReplicaReply;
+    Activate(Activate) => PeerActivate;
+    ActivateReply(ActivateReply) => PeerActivateReply;
+    Deactivate(Deactivate) => PeerDeactivate;
+    DeactivateReply(DeactivateReply) => PeerDeactivateReply;
+    GetLSN(GetLsn) => PeerGetLsn;
+    GetLSNReply(GetLsnReply) => PeerGetLsnReply;
+    DoReconfiguration(DoReconfiguration) => PeerContinueSwap;
+}
 
 impl Role {
     pub(super) fn counterpart(self) -> Self {
@@ -353,17 +398,27 @@ mod tests {
     use std::collections::HashSet;
 
     #[test]
-    fn configured_routes_are_unique_native_boundary_actions_for_the_receiver() {
-        let registry: HashSet<_> =
-            include_str!("../../../../../../docs/cluster/NativeRaRegistry.csv")
-                .lines()
-                .filter_map(|line| {
-                    let mut fields = line.splitn(6, ',');
-                    let action = fields.nth(1)?;
-                    let actor = fields.nth(1)?;
-                    (fields.next()? == "true").then_some((action, actor))
-                })
-                .collect();
+    fn configured_routes_cover_the_selected_boundary_and_deprecated_rejection() {
+        let mut expected = HashSet::new();
+        for line in include_str!("../../../../../../docs/cluster/NativeRaRegistry.csv")
+            .lines()
+            .skip(1)
+        {
+            let fields: Vec<_> = line.splitn(11, ',').collect();
+            let (action, actor, class) = (fields[1], fields[3], fields[5]);
+            if fields[4] != "true"
+                || !(fields[10].contains("selected") || class == "explicitly-deprecated")
+            {
+                continue;
+            }
+            if !class.starts_with("peer-") {
+                expected.insert((action, actor, false));
+            }
+            if class.starts_with("peer-") || class == "dual-direction-reconfiguration" {
+                expected.insert((action, actor, true));
+            }
+        }
+        let mut actual = HashSet::new();
         for role in [Role::Node, Role::Fm, Role::NodeToFmm, Role::Fmm, Role::Peer] {
             let mut seen = HashSet::new();
             for route in role.routes() {
@@ -374,11 +429,7 @@ mod tests {
                     RA_ACTOR => "RA",
                     _ => unreachable!(),
                 };
-                assert!(
-                    registry.contains(&(route.action, actor)),
-                    "missing native {actor} route for {}",
-                    route.action
-                );
+                actual.insert((route.action, actor, role == Role::Peer));
                 if let Some(method) = route.request {
                     let (actor, action) = method.reply();
                     let receiver = match actor {
@@ -387,14 +438,12 @@ mod tests {
                         RS_ACTOR => "RS",
                         _ => panic!("unexpected correlated reply actor for {action}"),
                     };
-                    assert!(
-                        registry.contains(&(action, receiver)),
-                        "missing native {receiver} reply for {action}"
-                    );
+                    actual.insert((action, receiver, false));
                     assert!(!role.counterpart().routes().any(|r| r.action == action));
                 }
             }
         }
+        assert_eq!(actual, expected);
     }
 
     #[test]

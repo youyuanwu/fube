@@ -151,6 +151,10 @@ impl Incoming {
         self.route.action == super::contract::GENERATION_UPDATE.action
     }
 
+    pub(in crate::control) fn is_deprecated_reply(&self) -> bool {
+        self.route.action == super::contract::DEPRECATED_REPLY.action
+    }
+
     pub fn action(&self) -> super::Result<String> {
         match &self.prepared {
             Some(prepared) => Ok(prepared.action.clone()),

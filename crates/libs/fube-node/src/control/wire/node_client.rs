@@ -46,15 +46,6 @@ impl<T: Clone> NodeRequest<T> {
     }
 }
 
-impl NodeRequest<FailoverUnitReply> {
-    pub fn change_configuration_reply(
-        body: &FailoverUnitReply,
-        generation: &GenerationHeader,
-    ) -> Result<Self> {
-        Self::new(body, "ChangeConfigurationReply", true, generation)
-    }
-}
-
 impl NodeRequest<ReplicaUp> {
     pub(super) fn check_replica_owner(
         body: &ReplicaUp,

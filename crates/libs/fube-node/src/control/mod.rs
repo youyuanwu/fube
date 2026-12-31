@@ -353,7 +353,7 @@ fn reject_deprecated(
     incoming: &wire::Incoming,
     rejected: &mut Option<FailoverUnitReply>,
 ) -> Result<bool> {
-    if incoming.action()? != "ChangeConfigurationReply" {
+    if !incoming.is_deprecated_reply() {
         return Ok(false);
     }
     let wire::OneWayCall::Deprecated(payload) = &incoming.prepared()?.call else {

@@ -772,11 +772,10 @@ durability across Node loss nor exactly-once network delivery.
 
 ### R9a-b. Typed operations on configured links
 
-**Implemented on configured links:** the [wire contract](../../crates/libs/fube-node/src/control/wire/contract.rs)
+**R9a complete for configured links:** the [wire contract](../../crates/libs/fube-node/src/control/wire/contract.rs)
 generates request constructors and intake for 20 FM commands, plus typed
 sends and `FmReport` or `ManagerReport` decoding for 24 one-way results
-and reports.
-The same rows drive bounded raw body checks. All configured roles share
+and reports. The same rows drive bounded raw body checks. All configured roles share
 route definitions between router registration and envelope validation,
 including the narrower FMM allowlists. Existing `NodeRequest` constructors
 and `FmReport` variants are unchanged.
@@ -798,15 +797,20 @@ and `is_generation_update()` identify the original admitted route, even
 if the raw message view changes. Neither grants reply authority. Only the
 original consuming slot can answer; the typed client checks the exact
 method, source and generation. `GenerationUpdate` remains one-way with
-an epoch body from FM and no body from FMM. Deprecated calls and peer
-codecs still use specialized bindings. This does not enable logical handover.
+an epoch body from FM and no body from FMM.
 
-**R9a:** Declare each supported operation once in Rust. Generate typed
-clients, distinct operation variants, receiver registration, dispatch and
-envelope checks from the same rows. Include direction, receiving actor,
-native action, body, priority, generation policy and invocation kind.
-Declare correlated reply metadata separately from independent results.
-For example, these ordinary-FM operations all use high priority:
+Nine peer rows bind each RA effect to its wire action, body and typed
+receiver. Peer sends require the original peer link, exact target
+`NodeInstance` and ordinary RA send generation, not the link's latest
+generation. `DoReconfiguration` has two directions: an FM command and a
+peer swap continuation. Identical bytes cannot authorize crossing links.
+Shutdown admits only typed peer replies. The deprecated
+`ChangeConfigurationReply` has a codec and rejection path, not a command
+handler. The registry check covers all 60 selected actions, both directions
+of `DoReconfiguration` and that single rejection. It does not prove native
+handler interoperability or enable logical handover.
+
+These ordinary-FM operations all use high priority:
 
 | Action | Receiver and body | Generation | Invocation |
 |---|---|---|---|
@@ -829,7 +833,7 @@ authority to answer a correlated call.
 versa, plus the independent [native codec fixtures](../../tests/ra_protocol/README.md).
 Reject duplicate rows, wrong roles, malformed bodies, invalid headers and
 stale correlations. Migrate configured links first, including their
-[session allowlists](../../crates/libs/fube-node/src/control/wire/session.rs#L472).
+[session allowlists](../../crates/libs/fube-node/src/control/wire/session.rs#L476).
 Keep any raw compatibility wrapper on the same dispatch path.
 
 ### R9c-d. Independent progress and route authority

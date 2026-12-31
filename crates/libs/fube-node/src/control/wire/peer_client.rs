@@ -2,11 +2,6 @@
 #[cfg(test)]
 use super::LIMIT;
 use super::{one_way, Link, Result};
-use fube_ra::{
-    entity::Effect,
-    protocol::{GenerationHeader, RA_ACTOR},
-};
-use serde::Serialize;
 
 pub(in crate::control) struct PeerClient {
     pub(in crate::control) sender: one_way::Sender,
@@ -18,55 +13,16 @@ impl PeerClient {
             sender: one_way::Sender::new(link)?,
         })
     }
-
-    pub(in crate::control) async fn send(
-        &mut self,
-        effect: &Effect,
-        generation: &GenerationHeader,
-    ) -> Result<()> {
-        match effect {
-            Effect::PeerCreateReplica { body, .. } => {
-                self.send_body(body, "CreateReplica", generation).await
-            }
-            Effect::PeerCreateReplicaReply { body, .. } => {
-                self.send_body(body, "CreateReplicaReply", generation).await
-            }
-            Effect::PeerActivate { body, .. } => self.send_body(body, "Activate", generation).await,
-            Effect::PeerActivateReply { body, .. } => {
-                self.send_body(body, "ActivateReply", generation).await
-            }
-            Effect::PeerDeactivate { body, .. } => {
-                self.send_body(body, "Deactivate", generation).await
-            }
-            Effect::PeerDeactivateReply { body, .. } => {
-                self.send_body(body, "DeactivateReply", generation).await
-            }
-            Effect::PeerContinueSwap { body, .. } => {
-                self.send_body(body, "DoReconfiguration", generation).await
-            }
-            Effect::PeerGetLsn { body, .. } => self.send_body(body, "GetLSN", generation).await,
-            Effect::PeerGetLsnReply { body, .. } => {
-                self.send_body(body, "GetLSNReply", generation).await
-            }
-            _ => Err("unsupported peer control effect".into()),
-        }
-    }
-
-    async fn send_body<T: Serialize + Sync>(
-        &mut self,
-        body: &T,
-        action: &str,
-        generation: &GenerationHeader,
-    ) -> Result<()> {
-        let request = one_way::request(body, action, RA_ACTOR, true, Some(generation))?;
-        self.sender.send(request).await
-    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::super::{deadline, decode, tests::links, GENERATION_HEADER};
+    use super::super::{
+        deadline, decode, tests::links, FmIncoming, NodeClient, NodeRequest, OneWayCall,
+        PeerIncoming, GENERATION_HEADER,
+    };
     use super::*;
+    use fube_ra::entity::Effect;
     use fube_ra::protocol::*;
     use fubst::serde::{to_vec, ObjectArray};
     use std::time::Duration;
@@ -267,6 +223,81 @@ mod tests {
             .await
             .unwrap_err()
             .contains("Closed"));
+        receiver.close().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn swap_continuation_and_fm_reconfiguration_share_bytes_but_not_authority() {
+        let (node, fm) = links(false).await;
+        let (peer, target) = links(true).await;
+        let generation = fm.generation();
+        let body = DoReconfiguration {
+            phase0_duration: 17,
+            ..Default::default()
+        };
+        let continuation = |target: &Link| Effect::PeerContinueSwap {
+            target: target.local.clone(),
+            body: Box::new(body.clone()),
+        };
+        let mut wrong = PeerClient::new(&fm).unwrap();
+        assert!(wrong.send(&continuation(&node), &generation).await.is_err());
+        assert!(!wrong.sender.submitted());
+
+        NodeClient::new(&fm)
+            .unwrap()
+            .send(NodeRequest::do_reconfiguration(&body, &generation).unwrap())
+            .await
+            .unwrap();
+        let command = node.receive(deadline()).await.unwrap().unwrap();
+        let OneWayCall::Fm(FmIncoming::DoReconfiguration(command)) =
+            &command.prepared_on(&node).unwrap().call
+        else {
+            panic!("expected FM reconfiguration");
+        };
+
+        let mut client = PeerClient::new(&peer).unwrap();
+        client
+            .send(&continuation(&target), &generation)
+            .await
+            .unwrap();
+        let swap = target.receive(deadline()).await.unwrap().unwrap();
+        let OneWayCall::Peer(PeerIncoming::DoReconfiguration(swap)) =
+            &swap.prepared_on(&target).unwrap().call
+        else {
+            panic!("expected peer swap continuation");
+        };
+        assert_eq!(
+            command.clone().into_parts().unwrap(),
+            (body.clone(), generation.clone())
+        );
+        assert_eq!(swap.clone().into_parts().unwrap(), (body, generation));
+        for link in [node, fm, peer, target] {
+            link.close().await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn peer_send_rejects_a_different_incarnation_or_manager_domain_before_submission() {
+        let (sender, receiver) = links(true).await;
+        let mut client = PeerClient::new(&sender).unwrap();
+        let generation = sender.generation();
+        let mut stale = receiver.local.clone();
+        stale.instance -= 1;
+        let request = |target| Effect::PeerGetLsn {
+            target,
+            body: Box::default(),
+        };
+        assert!(client.send(&request(stale), &generation).await.is_err());
+        assert!(!client.sender.submitted());
+        let mut master = generation.clone();
+        master.for_fm_replica = true;
+        let current = request(receiver.local.clone());
+        assert!(client.send(&current, &master).await.is_err());
+        assert!(!client.sender.submitted());
+        client.send(&current, &generation).await.unwrap();
+        let incoming = receiver.receive(deadline()).await.unwrap().unwrap();
+        assert_eq!(decode_get_lsn(&incoming.message).unwrap().1, generation);
+        sender.close().await.unwrap();
         receiver.close().await.unwrap();
     }
 
