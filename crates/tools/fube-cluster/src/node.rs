@@ -3398,7 +3398,14 @@ pub(crate) mod report_tests {
         launch: &Launch,
         maximum: usize,
     ) -> Result<(Node, Arc<Store>)> {
-        create_node_with_authority(launch, maximum, Arc::new(launch.fm.clone()), None).await
+        create_node_with_authority(
+            launch,
+            maximum,
+            Arc::new(launch.fm.clone()),
+            None,
+            launch.placement != 1,
+        )
+        .await
     }
 
     async fn create_node_with_authority(
@@ -3406,6 +3413,7 @@ pub(crate) mod report_tests {
         maximum: usize,
         authority: Arc<dyn ra::FmAuthority>,
         lease: Option<Duration>,
+        idle: bool,
     ) -> Result<(Node, Arc<Store>)> {
         private_dir(&launch.directory)?;
         private_dir(&launch.directory.join("hosting"))?;
@@ -3417,7 +3425,7 @@ pub(crate) mod report_tests {
             options.service_package_version_instance = Some(1);
         }
         if launch.profile.stateful() {
-            options.profile = if launch.profile.peer_replicas() && launch.placement != 1 {
+            options.profile = if launch.profile.peer_replicas() && idle {
                 fube_hosting::local::Profile::VolatileStatefulLifecycle
             } else {
                 fube_hosting::local::Profile::VolatileStatefulFmPrimary

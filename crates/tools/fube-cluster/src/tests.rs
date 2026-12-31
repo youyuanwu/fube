@@ -7084,6 +7084,15 @@ async fn controlled_node_replaces_lost_host_without_terminal_fence() {
 use node::report_tests::controlled::logical::{self, Loss};
 
 #[tokio::test]
+async fn logical_node_cleans_up_interrupted_start_after_attachment() {
+    let fixture = Fixture::new("logical-start");
+    let (mut cluster, launches) = controlled_launches(&fixture);
+    let result = logical::partial_start(&launches).await;
+    assert_eq!(cluster.shutdown().await["clean"], true);
+    result.unwrap();
+}
+
+#[tokio::test]
 async fn logical_node_copy_finishes_after_fm_join() {
     logical_case(Loss::Copy).await;
 }
@@ -7099,6 +7108,11 @@ async fn logical_node_rejects_unproven_replay() {
     for reason in [ChangedInstance, Duplicate, Revoked, Ambiguous] {
         logical_case(Loss::Refuse(reason)).await;
     }
+}
+
+#[tokio::test]
+async fn logical_node_rejects_replacement_of_a_ready_idle_after_link_loss() {
+    logical_case(Loss::Refuse(logical::Refusal::ReplaceReadyIdle)).await;
 }
 
 #[tokio::test]
@@ -7123,19 +7137,76 @@ async fn logical_node_interrupted_failover() {
     use fube_node::control::dispatch::ActionKind;
     for kind in [ActionKind::GetLsnReply, ActionKind::DeactivateReply, ActionKind::ActivateReply] {
         for reverse in [false, true] {
-            let fixture = Fixture::new("logical-failover");
-            let mut config = fixture.config();
-            config.profile = ServiceProfile::StatefulThree;
-            config.app = support::binary("hosting-local-app", "FUBE_CLUSTER_STATEFUL_APP");
-            let mut cluster = Cluster::new(config).unwrap();
-            cluster.prepare().unwrap();
-            let launches = std::array::from_fn(|i| cluster.ledger.placements[i].launch.clone());
-            let loss = Loss::Peer(kind, reverse);
-            let result = logical::run_three(&launches, loss).await;
-            assert_eq!(cluster.shutdown().await["clean"], true);
-            result.unwrap_or_else(|e| panic!("{loss:?}: {e}"));
+            logical_three(Loss::Peer(kind, reverse)).await;
         }
     }
+}
+
+#[tokio::test]
+async fn logical_node_replays_after_peer_exit() {
+    for loss in [Loss::PrimaryExit, Loss::SecondaryExit] {
+        logical_three(loss).await;
+    }
+}
+
+#[tokio::test]
+async fn logical_node_rejects_rebound_survivor_before_activation() {
+    logical_three(Loss::SurvivorRebound).await;
+}
+
+#[tokio::test]
+async fn logical_node_rejects_rebound_survivor_before_retry() {
+    logical_process(Loss::SurvivorBeforeRetry).await;
+}
+
+#[tokio::test]
+async fn logical_node_recovers_after_process_exit_and_again_during_replacement_activation() {
+    for loss in [Loss::PrimaryExit, Loss::SecondaryExit] {
+        logical_process(loss).await;
+    }
+}
+
+#[tokio::test]
+async fn logical_node_recovers_after_process_exit_and_again_with_unsent_replacement_build() {
+    for loss in [Loss::Promotion, Loss::Admission] {
+        logical_process(loss).await;
+    }
+}
+
+#[tokio::test]
+async fn logical_node_finishes_pending_peer_phases_after_primary_process_exit() {
+    use fube_node::control::dispatch::ActionKind;
+    for kind in [ActionKind::GetLsnReply, ActionKind::DeactivateReply, ActionKind::ActivateReply] {
+        for reverse in [false, true] {
+            logical_process(Loss::Peer(kind, reverse)).await;
+        }
+    }
+}
+
+fn logical_launches(fixture: &Fixture) -> (Cluster, [Launch; 3]) {
+    let mut config = fixture.config();
+    config.profile = ServiceProfile::StatefulThree;
+    config.app = support::binary("hosting-local-app", "FUBE_CLUSTER_STATEFUL_APP");
+    let cluster = Cluster::new(config).unwrap();
+    cluster.prepare().unwrap();
+    let launches = std::array::from_fn(|i| cluster.ledger.placements[i].launch.clone());
+    (cluster, launches)
+}
+
+async fn logical_process(loss: Loss) {
+    let fixture = Fixture::new("logical-process");
+    let (mut cluster, launches) = logical_launches(&fixture);
+    let result = Box::pin(logical::process::run(&launches, &cluster.config.executable, loss)).await;
+    assert_eq!(cluster.shutdown().await["clean"], true);
+    result.unwrap_or_else(|e| panic!("{loss:?}: {e}"));
+}
+
+async fn logical_three(loss: Loss) {
+    let fixture = Fixture::new("logical-failover");
+    let (mut cluster, launches) = logical_launches(&fixture);
+    let result = logical::run_three(&launches, loss).await;
+    assert_eq!(cluster.shutdown().await["clean"], true);
+    result.unwrap_or_else(|e| panic!("{loss:?}: {e}"));
 }
 
 async fn logical_case(loss: Loss) {

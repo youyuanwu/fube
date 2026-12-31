@@ -223,6 +223,40 @@ impl Pair {
 }
 
 #[tokio::test]
+async fn closed_link_without_committed_membership_cannot_authorize_replacement() {
+    let mut p = Pair::new().await;
+    let (link, remote) = links_to(true, peer()).await;
+    let id = p.node.register_peer(&peer(), link).unwrap();
+    p.node.retire_peer_link(id, deadline()).unwrap();
+    assert_eq!(
+        next(&mut p.node).await,
+        RouteEvent::Control(ControlEvent::Closed(id))
+    );
+    remote.close().await.unwrap();
+    let replacement = Placement {
+        node: NodeInstance {
+            instance: 2,
+            ..peer()
+        },
+        replica: 3,
+        incarnation: 2,
+    };
+    assert!(matches!(
+        p.node.replace_peer_after_fencing(&peer(), replacement),
+        Err(PeerReplacementError::Rejected(ra::Failure::Unsupported(_)))
+    ));
+    let (original, remote) = links_to(true, peer()).await;
+    let id = p.node.register_peer(&peer(), original).unwrap();
+    p.node.retire_peer_link(id, deadline()).unwrap();
+    assert_eq!(
+        next(&mut p.node).await,
+        RouteEvent::Control(ControlEvent::Closed(id))
+    );
+    remote.close().await.unwrap();
+    p.finish().await;
+}
+
+#[tokio::test]
 async fn logical_route_negotiates_behind_a_held_result_and_keeps_the_peer_live() {
     let mut p = Pair::new().await;
     let (link, remote) = links_to(true, peer()).await;

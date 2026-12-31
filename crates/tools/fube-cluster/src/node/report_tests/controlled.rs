@@ -6,25 +6,22 @@ use fube_node::control::{
     dispatch::{ActionKind, Destination, PendingAction},
     ControlledNode,
 };
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 pub(crate) mod logical;
 
-// Only the one preconfigured successor may negotiate; ordinary control changes
-// source at the RA's accepted generation update, not when its socket connects.
+// Only the next preconfigured successor can advance the round. Ordinary
+// control changes source at the accepted update, not at connection time.
 struct Authority {
-    original: NodeInstance,
-    successor: ra::FmSession,
-    changed: AtomicBool,
+    sessions: [ra::FmSession; 3],
+    current: AtomicUsize,
 }
 
 impl ra::FmAuthority for Authority {
     fn source(&self) -> NodeInstance {
-        if self.changed.load(Ordering::SeqCst) {
-            self.successor.source.clone()
-        } else {
-            self.original.clone()
-        }
+        self.sessions[self.current.load(Ordering::SeqCst)]
+            .source
+            .clone()
     }
 
     fn admit(
@@ -36,7 +33,16 @@ impl ra::FmAuthority for Authority {
     ) -> ra::Result<()> {
         let allowed = match message {
             ra::FmMessage::GenerationProposal | ra::FmMessage::GenerationUpdate => {
-                source == &self.successor.source && header.number == self.successor.generation
+                let current = self.current.load(Ordering::SeqCst);
+                self.sessions
+                    .iter()
+                    .enumerate()
+                    .skip(1)
+                    .any(|(i, session)| {
+                        (i == current || i == current + 1)
+                            && source == &session.source
+                            && header.number == session.generation
+                    })
             }
             _ => source == &self.source() && header.number == state.receive,
         };
@@ -47,16 +53,25 @@ impl ra::FmAuthority for Authority {
         }
     }
 
-    fn generation_updated(&self, _: &NodeInstance, _: &GenerationHeader) {
-        self.changed.store(true, Ordering::SeqCst);
+    fn generation_updated(&self, source: &NodeInstance, _: &GenerationHeader) {
+        let accepted = self
+            .sessions
+            .iter()
+            .position(|s| &s.source == source)
+            .unwrap();
+        self.current.store(accepted, Ordering::SeqCst);
     }
 }
 
 fn successor(launch: &Launch) -> ra::FmSession {
+    session_at(launch, 1)
+}
+
+fn session_at(launch: &Launch, round: usize) -> ra::FmSession {
     let mut source = launch.fm.clone();
-    source.instance += 1;
+    source.instance += round as u64;
     let mut generation = launch.generation.number.clone();
-    generation.generation += 1;
+    generation.generation += round as i64;
     ra::FmSession { source, generation }
 }
 
@@ -95,19 +110,20 @@ impl<O> Host<O> {
         launch: &Launch,
         peer: Link,
         lease: Option<Duration>,
+        idle: bool,
         attach: impl FnOnce(Node, &Link, &Link) -> Result<(O, BindingId, BindingId)>,
     ) -> Result<Self> {
         let (fm, local) = links(launch).await?;
         let authority = Arc::new(Authority {
-            original: launch.fm.clone(),
-            successor: successor(launch),
-            changed: AtomicBool::new(false),
+            sessions: std::array::from_fn(|round| session_at(launch, round)),
+            current: AtomicUsize::new(0),
         });
-        let (mut node, store) = create_node_with_authority(launch, 32, authority, lease).await?;
-        let arguments = if launch.placement == 1 {
-            "--stateful-primary"
-        } else {
+        let (mut node, store) =
+            create_node_with_authority(launch, 32, authority, lease, idle).await?;
+        let arguments = if idle {
             "--stateful-lifecycle --data-replicator"
+        } else {
+            "--stateful-primary"
         };
         node.start(
             &launch.package,
@@ -143,13 +159,19 @@ impl<O> Host<O> {
 
 impl Host {
     async fn new(launch: &Launch, peer: Link, lease: Option<Duration>) -> Result<Self> {
-        Self::attach(launch, peer, lease, |node, local, peer| {
-            let (mut owner, fm_id) =
-                ControlledNode::new(node, launch.ingress()?, NodeDescription::default(), local)
-                    .map_err(err)?;
-            let peer_id = owner.register_peer(peer.remote(), peer.clone())?;
-            Ok((owner, fm_id, peer_id))
-        })
+        Self::attach(
+            launch,
+            peer,
+            lease,
+            launch.placement != 1,
+            |node, local, peer| {
+                let (mut owner, fm_id) =
+                    ControlledNode::new(node, launch.ingress()?, NodeDescription::default(), local)
+                        .map_err(err)?;
+                let peer_id = owner.register_peer(peer.remote(), peer.clone())?;
+                Ok((owner, fm_id, peer_id))
+            },
+        )
         .await
     }
 

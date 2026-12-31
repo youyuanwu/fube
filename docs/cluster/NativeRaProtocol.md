@@ -361,13 +361,18 @@ matching receive generation. That ACK does not prove global agreement,
 build acceptance or membership.
 
 During rebuild the [FM broadcasts and retries pending Nodes:301-361][rebuild].
+[`RebuildContext::NodeDown`:264-280][rebuild] removes a pending Node
+only when the down notification covers that instance or a newer one.
+This changes who owes inventory, not which replicas voted.
 Peer messages use send generation and can fall below a receiver's floor.
 The [RA:1355-1465,3667-3774][ft] can refresh an ongoing reconfiguration
 and retry by phase. When no longer reconfiguring, the same epoch can mean
 continue the swap, send the completed reply or recommend a different
 configuration, depending on the recorded result. Neither reconnection nor
 an epoch match completes a promotion. See the stricter
-[R9 transport proposal](ExternalRaDispatch.md#r9-logical-fm-transport).
+[R9 replay contract](ExternalRaDispatch.md#r9-logical-fm-transport) and
+[R10 peer-exit checks](ExternalRaDispatch.md#r10-replay-after-peer-exit).
+Neither native branch makes a closed socket proof of loss.
 
 ## Required boundary exchange inventory
 
