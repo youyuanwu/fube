@@ -5,6 +5,7 @@ Two-node Hosting/RAP qualification covers selected FM handovers and refusals.**
 The contract follows the [Fube RA port design](RustRaPort.md#native-reliability-message-preservation)
 and [native message catalog](NativeRaProtocol.md). The Rust sketches
 describe the target API, not a complete available implementation.
+[R9 logical FM transport](#r9-logical-fm-transport) is proposed, not enabled.
 
 ## Decision
 
@@ -751,7 +752,161 @@ processing, without comparing the entire original request. Widening the
 accepted differences requires a separate `fube-ra` change with positive
 and stale-request cases, not a dispatcher rewrite of the request.
 
+## R9. Logical FM transport
+
+**Proposal for a second profile, selected only at fresh attachment.**
+[youyuanwu/kuberic#242](https://github.com/youyuanwu/kuberic/pull/242)
+exposes a circular wait: after FM loss a live Primary can finish copy,
+but its unsent `AddReplicaReply` needs an active route. The configured
+[rebind checks](../../crates/libs/fube-node/src/control/controlled/bindings.rs#L292-L423)
+require the reply to drain before installing that route. A longer timeout
+or reusing the generation cannot break the cycle.
+
+Keep configured links as the default, including their refusal cases.
+Do not weaken `rebind_fm`, switch profiles during an outage, or expose
+reply deletion. Follow [SF's logical destination and independent RA
+execution](NativeRaProtocol.md#fm-route-loss-and-recovery), **not** its
+permission to lose a one-way send during resolution. R9 retains bounded
+volatile work and requires explicit reconciliation. It promises neither
+durability across Node loss nor exactly-once network delivery.
+
+### R9a-b. Typed operations on configured links
+
+**R9a:** Declare each supported operation once in Rust. Generate typed
+clients, distinct operation variants, receiver registration, dispatch and
+envelope checks from the same rows. Include direction, receiving actor,
+native action, body, priority, generation policy and invocation kind.
+Declare correlated reply metadata separately from independent results.
+For example, these ordinary-FM operations all use high priority:
+
+| Action | Receiver and body | Generation | Invocation |
+|---|---|---|---|
+| `AddReplica` | RA, `AddReplica` | FM header | One-way command |
+| `AddReplicaReply` | FM, `AddReplicaReply` | None | New one-way result |
+| `LFUMUpload` | FM, `LfumUpload` | In body | Request; only its original response context can return `LFUMUploadReply` to RA with empty body and generation header |
+
+Use existing [protocol bodies](../../crates/libs/fube-ra/src/protocol.rs),
+`fubst` and `furpc`. Check rows against the [native registry](NativeRaRegistry.csv)
+and [header contracts](NativeRaProtocol.md#header-contracts); a catalog
+entry is not permission to enable a handler. Distinguish Add from Remove
+despite shared Rust types, and FM from peer `DoReconfiguration` despite
+the shared action. Keep source, binding and generation available to
+admission. Neither a decoded variant nor an action named `Reply` grants
+authority to answer a correlated call.
+
+**R9b:** Cross-test generated clients against existing receivers and vice
+versa, plus the independent [native codec fixtures](../../tests/ra_protocol/README.md).
+Reject duplicate rows, wrong roles, malformed bodies, invalid headers and
+stale correlations. Migrate configured links first, including their
+[session allowlists](../../crates/libs/fube-node/src/control/wire/session.rs#L446).
+Keep any raw compatibility wrapper on the same dispatch path.
+
+### R9c-d. Independent progress and route authority
+
+**R9c:** Fix receipt scheduling before adding a connection manager.
+[Core capture](../../crates/libs/fube-node/src/control/dispatch/core.rs#L286-L311)
+waits for both reply queues to empty. Separate sockets alone would still
+strand peer receipts and the regenerated result behind the held FM reply.
+Reserve bounded capacity for negotiation, recovery responses, independent
+peer work and local completions **before admission**, including mixed
+receipt batches. Preserve [committed order and barriers](#ordering-and-ownership);
+do not scan past a dependent head. Saturate ordinary FM work and prove
+backpressure without losing receipts or stalling eligible peers, RAP
+callbacks, lease renewal or shutdown.
+
+**R9d:** Keep one Node, one effect consumer and one dispatch core. The
+host supplies or revokes an exact session and route, observes progress
+and authorizes recovery intent and activation. Fube owns each binding,
+dial, join, frame and attempt. Start with ordinary FM only; never redirect
+FMM traffic. No Kubernetes state or host-controlled payload queue in Fube.
+
+| Route state | Permitted progress |
+|---|---|
+| Disconnected / resolving | Fence the old binding immediately. Join and settle its attempts by binding ID. Continue local work and eligible traffic to exact peer incarnations. Wait for discovery outside RA admission. |
+| Connecting | After confirmed closure, dial the authorized candidate. Recheck the grant after waits. Reject late completions, frames and revocations for another lifetime, even at the same address. |
+| Negotiating | Allow generation and inventory exchanges without draining logical results. A proposal does not switch authority. An accepted update changes receive authority; require the matching LFUM exchange, not just equal generations or a cleared flag. |
+| Reconciling | Admit only explicitly authorized recovery commands against current native state. Reconcile held work before ordinary control. |
+| Active | Enable ordinary control only for the revalidated binding. The FM still decides whether to accept a result. |
+
+Loss at any stage fences that binding without rolling back an accepted
+update. Poll cancellation must not cancel an owned write or join. Never
+move an attempt to another route. A possibly submitted write blocks
+affected recovery until settled; a known write is not FM acceptance.
+Retry an eligible frozen request with fresh correlation, not by moving
+its response context. Preserve independent report ACKs. Exercise revocation
+during dial, delayed closure, stale LFUM ACK, negotiation loss and bounded
+timeout. Report missing evidence rather than reviving the predecessor.
+
+### R9e. Completed copy with an unsent result
+
+1. Lose the FM during a volatile replacement build. Let the same Primary
+   finish it. Hold the **unsubmitted** successful result with its original
+   action ID, scope and order. Track the original `AddReplica` admission
+   through peer creation and RAP completion; the callback's operation ID
+   alone does not identify the FM command. Collect the result before and
+   after confirmed closure in separate runs. Never flush it on reconnect.
+2. Connect independently of copy. For this recovery case, wait for the
+   original successful build before applying the update that captures the
+   Primary's inventory. Bound that wait separately from wire I/O. Do not
+   freeze an incomplete view and reinterpret it after a late callback.
+3. Require the successor's fresh round, correlated uploads and recovery
+   probe. Kuberic checks both voters' agreement, the Primary's Ready Idle
+   and the matching opened InBuild Idle self-report. Unlike native full
+   rebuild, this is **not sufficient**: the FM must retry the exact retained
+   `AddReplica` from committed intent.
+4. Revalidate the candidate, Primary, partition, epoch, service, target
+   Node and replica lifetimes, retained request, successful build and
+   absence of removal. The [RA replay branch](../../crates/libs/fube-ra/src/peer.rs#L945-L985)
+   can regenerate the reply without another `BuildIdle`. Never submit an
+   incomplete build as a replay: other branches can start work again.
+5. Only the core may supersede the held action. Bind the admitted retry
+   (source, generation, binding and Node command ID) to its RA ticket and
+   match the [emitted operation ID](../../crates/libs/fube-ra/src/entity.rs#L3324-L3332)
+   to that ticket. Require an applied command and a successful result for
+   the same native obligation.
+   `Retained`, matching bytes or the FM session at collection prove none
+   of this. Preserve ordering and emit one response with a fresh action ID.
+   On ambiguity keep the work and refuse recovery.
+
+Test a hidden second receipt, a byte-identical result from another
+operation, duplicate retry, changed grant or incarnation, pending removal,
+failed build and uncertain write. Require one original copy, no unsolicited
+send, one accepted build and **no vote** until separate admission. Prove
+one admission, acknowledged data through promotion and normal teardown.
+Keep the configured-link refusal as a control.
+
+### R9f-g. Later recovery cases
+
+**R9f:** For a late final `End` during removal, admission or promotion,
+bound the wait and recheck the same owners, bindings, intent, final native
+result and stable configuration including endpoints and progress. For
+promotion, replay the completed swap, not an earlier admission. Preserve
+acknowledged direct writes even while advertised routing is withdrawn.
+Reject intermediate results and prove no repeated activation or allocation.
+
+**R9g:** Interrupt promotion at progress, deactivation and activation,
+in both participant arrival orders. A serial handshake can raise one
+receive floor while a peer still sends at the old generation. Coordinate
+the transition or prove phase-specific retry across mixed generations.
+Never relabel an old frame, count an unsent peer reply, restart the
+election or infer completion from a role. Keep these cases blocked until
+separately qualified.
+
 ## Downstream integration: Kuberic
+
+For R9, migrate typed operations on configured links before opting fresh
+pairs into logical routing. Preserve Kuberic's exact successor, fresh
+generation, parent rechecks and inventory policy. Its
+[serial negotiation](https://github.com/youyuanwu/kuberic/blob/4c36c3ff20e9ea0cd9c65211162e018aa38eecc0/kuberic-fm/src/recovery.rs#L572-L652)
+waits for LFUM immediately after sending `GenerationUpdate`, with a
+[three-second receive deadline](../../crates/libs/fube-node/src/control/wire.rs#L362-L364)
+inside a [45-second recovery budget](https://github.com/youyuanwu/kuberic/blob/4c36c3ff20e9ea0cd9c65211162e018aa38eecc0/kuberic-fm/src/runtime.rs#L315-L319).
+Coordinate readiness before starting that exchange or explicitly budget
+the wait for copy. Delay discovery and copy independently, including a
+copy that outlasts one receive deadline. These are integration constraints,
+not SF constants.
+
+### Configured links
 
 [youyuanwu/kuberic#238](https://github.com/youyuanwu/kuberic/pull/238)
 is a use case for `ControlledNode`, not the specification for the core.

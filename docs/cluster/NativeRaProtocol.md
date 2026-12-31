@@ -286,7 +286,9 @@ FT failover checks at
   CreateReplica, AddPrimary, GetLSNReply.
 
 Source is the transport context `FromInstance` (:237 in [MessageHandler][handler]),
-retained in MessageContext; reply routing uses that source. The common checks
+retained in MessageContext. This can identify a peer reply target; it does
+not bind a later [one-way FM result](#fm-route-loss-and-recovery) to the
+command's connection. The common checks
 do **not** contain a blanket “source must be current FM/current primary”
 predicate: generation, body node/epoch/instance, phase and per-handler rules
 are the evidenced checks. Do not claim cryptographic source authentication
@@ -300,6 +302,72 @@ missing FT except ReplicaDropped/DeleteReplicaReply, stale configuration/data
 loss epochs, and absent/older replica instances. It passes actual `from` to
 the cache/task; individual algorithms add their own checks. Replies must not
 be replaced with route acknowledgments.
+
+### FM route loss and recovery
+
+**The build result belongs to the partition, not the FM connection.**
+The following traces concern the ordinary FM. The cited source files in
+OpenSF `da1d4462b71355cb8efc2df2f2f02e80dc24c020` match the Microsoft
+baseline above by Git blob ID. This is historical source and test-case
+evidence, not observed behavior of deployed SF 11.x.
+
+1. **Finish locally.** RAP's IPC completion enters FT processing without
+   an FM sender ([MessageHandler:335-384][build-ipc]). The RA checks its
+   role or permitted swap, remote instance, Up and InBuild. For a fresh
+   `None -> Idle`, success makes the remote Ready at the Primary and
+   queues `AddReplicaReply`. Other roles can require activation or
+   deactivation. `REReplicaAlreadyExists` marks a configuration refresh pending
+   and suppresses the reply; it is not success
+   ([RA:4027-4092][build-callback], [FT:427-517][ft]).
+2. **Route a new one-way message.** The [action:14-50][fm-action]
+   holds a manager ID, message type and body. The [queue:23-44][action-queue]
+   executes in order once. [FMTransport:46-63,122-134][fm-transport]
+   selects the manager; [FederationWrapper:31-139,233-274][federation]
+   looks up the FM Primary at send time. Without a valid location it starts
+   resolution and **drops this send**. Selected route errors invalidate
+   the matching cached location without replaying the action. A higher lookup
+   version can move the Primary within one generation.
+3. **Check at the FM.** An FM with read access can accept LFUM requests
+   before accepting ordinary one-way results ([FM:873-923][fm]).
+   Dispatch is not a commit.
+   After [staleness checks:194-224][fm-task], the
+   [processor:64-142][fm-processor] requires an Up, InBuild target and an
+   available reconfiguration Primary. Success installs endpoints and Ready;
+   a duplicate then fails the InBuild check. Failure can schedule removal.
+
+**Reload and rebuild are different.** An ordinary FM that loads a nonempty
+FT cache need not start rebuild ([FM:214-279,415-438][fm]).
+
+| Path | Evidence and outcome |
+|---|---|
+| Existing FM state | Outside reconfiguration, [pending work:121-171][pending] can issue `AddReplica` again for an eligible Up, InBuild Idle. For the same instance already Ready, the [Primary:1848-1949][build-retry] constructs success from its current description without another copy. InCreate or InBuild can instead resend peer creation, RAP work or activation. This is not general idempotence. |
+| FM rebuild from local failover unit maps (LFUMs) | [Rebuild tests:163-201][fm-idle-tests] combine a Primary reporting an Up Ready Idle with that Idle reporting itself Up InBuild, in both orders. The result is **Ready Idle**, not a voter, without replaying `AddReplicaReply`. Two InBuild views remain InBuild. These cases use persisted partitions. |
+
+The [merge:357-453][fm-idle-merge] prefers Ready Primary roles and takes
+endpoints from the self-report. For equal replica instances it keeps the
+higher [state][states] and ANDs the Up flags. During
+[reconstruction:548-621][fm-idle-merge] a missing reporting Node means
+Down, and a Down volatile replica becomes Dropped. Do not generalize this
+to arbitrary conflicting identities, histories or absent members.
+
+**Generation is a separate barrier.** A proposal can raise proposed
+generation; an accepted matching update sets receive and starts per-FT
+inventory work ([GenerationStateManager:253-330,355-449][generation-state]).
+The [upload:14-40][lfum-operation] retains its body across
+[request attempts:34-135][send-receive]. The FM can even reply when
+already ready with no rebuild in progress, echoing the body's generation
+in the header ([FM:2620-2647][fm]). The RA advances send only on a
+matching receive generation. That ACK does not prove global agreement,
+build acceptance or membership.
+
+During rebuild the [FM broadcasts and retries pending Nodes:301-361][rebuild].
+Peer messages use send generation and can fall below a receiver's floor.
+The [RA:1355-1465,3667-3774][ft] can refresh an ongoing reconfiguration
+and retry by phase. When no longer reconfiguring, the same epoch can mean
+continue the swap, send the completed reply or recommend a different
+configuration, depending on the recorded result. Neither reconnection nor
+an epoch match completes a promotion. See the stricter
+[R9 transport proposal](ExternalRaDispatch.md#r9-logical-fm-transport).
 
 ## Required boundary exchange inventory
 
@@ -1532,6 +1600,12 @@ platform adapters. No full SF tree build, running FM/RA or publication is claime
 [fm]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/fm/FailoverManager.cpp
 [fm-task]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/fm/FailoverUnitMessageTask.cpp
 [ra-main]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/ReconfigurationAgent.cpp#L1639-L1724
+[build-callback]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/ReconfigurationAgent.cpp#L4027-L4092
+[build-ipc]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/MessageHandler.cpp#L335-L384
+[fm-action]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/Infrastructure.SendMessageActions.h#L14-L50
+[build-retry]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/ra/ReconfigurationAgent.cpp#L1848-L1949
+[fm-idle-tests]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/fm/Rebuild.Test.cpp#L163-L201
+[fm-idle-merge]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/fm/InBuildFailoverUnit.cpp
 [fm-replica]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/fm/Replica.cpp
 [fm-processor]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/fm/FailoverUnitMessageProcessor.cpp
 [pending]: https://github.com/microsoft/service-fabric/blob/3988b4518236d2d0a37f4d8bdcdf0a2093c5a61d/src/prod/src/Reliability/Failover/fm/PendingTask.cpp
