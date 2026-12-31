@@ -409,6 +409,7 @@ async fn survivor_exit_during_hosting(gate: HostingGate) {
             HostingGate::BindPeer(next) => 1 - next,
             // The Primary owns the first receipt and is already connected at the second.
             HostingGate::AcceptPeer(_) => 0,
+            HostingGate::FencePeer(_) => unreachable!("not a rejoin gate"),
         };
         let pid = cluster.ledger.placements[survivor]
             .profile
@@ -2229,14 +2230,21 @@ async fn lost_admission(phase: AdmissionLoss) {
             let name = format!("peer-down-{slot}-{}", failed.instance);
             let request = survivor.directory.join(format!("{name}.json"));
             let survivor_fence = survivor.directory.join(format!("{name}-ready.json"));
+            // Stop after sending the fence, before polling the receipt can
+            // drive FM I/O. Cancelling an in-flight scan retires live links.
+            let (reached, waiting) = tokio::sync::oneshot::channel();
+            let (_release, resume) = tokio::sync::oneshot::channel();
+            cluster.manager.hosting_pause = Some(manager::HostingPause {
+                gate: HostingGate::FencePeer(1),
+                reached,
+                resume,
+            });
             tokio::select! {
                 result = cluster.node_down(3) => panic!("expected pending route fence: {result:?}"),
-                _ = async {
-                    while !request.exists() {
-                        tokio::time::sleep(Duration::from_millis(2)).await;
-                    }
-                } => {}
+                result = waiting => result.map_err(err)?,
             }
+            assert!(request.exists() && !survivor_fence.exists());
+            assert!(!cluster.manager.progressing_io);
             Some(survivor_fence)
         } else {
             cluster.node_down(3).await?;
