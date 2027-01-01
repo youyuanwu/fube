@@ -328,7 +328,7 @@ async fn run_failover(divergent: bool) {
     assert!(missed > commit);
 
     // Only now does the supervisor need the old SQLite and KTL files.
-    let (mut startup, store) = watch
+    let (startup, store) = watch
         .prepare_after_node_down(
             child.status(),
             &binding,
@@ -349,6 +349,11 @@ async fn run_failover(divergent: bool) {
         assert_eq!(extra.lsn, shared + 1);
         writer.flush().unwrap();
     }
+    let (mut startup, store, mut header) = if divergent {
+        retry_unlaunched(startup, store, &binding.fm.source, &header).await
+    } else {
+        (startup, store, header)
+    };
     startup
         .accept_node_up_ack(
             &binding.fm.source,
@@ -369,7 +374,6 @@ async fn run_failover(divergent: bool) {
     let info = request(&diagnostics, "GET", "diagnostics").await;
     assert_eq!(info["tail"], shared + i64::from(divergent));
     response(&diagnostics, "POST", "large/12", 503).await;
-    let mut header = header;
     header.number.generation += 1;
     let p = pair_inventory(&mut survivor, id, &header).await;
     let s = upload_pair_inventory(&mut former, id, &header).await;

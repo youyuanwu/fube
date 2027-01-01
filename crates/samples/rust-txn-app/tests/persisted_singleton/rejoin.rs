@@ -1,6 +1,6 @@
 use super::*;
 use fube_local_host::process::OwnedApp;
-use fube_node::local::{Error, PersistedNodeWatch};
+use fube_node::local::{Error, PersistedNodeWatch, PersistedStartup};
 use fubst::serde::{from_slice, to_vec};
 use std::path::Path;
 
@@ -241,6 +241,36 @@ async fn admit(
     }
 }
 
+async fn retry_unlaunched(
+    mut startup: PersistedStartup,
+    store: Store,
+    fm: &NodeInstance,
+    header: &GenerationHeader,
+) -> (PersistedStartup, Store, GenerationHeader) {
+    let previous = startup.local_node().instance;
+    let ack = NodeUpAck {
+        activated: true,
+        activation_sequence: 1,
+        ..Default::default()
+    };
+    startup.accept_node_up_ack(fm, header, &ack).unwrap();
+    let mut next = header.clone();
+    next.number.generation += 1;
+    drop(store);
+    let session = ra::FmSession {
+        source: fm.clone(),
+        generation: next.number.clone(),
+    };
+    let (mut startup, store) = startup
+        .restart_before_launch(session, 1, Default::default())
+        .await
+        .unwrap();
+    assert_eq!(startup.local_node().instance, previous + 1);
+    assert!(startup.accept_node_up_ack(fm, header, &ack).is_err());
+    assert!(startup.commit_reopen().await.is_err());
+    (startup, store, next)
+}
+
 pub(crate) async fn run(primary: &mut Node, id: ra::EntityId, header: &GenerationHeader) {
     let fixture = Fixture::new(2);
     let root = &fixture.0;
@@ -271,7 +301,7 @@ pub(crate) async fn run(primary: &mut Node, id: ra::EntityId, header: &Generatio
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
     child.cleanup().unwrap();
-    let (mut startup, store) = loop {
+    let (startup, store) = loop {
         match watch
             .prepare_after_node_down(
                 child.status(),
@@ -294,10 +324,11 @@ pub(crate) async fn run(primary: &mut Node, id: ra::EntityId, header: &Generatio
     };
     let original_log = current_log(root, id, pair::idle().replica);
     let fm = primary.fm_session().source;
+    let (mut startup, store, mut header) = retry_unlaunched(startup, store, &fm, header).await;
     startup
         .accept_node_up_ack(
             &fm,
-            header,
+            &header,
             &NodeUpAck {
                 activated: true,
                 activation_sequence: 1,
@@ -311,7 +342,6 @@ pub(crate) async fn run(primary: &mut Node, id: ra::EntityId, header: &Generatio
         .start(&root.join("pkg"), "fabric:/Local", &[])
         .unwrap();
     let diagnostics = standby(&mut secondary, id, commit).await;
-    let mut header = header.clone();
     header.number.generation += 1;
     let p = pair_inventory(primary, id, &header).await;
     let s = upload_pair_inventory(&mut secondary, id, &header).await;

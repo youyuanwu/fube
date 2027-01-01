@@ -233,6 +233,21 @@ enum Stop {
     Completed,
 }
 
+fn promotion_intent(opened: &AddInstance) -> DoReconfiguration {
+    let mut intent = DoReconfiguration::default();
+    let config = &mut intent.configuration;
+    config.unit = opened.unit.clone();
+    config.unit.previous = config.unit.current;
+    config.unit.current.configuration += 0x1_0000_0001;
+    config.service = opened.service.clone();
+    let mut member = opened.replica.clone();
+    member.previous_role = NativeReplicaRole::Primary;
+    member.state = NativeReplicaState::InBuild;
+    member.replication_endpoint.clear();
+    config.replicas.0.push(member);
+    intent
+}
+
 async fn promote(
     node: &mut Node,
     opened: &AddInstance,
@@ -264,17 +279,7 @@ async fn promote(
         },
     )
     .unwrap();
-    let mut intent = DoReconfiguration::default();
-    let config = &mut intent.configuration;
-    config.unit = opened.unit.clone();
-    config.unit.previous = config.unit.current;
-    config.unit.current.configuration += 0x1_0000_0001;
-    config.service = opened.service.clone();
-    let mut member = opened.replica.clone();
-    member.previous_role = NativeReplicaRole::Primary;
-    member.state = NativeReplicaState::InBuild;
-    member.replication_endpoint.clear();
-    config.replicas.0.push(member);
+    let intent = promotion_intent(opened);
     let mut stale = intent.clone();
     stale.configuration.replicas.0[0].instance -= 1;
     assert!(node.reconfigure_from_fm(stale, &fm, header).is_err());

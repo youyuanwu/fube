@@ -107,6 +107,39 @@ pub fn ready_persisted_singleton(body: &AddInstance) -> bool {
         && !body.replica.service_endpoint.is_empty()
 }
 
+/// Before Existing Open the replication address is empty. After Open it
+/// identifies StandBy, never a service endpoint or a vote.
+pub fn reopening_singleton(body: &AddInstance) -> bool {
+    let replica = &body.replica;
+    let previous = body.unit.previous;
+    valid_persisted_replica(body, 1)
+        && replica.current_role == NativeReplicaRole::Primary
+        && replica.previous_role == NativeReplicaRole::None
+        && replica.state == NativeReplicaState::StandBy
+        && replica.up
+        && replica.service_endpoint.is_empty()
+        && replica.version == body.service.version
+        && (previous == Epoch::default()
+            || (previous.data_loss == body.unit.current.data_loss
+                && previous.configuration.checked_add(0x1_0000_0001)
+                    == Some(body.unit.current.configuration)))
+}
+
+pub fn validate_reopen_promotion(body: &AddInstance, request: &DoReconfiguration) -> Result<()> {
+    if !reopening_singleton(body) || body.replica.replication_endpoint.is_empty() {
+        return Err(Failure::Admission("promotion before StandBy"));
+    }
+    persisted_primary::validate_intent(body, request)?;
+    let mut expected = body.replica.clone();
+    expected.previous_role = NativeReplicaRole::Primary;
+    expected.state = NativeReplicaState::InBuild;
+    expected.replication_endpoint.clear();
+    if request.configuration.replicas.0[0] != expected {
+        return Err(Failure::Admission("expected an identity-only promotion"));
+    }
+    Ok(())
+}
+
 fn ready_persisted(body: &AddInstance, target: i32) -> bool {
     let replica = &body.replica;
     body.service.persisted
@@ -316,6 +349,7 @@ pub struct RestartBinding {
 /// A single fixed, bound SQLite inventory awaiting activation by its ordinary FM.
 pub struct PersistedReopen {
     discovery: StandbyDiscovery,
+    store: store::Store,
     id: EntityId,
     former_primary: bool,
 }

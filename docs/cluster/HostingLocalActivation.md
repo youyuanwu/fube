@@ -313,6 +313,28 @@ Use the same `PersistedStartup` sequence as above. The supervisor remains
 responsible for the dead Node's temporary deployment; never remove the
 persisted work directory as part of that cleanup.
 
+### Interrupted persisted startup
+
+For [R11e](RustRaPort.md#r11e-interrupted-persisted-startup), retain the
+startup owner and the pinned directory until launch. If the FM retires an
+unlaunched attempt, drop the caller's `Store` handle **without closing**
+the store and consume `PersistedStartup::restart_before_launch` with a
+newer generation from the same FM. Use the returned startup and store.
+This requires exclusive ownership and an explicit Node context. A pair
+cannot skip an already committed replica increment.
+
+After `into_node` and `start`, obtain `Node::interrupted_singleton_report`
+before driving Existing Open or once StandBy is open. Create a new
+`PersistedNodeWatch` on the replacement's own launch channel. An Opening
+watch cannot authorize promotion. Before sending `DoReconfiguration`,
+use a StandBy watch and call `track_promotion` with the exact FM session
+and intent. This records evidence only; it does not send the command.
+
+On a second crash, retire that replacement's route, reap its process,
+verify both groups and call `prepare_after_node_down` on **its** watch
+with the newer FM generation. The original watch and old activation
+receipt are not transferable. Reopen and promote as a new lifetime.
+
 ### Persisted pair build
 
 `Profile::PersistedStatefulPair` requires explicit `HasPersistedState="true"`,

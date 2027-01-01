@@ -217,8 +217,11 @@ async fn verify_singleton_reopen(
     let opening = node.snapshot(id).committed.unwrap();
     assert_eq!(opening.phase, ra::Phase::Opening);
     assert!(opening.runtime.is_none() && opening.usage.is_none());
-    assert_eq!(opening.body.replica.node.instance, 21);
-    assert_eq!(opening.body.replica.instance, 51);
+    assert_eq!(
+        opening.body.replica.node.instance,
+        binding.local.instance + 1
+    );
+    assert_eq!(opening.body.replica.instance, body.replica.instance + 1);
     assert!(node.retry(body.unit.id.clone()).is_err());
     assert!(node.start(&package, "fabric:/Different", &[]).is_err());
     assert!(node.activation().process_status().is_none());

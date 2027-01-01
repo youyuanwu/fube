@@ -4,6 +4,74 @@ use std::path::Path;
 
 const RECORD_TYPE: &str = "ra/node/v1";
 
+/// The supervisor freezes this observation before a promotion is sent.
+pub(super) struct SingletonRecovery {
+    pub(super) observed: AddInstance,
+    promotion: Option<FailoverUnit>,
+}
+
+impl SingletonRecovery {
+    pub(super) fn matches(&self, saved: &Stored<AddInstance>) -> bool {
+        if saved.format != ENTITY_FORMAT {
+            return false;
+        }
+        let mut expected = self.observed.clone();
+        if saved.phase == Phase::Opening as i64 {
+            return self.promotion.is_none()
+                && expected.replica.replication_endpoint.is_empty()
+                && saved.open_token == 0
+                && saved.body == expected;
+        }
+        if saved.phase != Phase::Ready as i64 || saved.open_token != expected.replica.node.instance
+        {
+            return false;
+        }
+        let local = &saved.body.replica;
+        if local.replication_endpoint.is_empty() {
+            return false;
+        }
+        if expected.replica.replication_endpoint.is_empty() {
+            expected
+                .replica
+                .replication_endpoint
+                .clone_from(&local.replication_endpoint);
+        }
+        if saved.body == expected {
+            return true;
+        }
+        let Some(unit) = &self.promotion else {
+            return false;
+        };
+        expected.unit = unit.clone();
+        expected.replica.previous_role = NativeReplicaRole::Primary;
+        // Status, catch-up, End and completed promotion differ only in
+        // committed RAP progress, endpoint publication and PC retirement.
+        if local.state != NativeReplicaState::StandBy {
+            if local.first_lsn < 0 || local.last_lsn < 0 {
+                return false;
+            }
+            expected.replica.first_lsn = local.first_lsn;
+            expected.replica.last_lsn = local.last_lsn;
+            expected.replica.state = NativeReplicaState::InBuild;
+            if local.state == NativeReplicaState::Ready {
+                if local.service_endpoint.is_empty() {
+                    return false;
+                }
+                expected.replica.state = NativeReplicaState::Ready;
+                expected
+                    .replica
+                    .service_endpoint
+                    .clone_from(&local.service_endpoint);
+                if local.previous_role == NativeReplicaRole::None {
+                    expected.replica.previous_role = NativeReplicaRole::None;
+                    expected.unit.previous = Epoch::default();
+                }
+            }
+        }
+        saved.body == expected
+    }
+}
+
 #[derive(Serialize, Deserialize)]
 struct SavedNode {
     format: u32,
@@ -59,6 +127,52 @@ impl EntityState {
 }
 
 impl RestartBinding {
+    /// A second loss after a committed singleton reopen. The old owners
+    /// must be fenced again. Only the surviving FM's exact promotion, if
+    /// issued, can account for a change from the observed StandBy epoch.
+    pub async fn open_interrupted_singleton(
+        &self,
+        path: impl AsRef<Path>,
+        observed: &AddInstance,
+        promotion: Option<&DoReconfiguration>,
+        now_ticks: u64,
+        node: NodeDescription,
+        settings: Settings,
+    ) -> Result<(store::Store, PersistedReopen)> {
+        if settings.max_entities != 1
+            || !settings.persisted_local_primary
+            || observed.replica.node != self.local
+            || !reopening_singleton(observed)
+        {
+            return Err(Failure::Admission(
+                "expected interrupted persisted singleton",
+            ));
+        }
+        if let Some(request) = promotion {
+            validate_reopen_promotion(observed, request)?;
+        }
+        let recovery = SingletonRecovery {
+            observed: observed.clone(),
+            promotion: promotion.map(|r| r.configuration.unit.clone()),
+        };
+        let (store, discovery) = self
+            .open_inventory(
+                path,
+                Default::default(),
+                now_ticks,
+                node,
+                settings,
+                Some(Predecessor::Interrupted(&recovery)),
+            )
+            .await?;
+        Ok(PersistedReopen::new(
+            store,
+            discovery,
+            observed.unit.id.guid.0,
+            false,
+        ))
+    }
+
     /// The supervisor must first fence the old Node and application and retain
     /// the surviving FM's exact Ready Primary description. No clean Close or
     /// in-memory executor state is required. This is not a pair recovery path.
@@ -89,13 +203,11 @@ impl RestartBinding {
                 Some(Predecessor::CrashedPrimary(ready)),
             )
             .await?;
-        Ok((
+        Ok(PersistedReopen::new(
             store,
-            PersistedReopen {
-                discovery,
-                id: ready.unit.id.guid.0,
-                former_primary: false,
-            },
+            discovery,
+            ready.unit.id.guid.0,
+            false,
         ))
     }
 
@@ -155,17 +267,15 @@ impl RestartBinding {
                 now_ticks,
                 node,
                 settings,
-                Some(Predecessor::CrashedMember(&expected, self.local.instance)),
+                Some(Predecessor::Reserved(&expected, self.local.instance)),
             )
             .await?;
         let id = ready.unit.id.guid.0;
-        Ok((
+        Ok(PersistedReopen::new(
             store,
-            PersistedReopen {
-                discovery,
-                id,
-                former_primary: ready.replica.current_role == NativeReplicaRole::Primary,
-            },
+            discovery,
+            id,
+            ready.replica.current_role == NativeReplicaRole::Primary,
         ))
     }
 
@@ -233,14 +343,7 @@ impl RestartBinding {
                 Some(Predecessor::Retired(&expected)),
             )
             .await?;
-        Ok((
-            store,
-            PersistedReopen {
-                discovery,
-                id,
-                former_primary: false,
-            },
-        ))
+        Ok(PersistedReopen::new(store, discovery, id, false))
     }
 
     fn identity(&self) -> Result<store::Identity> {
@@ -261,6 +364,97 @@ impl RestartBinding {
 }
 
 impl PersistedReopen {
+    fn new(
+        store: store::Store,
+        discovery: StandbyDiscovery,
+        id: EntityId,
+        former_primary: bool,
+    ) -> (store::Store, Self) {
+        (
+            store.clone(),
+            Self {
+                discovery,
+                store,
+                id,
+                former_primary,
+            },
+        )
+    }
+
+    /// Retire a startup that never released Hosting. Drop the
+    /// external Store handle first, without closing it. Never reuse this
+    /// incarnation, even when the replica increment was not yet committed.
+    pub async fn restart_before_launch(
+        mut self,
+        fm: FmSession,
+        now_ticks: u64,
+        node: NodeDescription,
+    ) -> Result<(store::Store, Self)> {
+        let previous = &self.discovery.owner;
+        if fm.source != previous.source
+            || fm.generation.owner != fm.source.id
+            || fm.generation.generation <= previous.generation.generation
+        {
+            return Err(Failure::Admission("expected a fresh startup session"));
+        }
+        // Join a cancelled observer's original instance update. Do not
+        // interpret an unknown result as either Down or Opening.
+        if matches!(self.discovery.units[&self.id].reopen, Reopen::Writing(_)) {
+            self.commit_reopen().await?;
+        }
+        let ft = &self.discovery.units[&self.id];
+        let phase = match ft.reopen {
+            Reopen::Down | Reopen::Proposed => Phase::Ready,
+            Reopen::Opening => Phase::Opening,
+            _ => return Err(Failure::Unknown),
+        };
+        let value = match ft.membership.as_deref() {
+            None if self.discovery.settings.persisted_local_primary => {
+                encode(&ft.body, phase, None, false)?
+            }
+            Some(member)
+                if self.discovery.settings.persisted_pair
+                    && phase == Phase::Ready
+                    && ft.body.unit.previous == Epoch::default()
+                    && member.remote.state == NativeReplicaState::Ready =>
+            {
+                encode_membership(&ft.body, phase, member)?
+            }
+            _ => {
+                return Err(Failure::Unsupported(
+                    "cannot skip a paired replica incarnation",
+                ))
+            }
+        };
+        let expected = Record {
+            key: ft.key.clone(),
+            value,
+        };
+        let StandbyDiscovery {
+            local,
+            settings,
+            store,
+            ..
+        } = self.discovery;
+        drop(store);
+        let discovery = StandbyDiscovery::load_inventory(
+            &local,
+            fm,
+            node,
+            &mut self.store,
+            settings,
+            Some(now_ticks),
+            Some(Predecessor::Reserved(&expected, local.instance)),
+        )
+        .await?;
+        Ok(Self::new(
+            self.store,
+            discovery,
+            self.id,
+            self.former_primary,
+        ))
+    }
+
     pub fn local_node(&self) -> &NodeInstance {
         self.discovery.local_node()
     }
@@ -807,6 +1001,7 @@ pub(super) async fn prepare(
     local: &NodeInstance,
     owner: &FmSession,
     now_ticks: Option<u64>,
+    require_new_generation: bool,
 ) -> Result<(NodeInstance, u64, Option<Record>)> {
     let snapshot = execute(store, Request::Enumerate(RECORD_TYPE.into())).await?;
     let Output::Snapshot(records) = &*snapshot else {
@@ -840,6 +1035,7 @@ pub(super) async fn prepare(
         || saved.fm != owner.source
         || saved.generation <= 0
         || saved.generation > owner.generation.generation
+        || (require_new_generation && saved.generation == owner.generation.generation)
     {
         return Err(Failure::Admission("foreign or stale saved node"));
     }

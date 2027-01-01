@@ -1871,7 +1871,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R8. Live persisted execution | [R8a](#r8a-fresh-local-persisted-primary) through [R8e](#r8e-live-secondary-admission) open, restart, promote and build a live persisted pair. [R8f](#r8f-singleton-app-host-crash) through [R8k](#r8k-live-candidate-redirect) recover singleton and pair app hosts under explicit FM control. [R8l](#r8l-interrupted-live-progress) through [R8s](#r8s-repeated-and-redirected-interruptions) recover interrupted rounds through activation and End. | [Complete for bounded app-host recovery](#r8t-live-qualification). Independent Node process loss is outside this scope. |
 | R9. [Logical FM transport](ExternalRaDispatch.md#r9-logical-fm-transport) | [R9a-b](ExternalRaDispatch.md#r9a-b-typed-operations-on-configured-links) complete the configured FM, bootstrap and peer contract and native fixture checks. [R9c-d](ExternalRaDispatch.md#r9c-d-independent-progress-and-route-authority) cover bounded receipt scheduling and opt-in ordinary FM route recovery. | [R9e](ExternalRaDispatch.md#r9e-completed-copy-with-an-unsent-result) and [R9f-g](ExternalRaDispatch.md#r9f-g-later-recovery-cases) complete the live volatile scope: exact replacement build and late End replay, coordinated transfer and 3/2 failover with peer links intact. No implicit resend, FM discovery or Node restart. |
 | R10. [Replay after peer exit](#r10-replay-after-peer-exit) | R10a-c implement fenced replay, peer replacement and attach-before-start for the logical profile. | [R10d](ExternalRaDispatch.md#r10d-qualify-physical-loss) covers abrupt Primary or Secondary Node process loss, two embedded logical survivors, fresh Idle rebuild, admission and transfer to the replacement. |
-| R11. Persisted Node restart | [R11a-b](#r11a-b-persisted-singleton-node-loss) recover a stable 1/1 Primary. [R11c](#r11c-persisted-secondary-node-loss) rejoins a configured 2/1 Secondary. [R11d](#r11d-persisted-primary-node-loss) promotes the surviving Secondary and rebuilds the former Primary. | The original supervisor and FM survive. R11e: interrupted restart, including repeated process loss, remains separate. |
+| R11. Persisted Node restart | [R11a-b](#r11a-b-persisted-singleton-node-loss) recover a stable 1/1 Primary. [R11c](#r11c-persisted-secondary-node-loss) rejoins a configured 2/1 Secondary. [R11d](#r11d-persisted-primary-node-loss) promotes the surviving Secondary and rebuilds the former Primary. | [R11e](#r11e-interrupted-persisted-startup) covers abandoned startup and a second singleton process loss. The supervisor and FM must survive; repeated pair loss during Build is not qualified. |
 
 For each increment, port native state-machine cases with the same starting
 state, inputs, timers, committed state and outgoing actions. Use a scripted
@@ -3660,9 +3660,9 @@ activation, committed replica increment and Existing-mode reopen. Reads
 and writes fail until a new FM `DoReconfiguration`; then verify the
 original version, a later commit and exact reply replay.
 
-This does not recover a lost supervisor or FM, adopt an old app, restore a
-pair, or handle a second crash during startup. It is not power-loss or
-deployed NodeUp/ReplicaUp qualification.
+This does not recover a lost supervisor or FM or adopt an old app. See
+[R11e](#r11e-interrupted-persisted-startup) for another crash during startup.
+It is not power-loss or deployed NodeUp/ReplicaUp qualification.
 
 #### R11c. Persisted Secondary Node loss
 
@@ -3748,7 +3748,50 @@ writes. A second case injects a locally flushed, unreplicated barrier with
 the offline V2 writer after fencing. It requires exactly one `TruncateTail`
 at the shared LSN before copying the new suffix. This is a constructed
 divergent log, not a live partition or an application transaction undo.
-FM loss, repeated failure during recovery and data-loss epochs remain gated.
+FM loss, repeated pair loss during Build and data-loss epochs remain gated.
+
+#### R11e. Interrupted persisted startup
+
+Distinguish a retained startup that never released Hosting from a replacement
+that already launched an application. Both require a strictly newer
+generation from the same FM and a fresh Node incarnation. Neither reuses
+an earlier `NodeUpAck`, runtime, endpoint, progress sample or FM result.
+
+**Before launch.** `PersistedReopen::restart_before_launch` consumes the
+original owner, joins an already submitted replica update and compares the
+exclusive store's Node counter and exact FT with the last committed state.
+Before activation or while an increment is only proposed, keep the replica
+instance. After a committed singleton increment, retain it as the new Down
+instance; the next activation increments again. A stable pair can retry
+only before the increment commits: the surviving peer must still see the
+exact next replica instance. Never recover from an unknown write by
+resubmitting it or by manufacturing a successful result.
+
+**After launch.** The [replacement watch](HostingLocalActivation.md#interrupted-persisted-startup)
+must be captured while the new singleton Node and application are alive.
+`open_interrupted_singleton` validates the new physical fence's inventory
+before any mutation. The original Ready proof cannot authorize this load.
+Follow the [R7b promotion commits](#r7b-persisted-standby-primary-promotion)
+and [native load fixup][native-fixup]:
+
+| Observation before the second loss | Accepted durable state |
+|---|---|
+| Committed Opening, before Existing Open | Exact Opening row or its completed StandBy, not a promotion. |
+| Open StandBy | Exact StandBy, including its replication address. |
+| StandBy plus tracked explicit FM promotion | Unchanged StandBy or the matching Status, Catchup, End or completed promotion. Require the exact next epoch, roles, instance, service and phase-specific progress and endpoint fields. |
+
+Preserve the committed epoch even for an unfinished promotion. Fix up to
+Down StandBy and require fresh activation, Existing reopen and explicit
+promotion before serving. [Process cases](../../crates/samples/rust-txn-app/tests/persisted_singleton/process.rs)
+kill two successive Node owners at all six live boundaries, verify the
+acknowledged TStore version and commit a later write. The pre-launch
+case also abandons an increment observer. [SQLite cases](../../crates/libs/fube-ra/tests/entity/storage_load/restart.rs)
+reject stale generations, changed rows, untracked promotion, FM-supplied
+progress and failed increment submission. The R11c and R11d process cases
+exercise abandoned pair startup before launching the replacement.
+
+This is not recovery of an unobserved replacement, a failed supervisor,
+an incomplete initial store reservation or a second pair process loss.
 
 #### Action inventory and ownership
 

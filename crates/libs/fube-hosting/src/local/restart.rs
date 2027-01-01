@@ -15,12 +15,56 @@ pub struct PersistedHostReport {
 }
 
 impl Activation {
-    pub fn persisted_host_report(&self) -> LocalResult<PersistedHostReport> {
-        if !self.profile().persisted()
-            || !self.registered
-            || self.stopping
-            || self.failure.is_some()
+    pub fn check_before_launch(&self) -> LocalResult<()> {
+        if !self.is_persisted_successor()
+            || !self.profile().persisted()
+            || self.options.node.is_none()
+            || self.started.is_some()
+            || self.process.is_some()
+            || self.consumer_gate.is_some()
         {
+            return Err(LocalError::InvalidOptions);
+        }
+        self.persisted_work
+            .as_ref()
+            .ok_or(LocalError::Busy)?
+            .path()?;
+        Ok(())
+    }
+
+    pub fn advance_before_launch(mut self, instance: u64) -> LocalResult<Self> {
+        self.check_before_launch()?;
+        let node = self
+            .options
+            .node
+            .as_mut()
+            .ok_or(LocalError::InvalidOptions)?;
+        if instance <= node.instance {
+            return Err(LocalError::InvalidOptions);
+        }
+        node.instance = instance;
+        Ok(self)
+    }
+
+    pub fn persisted_host_report(&self) -> LocalResult<PersistedHostReport> {
+        if !self.registered {
+            return Err(LocalError::Busy);
+        }
+        self.live_host_report()
+    }
+
+    /// Pin the replacement process even before its registration reaches RA.
+    pub fn reopening_host_report(&self) -> LocalResult<PersistedHostReport> {
+        if !self.is_persisted_successor()
+            || self.profile() != Profile::PersistedStatefulPrimaryLifecycle
+        {
+            return Err(LocalError::InvalidOptions);
+        }
+        self.live_host_report()
+    }
+
+    fn live_host_report(&self) -> LocalResult<PersistedHostReport> {
+        if !self.profile().persisted() || self.stopping || self.failure.is_some() {
             return Err(LocalError::Busy);
         }
         let node = self

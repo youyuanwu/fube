@@ -21,6 +21,7 @@ struct NodeInventory {
 
 pub struct PersistedNodeWatch {
     ready: AddInstance,
+    promotion: Option<Box<DoReconfiguration>>,
     peer: Option<ra::PersistedPeer>,
     binding: ra::RestartBinding,
     host: PersistedHostWatch,
@@ -38,7 +39,9 @@ impl PersistedNodeWatch {
         let inventory: NodeInventory = decode(&report.inventory)?;
         let supported = match options.profile {
             h::local::Profile::PersistedStatefulPrimaryLifecycle => {
-                inventory.peer.0.is_none() && ra::ready_persisted_singleton(&inventory.ready)
+                inventory.peer.0.is_none()
+                    && (ra::ready_persisted_singleton(&inventory.ready)
+                        || ra::reopening_singleton(&inventory.ready))
             }
             h::local::Profile::PersistedStatefulPair => {
                 inventory.peer.0.is_some() && ra::ready_persisted_pair(&inventory.ready)
@@ -59,14 +62,32 @@ impl PersistedNodeWatch {
         }
         Ok(Self {
             ready: inventory.ready,
+            promotion: None,
             peer: inventory.peer.0,
             binding,
             host: PersistedHostWatch::observe(options, process, report.host)?,
         })
     }
 
+    /// The original Ready observation, or the non-serving StandBy for an
+    /// interrupted singleton watch. This description is never access proof.
     pub fn ready(&self) -> &AddInstance {
         &self.ready
+    }
+
+    /// Retain the exact FM intent before dispatch. This never sends the
+    /// command or authorizes a retry on the successor.
+    pub fn track_promotion(
+        &mut self,
+        fm: &ra::FmSession,
+        request: &DoReconfiguration,
+    ) -> Result<()> {
+        if *fm != self.binding.fm || self.promotion.as_deref().is_some_and(|old| old != request) {
+            return Err(Error::Unsupported);
+        }
+        ra::validate_reopen_promotion(&self.ready, request)?;
+        self.promotion = Some(Box::new(request.clone()));
+        Ok(())
     }
 
     fn check_down(&self, down: &ra::RestartBinding) -> Result<()> {
@@ -74,6 +95,8 @@ impl PersistedNodeWatch {
             || down.deployment != self.binding.deployment
             || down.fm.source != self.binding.fm.source
             || down.fm.generation.older_than(&self.binding.fm.generation)
+            || (ra::reopening_singleton(&self.ready)
+                && down.fm.generation == self.binding.fm.generation)
         {
             return Err(Error::Unsupported);
         }
@@ -102,8 +125,20 @@ impl PersistedNodeWatch {
                 &mut settings,
                 h::local::Profile::PersistedStatefulPrimaryLifecycle,
             );
-            down.open_crashed_singleton(path, &self.ready, now_ticks, description, settings)
+            if ra::reopening_singleton(&self.ready) {
+                down.open_interrupted_singleton(
+                    path,
+                    &self.ready,
+                    self.promotion.as_deref(),
+                    now_ticks,
+                    description,
+                    settings,
+                )
                 .await?
+            } else {
+                down.open_crashed_singleton(path, &self.ready, now_ticks, description, settings)
+                    .await?
+            }
         };
         PersistedStartup::attach(store, reopen, |instance| self.host.take_successor(instance)).await
     }
@@ -178,20 +213,42 @@ impl Node {
     }
 
     pub fn persisted_node_report(&self) -> Result<PersistedNodeReport> {
+        self.report_persisted(false)
+    }
+
+    /// Observe an already launched replacement before Existing Open or
+    /// on StandBy. Promotion must not yet have been dispatched.
+    pub fn interrupted_singleton_report(&self) -> Result<PersistedNodeReport> {
+        self.report_persisted(true)
+    }
+
+    fn report_persisted(&self, reopening: bool) -> Result<PersistedNodeReport> {
         let selected = self.selected.as_ref().ok_or(Error::Unsupported)?;
         let snapshot = self.snapshot(selected.unit.id.guid.0);
         let state = snapshot.committed.ok_or(Error::Busy)?;
-        if self.failure_fenced
-            || snapshot.fenced
-            || state.phase != ra::Phase::Ready
-            || !(ra::ready_persisted_singleton(&state.body)
-                || (ra::ready_persisted_pair(&state.body)
-                    && state.persisted_membership().is_some()))
-            || state.runtime.is_none()
-            || state.usage.is_none()
-        {
+        if self.failure_fenced || snapshot.fenced {
             return Err(Error::Busy);
         }
+        let live =
+            state.phase == ra::Phase::Ready && state.runtime.is_some() && state.usage.is_some();
+        let host = if reopening {
+            if !ra::reopening_singleton(&state.body)
+                || state.reconfiguration.is_some()
+                || !(live || state.phase == ra::Phase::Opening)
+            {
+                return Err(Error::Busy);
+            }
+            self.activation.reopening_host_report()?
+        } else {
+            if !live
+                || !(ra::ready_persisted_singleton(&state.body)
+                    || (ra::ready_persisted_pair(&state.body)
+                        && state.persisted_membership().is_some()))
+            {
+                return Err(Error::Busy);
+            }
+            self.activation.persisted_host_report()?
+        };
         let inventory = NodeInventory {
             ready: (*state.body).clone(),
             fm: self.fm_session().source,
@@ -204,7 +261,7 @@ impl Node {
         };
         Ok(PersistedNodeReport {
             inventory: to_vec(&inventory).map_err(|_| Error::Protocol)?,
-            host: self.activation.persisted_host_report()?,
+            host,
         })
     }
 
@@ -278,6 +335,25 @@ impl Node {
 }
 
 impl PersistedStartup {
+    /// Consume an unlaunched attempt. Drop the returned Store handle (do
+    /// not close it) first. A pair cannot skip a committed replica instance.
+    pub async fn restart_before_launch(
+        self,
+        fm: ra::FmSession,
+        now_ticks: u64,
+        description: NodeDescription,
+    ) -> Result<(Self, Store)> {
+        self.activation.check_before_launch()?;
+        let (store, reopen) = self
+            .reopen
+            .restart_before_launch(fm, now_ticks, description)
+            .await?;
+        Self::attach(store, reopen, |instance| {
+            self.activation.advance_before_launch(instance)
+        })
+        .await
+    }
+
     async fn attach(
         store: Store,
         reopen: ra::PersistedReopen,
