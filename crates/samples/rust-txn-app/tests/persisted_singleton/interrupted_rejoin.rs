@@ -1,5 +1,6 @@
 use super::*;
 use fube_txn::storage::{InformationEvent, PhysicalLogReader, RecordData, Recovery};
+use std::collections::BTreeMap;
 
 #[tokio::test]
 async fn secondary_lost_again_at_build() {
@@ -11,7 +12,12 @@ async fn secondary_lost_again_at_build() {
 
 #[tokio::test]
 async fn secondary_lost_again_during_partial_copy_apply() {
-    singleton(Scenario::Rejoin(Some(Stop::MidCopy))).await;
+    singleton(Scenario::Rejoin(Some(Stop::MidPartialCopy))).await;
+}
+
+#[tokio::test]
+async fn secondary_lost_again_during_full_copy_apply() {
+    singleton(Scenario::Rejoin(Some(Stop::MidFullCopy))).await;
 }
 
 #[tokio::test]
@@ -19,67 +25,166 @@ async fn secondary_lost_again_before_activate_delivery() {
     singleton(Scenario::Rejoin(Some(Stop::Copy))).await;
 }
 
-pub(super) async fn lagging_image(root: &Path, primary: &str, secondary: &str) -> [i64; 2] {
-    // Both voters are still live. Save the quiescent prefix before issuing
-    // either write; the unchanged pair cannot commit them after Node loss.
-    // KTL dedicated streams are sparse and can have a 200 GiB logical size.
-    assert!(std::process::Command::new("cp")
-        .args(["-a", "--sparse=always", "--"])
-        .arg(root.join("data"))
-        .arg(root.join("prefix"))
-        .status()
-        .unwrap()
-        .success());
-    let mut versions = [0; 2];
-    for (version, key) in versions.iter_mut().zip([12, 13]) {
-        *version = request(primary, "POST", &format!("large/{key}")).await["commit"]
+pub(super) async fn write_suffix(
+    root: &Path,
+    primary: &str,
+    secondary: &str,
+    registry: Option<&Path>,
+) -> BTreeMap<u8, i64> {
+    let info = request(primary, "GET", "service").await;
+    let mut versions: BTreeMap<u8, i64> =
+        serde_json::from_value(info["provider"]["rows"].clone()).unwrap();
+    assert_eq!(versions.keys().copied().collect::<Vec<_>>(), [7, 8, 9]);
+    let write = |key: u8| async move {
+        request(primary, "POST", &format!("large/{key}")).await["commit"]
             .as_i64()
-            .unwrap();
+            .unwrap()
+    };
+    if let Some(registry) = registry {
+        // Six 200 KiB writes cross 1 MiB. Wait for each registry publication
+        // separately, so the next two writes cannot enter the copied checkpoint.
+        for batch in [20..23, 23..29] {
+            let previous = fs::read(registry).unwrap();
+            for key in batch {
+                versions.insert(key, write(key).await);
+            }
+            let until = Instant::now() + WAIT;
+            while !fs::read(registry).is_ok_and(|current| current != previous) {
+                assert!(Instant::now() < until, "waiting for Primary checkpoint");
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
     }
+    for key in [12, 13] {
+        versions.insert(key, write(key).await);
+    }
+    let expected = serde_json::to_value(&versions).unwrap();
     let until = Instant::now() + WAIT;
     loop {
         let info = request(secondary, "GET", "diagnostics").await;
-        let rows = &info["provider"]["rows"];
-        if rows["12"] == versions[0] && rows["13"] == versions[1] {
+        if info["provider"]["rows"] == expected {
             break;
         }
         assert!(Instant::now() < until, "{info}");
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
-    publish(root, "suffix", serde_json::to_vec(&versions).unwrap());
+    publish(
+        root,
+        "suffix",
+        serde_json::to_vec(&[versions[&12], versions[&13]]).unwrap(),
+    );
     versions
 }
 
-pub(super) fn check_interrupted_log(
-    root: &Path,
-    id: ra::EntityId,
-    stream: Uuid,
-    shared: i64,
-    [first, last]: [i64; 2],
-) {
-    let log = failover::dedicated(root, id, pair::idle().replica, stream);
+fn is_commit(data: &RecordData) -> bool {
+    matches!(
+        data,
+        RecordData::Begin { single: true, .. }
+            | RecordData::End {
+                committed: true,
+                ..
+            }
+    )
+}
+
+fn retain_prefix(root: &Path, id: ra::EntityId, stream: Uuid, commit: i64) {
+    // Only the fenced original is edited. No provider checkpoint may contain
+    // the suffix, and the cut must end on the exact committed frame.
+    let mut log = failover::dedicated(root, id, pair::idle().replica, stream);
     let reader = PhysicalLogReader::new(log.recovered_logical_stream(stream).unwrap());
     let Recovery::Replay(plan) = reader.recover().unwrap() else {
-        panic!("missing interrupted copy log")
+        panic!("missing original Secondary log")
     };
-    let tail = plan.info().tail_lsn;
-    assert!(
-        (first..last).contains(&tail),
-        "interrupted tail {tail}, commits {first}, {last}"
-    );
-    for record in reader
+    assert!(plan.info().checkpoint_lsn < commit);
+    let end = reader
         .records()
         .map(Result::unwrap)
-        .filter(|r| r.lsn > shared)
-    {
-        match record.data {
-            RecordData::Information(InformationEvent::CopyFinished) => {
-                panic!("premature copy completion")
-            }
-            RecordData::TruncateTail => panic!("unexpected rollback at {}", record.lsn),
-            _ => {}
-        }
+        .find(|r| r.lsn == commit && is_commit(&r.data))
+        .expect("missing prefix commit");
+    log.resume_logical_stream(stream)
+        .unwrap()
+        .truncate_tail(end.next_position)
+        .unwrap();
+}
+
+fn inspect_crash<T>(root: &Path, inspect: impl FnOnce() -> T) -> T {
+    // OverlayLog::resume reconciles even staged streams. The catalog embeds
+    // absolute paths, so put sparse copies there while keeping the original
+    // inodes offline. Never move the locked work directory or provider tree.
+    let work = root.join("data");
+    let saved = root.join("crashed-logs");
+    fs::create_dir(&saved).unwrap();
+    let files: Vec<_> = fs::read_dir(&work)
+        .unwrap()
+        .map(Result::unwrap)
+        .filter(|entry| entry.file_type().unwrap().is_file())
+        .map(|entry| entry.file_name())
+        .collect();
+    for name in &files {
+        fs::rename(work.join(name), saved.join(name)).unwrap();
     }
+    assert!(std::process::Command::new("cp")
+        .args(["-a", "--sparse=always", "--"])
+        .args(files.iter().map(|name| saved.join(name)))
+        .arg(&work)
+        .status()
+        .unwrap()
+        .success());
+    let result = inspect();
+    for name in files {
+        fs::rename(saved.join(&name), work.join(name)).unwrap();
+    }
+    result
+}
+
+pub(super) fn check_interrupted_copy(
+    root: &Path,
+    id: ra::EntityId,
+    original: Uuid,
+    shared: i64,
+    [first, last]: [i64; 2],
+    full: bool,
+) -> Option<Uuid> {
+    inspect_crash(root, || {
+        let (catalog, alias) = log_catalog(root, id, pair::idle().replica);
+        assert_eq!(catalog.resolve_alias(&alias).unwrap(), Some(original));
+        assert_eq!(
+            catalog.resolve_alias(&format!("{alias}_Backup")).unwrap(),
+            None
+        );
+        let staged = catalog.resolve_alias(&format!("{alias}_Copy")).unwrap();
+        assert_eq!(staged.is_some(), full);
+        let stream = staged.unwrap_or(original);
+        let log = catalog.open_container(stream).unwrap();
+        let reader = PhysicalLogReader::new(log.recovered_logical_stream(stream).unwrap());
+        if !full {
+            let Recovery::Replay(plan) = reader.recover().unwrap() else {
+                panic!("missing interrupted copy log")
+            };
+            assert!((first..last).contains(&plan.info().tail_lsn));
+        }
+        let mut held = false;
+        for record in reader
+            .records()
+            .map(Result::unwrap)
+            .filter(|r| r.lsn > shared)
+        {
+            assert!(record.lsn < last, "copy passed the held commit");
+            held |= record.lsn == first && is_commit(&record.data);
+            match record.data {
+                RecordData::CompleteCheckpoint(_) if full => {
+                    panic!("premature Full copy publication")
+                }
+                RecordData::Information(InformationEvent::CopyFinished) => {
+                    panic!("premature copy completion")
+                }
+                RecordData::TruncateTail => panic!("unexpected rollback at {}", record.lsn),
+                _ => {}
+            }
+        }
+        assert!(held, "missing held commit in the interrupted log");
+        staged
+    })
 }
 
 async fn read(root: &Path, name: &str) -> Vec<u8> {
@@ -133,20 +238,12 @@ async fn replacement(root: &Path) {
     let commit = serde_json::from_slice(&read(root, "commit").await).unwrap();
     let (mut startup, _store) = fenced(root, &mut original, &mut watch, &binding()).await;
     let suffix = root.join("suffix");
+    let stream = sole_stream(root);
     if suffix.exists() {
         let [first, _]: [i64; 2] = serde_json::from_slice(&fs::read(&suffix).unwrap()).unwrap();
-        // Restore only the application's earlier image under the pinned
-        // directory lock. Neither SQLite nor the directory itself is replaced.
-        fs::create_dir(root.join("later")).unwrap();
-        for (from, to) in [("data", "later"), ("prefix", "data")] {
-            for entry in fs::read_dir(root.join(from)).unwrap() {
-                let entry = entry.unwrap();
-                fs::rename(entry.path(), root.join(to).join(entry.file_name())).unwrap();
-            }
-        }
+        retain_prefix(root, id, stream, commit);
         fs::write(root.join("data/hold-copy-apply"), first.to_string()).unwrap();
     }
-    let stream = current_log(root, id, pair::idle().replica);
     publish(root, "original-stream", stream.as_bytes().to_vec());
     let mut header = GenerationHeader {
         number: binding().fm.generation,
@@ -283,7 +380,7 @@ pub(super) async fn interrupt(
             .committed
             .unwrap()
             .pair_recovery_stage();
-        if cut == Stop::MidCopy && root.join("held").exists() {
+        if matches!(cut, Stop::MidPartialCopy | Stop::MidFullCopy) && root.join("held").exists() {
             let [first, _]: [i64; 2] =
                 serde_json::from_slice(&fs::read(root.join("suffix")).unwrap()).unwrap();
             assert_eq!(

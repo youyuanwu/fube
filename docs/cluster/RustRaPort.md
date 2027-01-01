@@ -1871,7 +1871,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R8. Live persisted execution | [R8a](#r8a-fresh-local-persisted-primary) through [R8e](#r8e-live-secondary-admission) open, restart, promote and build a live persisted pair. [R8f](#r8f-singleton-app-host-crash) through [R8k](#r8k-live-candidate-redirect) recover singleton and pair app hosts under explicit FM control. [R8l](#r8l-interrupted-live-progress) through [R8s](#r8s-repeated-and-redirected-interruptions) recover interrupted rounds through activation and End. | [Complete for bounded app-host recovery](#r8t-live-qualification). Independent Node process loss is outside this scope. |
 | R9. [Logical FM transport](ExternalRaDispatch.md#r9-logical-fm-transport) | [R9a-b](ExternalRaDispatch.md#r9a-b-typed-operations-on-configured-links) complete the configured FM, bootstrap and peer contract and native fixture checks. [R9c-d](ExternalRaDispatch.md#r9c-d-independent-progress-and-route-authority) cover bounded receipt scheduling and opt-in ordinary FM route recovery. | [R9e](ExternalRaDispatch.md#r9e-completed-copy-with-an-unsent-result) and [R9f-g](ExternalRaDispatch.md#r9f-g-later-recovery-cases) complete the live volatile scope: exact replacement build and late End replay, coordinated transfer and 3/2 failover with peer links intact. No implicit resend, FM discovery or Node restart. |
 | R10. [Replay after peer exit](#r10-replay-after-peer-exit) | R10a-c implement fenced replay, peer replacement and attach-before-start for the logical profile. | [R10d](ExternalRaDispatch.md#r10d-qualify-physical-loss) covers abrupt Primary or Secondary Node process loss, two embedded logical survivors, fresh Idle rebuild, admission and transfer to the replacement. |
-| R11. Persisted Node restart | [R11a-b](#r11a-b-persisted-singleton-node-loss) recover a stable 1/1 Primary. [R11c](#r11c-persisted-secondary-node-loss) rejoins a configured 2/1 Secondary. [R11d](#r11d-persisted-primary-node-loss) promotes the surviving Secondary and rebuilds the former Primary. | [R11e](#r11e-interrupted-persisted-startup) covers abandoned startup and a second singleton process loss. [R11f](#r11f-interrupted-secondary-rejoin) covers a second Secondary loss before Activate delivery. The supervisor and FM must survive. |
+| R11. Persisted Node restart | [R11a-b](#r11a-b-persisted-singleton-node-loss) recover a stable 1/1 Primary. [R11c](#r11c-persisted-secondary-node-loss) rejoins a configured 2/1 Secondary. [R11d](#r11d-persisted-primary-node-loss) promotes the surviving Secondary and rebuilds the former Primary. | [R11e](#r11e-interrupted-persisted-startup) covers abandoned startup and a second singleton process loss. [R11f](#r11f-interrupted-secondary-rejoin) covers a second Secondary loss during Partial or Full copy and before Activate delivery. The supervisor and FM must survive. |
 | R12. [Failed repair Idle retirement](#r12-failed-repair-idle-retirement) | **Planned.** In volatile 3/2, a promoted Primary counts a retired repair Idle alongside its replacement. | Supersede only the retired Idle on a fenced FM Add. [Qualify both Primary histories](ExternalRaDispatch.md#r12-failed-repair-idle-retirement) without changing the two voters or their epoch before admission. |
 
 For each increment, port native state-machine cases with the same starting
@@ -3823,27 +3823,53 @@ CC uses `AddReplica`.
 
 The [process cases](../../crates/samples/rust-txn-app/tests/persisted_singleton/interrupted_rejoin.rs)
 kill the replacement at first Build dispatch (which can be cleanup only),
-during Partial copy Apply and after successful copy before Activate delivery.
-Verify the retained KTL stream, refused writes until activation and refresh,
+during Partial or Full copy Apply, and after successful copy before
+Activate delivery. Verify refused writes until activation and refresh,
 then a replicated write. [Executor cases](../../crates/libs/fube-ra/tests/entity/persisted_build.rs)
 cover late Build, failed and mismatched removal, replay and an uncertain
 replacement commit.
 
-**Mid-copy evidence.** The unchanged pair cannot commit a suffix with one
-voter absent. Instead, save a sparse image of the Secondary's application
-files before two acknowledged TStore writes. Verify both on the original
-Secondary. After fencing it, install the earlier image under the same
-directory lock without changing SQLite. This constructs lag, not a backup
-protocol. On Existing reopen verify both writes are missing. Enable
-secondary commit Apply acknowledgment for this attempt only and hold the
+**Constructing lag.** The unchanged pair cannot commit a suffix with one
+voter absent. Write and verify the entire dictionary while both voters are
+live. Only the original Secondary uses `--retain-prefix` to keep the
+suffix out of its checkpoints. After fencing it, verify that its last
+checkpoint predates key 9, then cut the KTL logical stream at the end of
+that commit frame. This is an offline fixture operation, not a live
+rollback. Neither the provider files nor SQLite change.
+
+On Existing reopen verify the suffix is missing. Enable secondary commit
+Apply acknowledgment for this attempt only and hold the
 [dictionary notification](../../crates/samples/rust-txn-app/src/store.rs)
-for the first copied commit. Kill the Node while the Primary is still in
-Build. The recovered log must contain the first commit but not the second
-and no new `CopyFinished`. The next owner replays the first, copies the
-remainder and records exactly one `CopyFinished` before live writes.
-Verify both original versions without tail rollback or stream replacement.
-Full copy interruption, a changed activation record, a failed survivor and
-a second former-Primary loss remain unqualified.
+for key 12. Kill the Node while the Primary is still in Build. Inspect
+only sparse copies of the fenced logs: `OverlayLog::resume` reconciles
+shared and dedicated writes, and the catalog uses absolute paths. Set
+the originals aside under the directory lock and restore them before the
+next Existing Open. After rejoin, compare all Secondary rows with the
+Primary and check the original commit versions, including keys 7, 8 and 9.
+
+**Partial copy.** The interrupted log must contain key 12's commit but
+not key 13's, and no new `CopyFinished`. The next owner replays the first,
+copies the remainder and records exactly one `CopyFinished` before live
+writes, without tail rollback or stream replacement.
+
+**Full copy.** Before writing keys 12 and 13, drive two checkpoint
+intervals on the Primary and wait for each new `StateManager.cpt` to be
+published. This moves the log head past the retained prefix and keeps
+the held commit in the log suffix, not the provider snapshot. The
+first replacement receives checkpoint state and starts applying the log
+suffix. Interrupt it
+before [KTL alias publication](../runtime/FubeTxn.md#durable-full-copy-log-replacement).
+The staged `_Copy` log contains the held commit, but the base alias still
+names the original log. The next owner opens Existing as StandBy and
+recovers only the original prefix. The same-CC FM retry removes the old Idle
+and builds again; it discards the abandoned `_Copy`, publishes a different
+stream with the original as `_Backup`, and records one `CopyFinished`
+before live writes. Verify both copied checkpoint rows and the suffix at
+their acknowledged TStore versions.
+
+RA process coverage does not cut between the alias moves or between log
+and provider publication. A changed activation record, a failed survivor
+and a second former-Primary loss remain unqualified.
 
 #### R12. Failed repair Idle retirement
 

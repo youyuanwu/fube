@@ -124,6 +124,15 @@ impl IStatefulServiceReplica for Replica {
             let local_restart = self.persisted
                 && self.rpc.ip().is_loopback()
                 && std::env::args().nth(1).as_deref() == Some("--local-restart");
+            if local_restart
+                && mode == OpenMode::New
+                && std::env::args().nth(2).as_deref() == Some("--retain-prefix")
+            {
+                // Keep the initial Secondary's suffix entirely in the log for
+                // the fixture's offline cut, even as the Primary truncates.
+                upper.log.checkpoint_mb = 16;
+                upper.log.min_log_mb = 16;
+            }
             let hold = self.work.join("hold-copy-apply");
             let hold_lsn = if local_restart && mode == OpenMode::Existing && hold.is_file() {
                 Some(

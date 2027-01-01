@@ -55,6 +55,10 @@ struct Fixture(PathBuf);
 
 impl Fixture {
     fn new(target: i32) -> Self {
+        Self::with_arguments(target, "--local-restart")
+    }
+
+    fn with_arguments(target: i32, arguments: &str) -> Self {
         let root = std::env::temp_dir().join(format!("txn-singleton-{}", Uuid::new_v4()));
         fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
         let service = root.join("pkg/RustRuntimeService");
@@ -80,7 +84,7 @@ impl Fixture {
             r#"
 <ServiceManifest Name="RustRuntimeService" Version="1.0" xmlns="http://schemas.microsoft.com/2011/01/fabric">
   <ServiceTypes><StatefulServiceType ServiceTypeName="RustTxnType" HasPersistedState="true"/></ServiceTypes>
-  <CodePackage Name="Code" Version="1.0"><EntryPoint><ExeHost><Program>rust-txn-app</Program><Arguments>--local-restart</Arguments></ExeHost></EntryPoint></CodePackage>
+  <CodePackage Name="Code" Version="1.0"><EntryPoint><ExeHost><Program>rust-txn-app</Program><Arguments>{arguments}</Arguments></ExeHost></EntryPoint></CodePackage>
   <Resources><Endpoints><Endpoint Name="Rpc" Protocol="tcp" Type="Internal" Port="{port}"/></Endpoints></Resources>
 </ServiceManifest>"#
         );
@@ -221,7 +225,8 @@ enum Stop {
     Opening,
     Idle,
     Build,
-    MidCopy,
+    MidPartialCopy,
+    MidFullCopy,
     Copy,
     Confirm,
     Refresh,
@@ -574,7 +579,7 @@ async fn singleton(scenario: Scenario) {
         }
         if pair {
             if let Scenario::Rejoin(cut) = scenario {
-                crash::rejoin::run(&mut node, id, &header, cut).await;
+                crash::rejoin::run(&mut node, id, &header, cut, &work).await;
                 node.close(body.unit.id, ra::CloseMode::Close).unwrap();
                 drive_until(&mut node, |n| {
                     n.snapshot(id).committed.is_some_and(|s| s.down_standby())

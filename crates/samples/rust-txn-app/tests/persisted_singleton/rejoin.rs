@@ -11,7 +11,7 @@ mod interrupted;
 
 const CHILD: &str = "FUBE_SECONDARY_CHILD";
 
-fn current_log(root: &Path, id: ra::EntityId, replica: i64) -> Uuid {
+fn log_catalog(root: &Path, id: ra::EntityId, replica: i64) -> (fube_log::OverlayLog, String) {
     let partition = Uuid::from_bytes_le(id);
     let work = root.join("data");
     let log = fube_log::OverlayLog::resume(
@@ -19,9 +19,22 @@ fn current_log(root: &Path, id: ra::EntityId, replica: i64) -> Uuid {
         partition,
     )
     .unwrap();
-    log.resolve_alias(&format!("Log_{partition}_{replica}"))
+    (log, format!("Log_{partition}_{replica}"))
+}
+
+fn current_log(root: &Path, id: ra::EntityId, replica: i64) -> Uuid {
+    let (log, alias) = log_catalog(root, id, replica);
+    log.resolve_alias(&alias).unwrap().unwrap()
+}
+
+fn sole_stream(root: &Path) -> Uuid {
+    let mut logs = fs::read_dir(root.join("data"))
         .unwrap()
-        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.extension().is_some_and(|ext| ext == "SFLog"));
+    let path = logs.next().expect("missing dedicated stream");
+    assert!(logs.next().is_none(), "unexpected replacement stream");
+    Uuid::parse_str(path.file_stem().unwrap().to_str().unwrap()).unwrap()
 }
 
 fn binding() -> ra::RestartBinding {
@@ -327,8 +340,14 @@ pub(crate) async fn run(
     id: ra::EntityId,
     header: &GenerationHeader,
     cut: Option<Stop>,
+    primary_work: &Path,
 ) {
-    let fixture = Fixture::new(2);
+    let mid_copy = matches!(cut, Some(Stop::MidPartialCopy | Stop::MidFullCopy));
+    let fixture = if mid_copy {
+        Fixture::with_arguments(2, "--local-restart --retain-prefix")
+    } else {
+        Fixture::new(2)
+    };
     let root = &fixture.0;
     let mut child = launch(root, cut.is_some());
     admit(primary, Some(&mut child), root, id, header).await;
@@ -344,8 +363,23 @@ pub(crate) async fn run(
         assert!(Instant::now() < until);
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
-    let suffix = if cut == Some(Stop::MidCopy) {
-        Some(interrupted::lagging_image(root, address, &diagnostics).await)
+    let full = cut == Some(Stop::MidFullCopy);
+    let versions = if mid_copy {
+        let partition = Uuid::from_bytes_le(id);
+        let registry = primary_work.join(format!(
+            "{}_{}/StateManager.cpt",
+            partition.simple(),
+            original.body.replica.id
+        ));
+        Some(
+            interrupted::write_suffix(
+                root,
+                address,
+                &diagnostics,
+                full.then_some(registry.as_path()),
+            )
+            .await,
+        )
     } else {
         None
     };
@@ -356,17 +390,19 @@ pub(crate) async fn run(
         PersistedNodeWatch::observe(options(root), child.status(), down.clone(), report).unwrap()
     };
     let (startup, store) = fenced(root, &mut child, &mut watch, &down).await;
-    let original_log = current_log(root, id, pair::idle().replica);
-    if let Some(versions) = suffix {
+    let original_log = if cut.is_some() {
+        Uuid::from_slice(&fs::read(root.join("original-stream")).unwrap()).unwrap()
+    } else {
+        sole_stream(root)
+    };
+    let abandoned_copy = if let Some(versions) = &versions {
         fs::remove_file(root.join("data/hold-copy-apply")).unwrap();
-        interrupted::check_interrupted_log(root, id, original_log, commit, versions);
-    }
-    if cut.is_some() {
-        assert_eq!(
-            fs::read(root.join("original-stream")).unwrap(),
-            original_log.as_bytes()
-        );
-    }
+        let suffix = [versions[&12], versions[&13]];
+        interrupted::check_interrupted_copy(root, id, original_log, commit, suffix, full)
+    } else {
+        assert_eq!(sole_stream(root), original_log);
+        None
+    };
     let fm = primary.fm_session().source;
     let header = GenerationHeader {
         number: down.fm.generation,
@@ -390,10 +426,18 @@ pub(crate) async fn run(
         .start(&root.join("pkg"), "fabric:/Local", &[])
         .unwrap();
     let diagnostics = standby(&mut secondary, id, commit).await;
-    if let Some([first, _]) = suffix {
+    if let Some(versions) = &versions {
         let info = request(&diagnostics, "GET", "diagnostics").await;
-        assert_eq!(info["provider"]["replayed"]["12"], first);
-        assert!(info["provider"]["replayed"]["13"].is_null());
+        let provider = &info["provider"];
+        for &key in versions.keys() {
+            let marker = key.to_string();
+            if key <= 9 || (key == 12 && !full) {
+                assert_eq!(provider["replayed"][marker], versions[&key]);
+            } else {
+                assert!(provider["replayed"][&marker].is_null(), "{info}");
+                assert!(provider["rebuilt"][&marker].is_null(), "{info}");
+            }
+        }
     }
     header.number.generation += 1;
     let p = pair_inventory(primary, id, &header).await;
@@ -464,10 +508,17 @@ pub(crate) async fn run(
     let version = pending.await["commit"].as_i64().unwrap();
     assert!(version > commit);
     activation::replicate(address, &diagnostics, commit).await;
-    if let Some([first, last]) = suffix {
+    if let Some(versions) = &versions {
         let info = request(&diagnostics, "GET", "diagnostics").await;
-        assert_eq!(info["provider"]["rows"]["12"], first);
-        assert_eq!(info["provider"]["rows"]["13"], last);
+        let provider = &info["provider"];
+        let primary = request(address, "GET", "service").await;
+        assert_eq!(provider["rows"], primary["provider"]["rows"]);
+        for (key, &version) in versions {
+            assert_eq!(provider["rows"][key.to_string()], version, "{info}");
+        }
+        if full {
+            assert_eq!(provider["rebuilt"]["20"], versions[&20]);
+        }
     }
     assert_eq!(
         request(&diagnostics, "GET", "diagnostics").await["provider"]["rows"]["11"],
@@ -481,15 +532,29 @@ pub(crate) async fn run(
     })
     .await;
     retire(&mut secondary, &store).await;
-    if let Some([_, last]) = suffix {
-        let log = failover::dedicated(root, id, pair::idle().replica, original_log);
-        failover::verify_copy(log, original_log, commit, last, version, false);
+    let replica = pair::idle().replica;
+    let (catalog, alias) = log_catalog(root, id, replica);
+    let current = catalog.resolve_alias(&alias).unwrap().unwrap();
+    if let Some(abandoned) = abandoned_copy {
+        assert_ne!(current, abandoned);
+        assert_ne!(current, original_log);
+        assert!(!catalog.stream_ids().unwrap().contains(&abandoned));
+        assert_eq!(
+            catalog.resolve_alias(&format!("{alias}_Backup")).unwrap(),
+            Some(original_log)
+        );
+        assert_eq!(
+            catalog.resolve_alias(&format!("{alias}_Copy")).unwrap(),
+            None
+        );
+    } else {
+        assert_eq!(current, original_log, "unexpected full copy");
     }
-    assert_eq!(
-        current_log(root, id, pair::idle().replica),
-        original_log,
-        "unexpected full copy"
-    );
+    drop(catalog);
+    if let Some(versions) = versions {
+        let log = failover::dedicated(root, id, replica, current);
+        failover::verify_copy(log, current, commit, versions[&13], version, false);
+    }
 }
 
 async fn rebuild(
