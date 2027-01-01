@@ -5,7 +5,12 @@ use fube_txn::storage::{
 
 const PRIMARY: &str = "FUBE_PRIMARY_CHILD";
 
-fn dedicated(root: &Path, id: ra::EntityId, replica: i64, stream: Uuid) -> fube_log::RvdWriter {
+pub(super) fn dedicated(
+    root: &Path,
+    id: ra::EntityId,
+    replica: i64,
+    stream: Uuid,
+) -> fube_log::RvdWriter {
     let partition = Uuid::from_bytes_le(id);
     let work = root.join("data");
     let log = fube_log::OverlayLog::resume(
@@ -20,7 +25,7 @@ fn dedicated(root: &Path, id: ra::EntityId, replica: i64, stream: Uuid) -> fube_
     writer
 }
 
-fn verify_copy(
+pub(super) fn verify_copy(
     log: fube_log::RvdWriter,
     stream: Uuid,
     shared: i64,

@@ -1,4 +1,5 @@
 use super::*;
+use fube_txn::storage::{InformationEvent, PhysicalLogReader, RecordData, Recovery};
 
 #[tokio::test]
 async fn secondary_lost_again_at_build() {
@@ -9,8 +10,76 @@ async fn secondary_lost_again_at_build() {
 }
 
 #[tokio::test]
+async fn secondary_lost_again_during_partial_copy_apply() {
+    singleton(Scenario::Rejoin(Some(Stop::MidCopy))).await;
+}
+
+#[tokio::test]
 async fn secondary_lost_again_before_activate_delivery() {
     singleton(Scenario::Rejoin(Some(Stop::Copy))).await;
+}
+
+pub(super) async fn lagging_image(root: &Path, primary: &str, secondary: &str) -> [i64; 2] {
+    // Both voters are still live. Save the quiescent prefix before issuing
+    // either write; the unchanged pair cannot commit them after Node loss.
+    // KTL dedicated streams are sparse and can have a 200 GiB logical size.
+    assert!(std::process::Command::new("cp")
+        .args(["-a", "--sparse=always", "--"])
+        .arg(root.join("data"))
+        .arg(root.join("prefix"))
+        .status()
+        .unwrap()
+        .success());
+    let mut versions = [0; 2];
+    for (version, key) in versions.iter_mut().zip([12, 13]) {
+        *version = request(primary, "POST", &format!("large/{key}")).await["commit"]
+            .as_i64()
+            .unwrap();
+    }
+    let until = Instant::now() + WAIT;
+    loop {
+        let info = request(secondary, "GET", "diagnostics").await;
+        let rows = &info["provider"]["rows"];
+        if rows["12"] == versions[0] && rows["13"] == versions[1] {
+            break;
+        }
+        assert!(Instant::now() < until, "{info}");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    publish(root, "suffix", serde_json::to_vec(&versions).unwrap());
+    versions
+}
+
+pub(super) fn check_interrupted_log(
+    root: &Path,
+    id: ra::EntityId,
+    stream: Uuid,
+    shared: i64,
+    [first, last]: [i64; 2],
+) {
+    let log = failover::dedicated(root, id, pair::idle().replica, stream);
+    let reader = PhysicalLogReader::new(log.recovered_logical_stream(stream).unwrap());
+    let Recovery::Replay(plan) = reader.recover().unwrap() else {
+        panic!("missing interrupted copy log")
+    };
+    let tail = plan.info().tail_lsn;
+    assert!(
+        (first..last).contains(&tail),
+        "interrupted tail {tail}, commits {first}, {last}"
+    );
+    for record in reader
+        .records()
+        .map(Result::unwrap)
+        .filter(|r| r.lsn > shared)
+    {
+        match record.data {
+            RecordData::Information(InformationEvent::CopyFinished) => {
+                panic!("premature copy completion")
+            }
+            RecordData::TruncateTail => panic!("unexpected rollback at {}", record.lsn),
+            _ => {}
+        }
+    }
 }
 
 async fn read(root: &Path, name: &str) -> Vec<u8> {
@@ -63,6 +132,20 @@ async fn replacement(root: &Path) {
     let id = watch.ready().unit.id.guid.0;
     let commit = serde_json::from_slice(&read(root, "commit").await).unwrap();
     let (mut startup, _store) = fenced(root, &mut original, &mut watch, &binding()).await;
+    let suffix = root.join("suffix");
+    if suffix.exists() {
+        let [first, _]: [i64; 2] = serde_json::from_slice(&fs::read(&suffix).unwrap()).unwrap();
+        // Restore only the application's earlier image under the pinned
+        // directory lock. Neither SQLite nor the directory itself is replaced.
+        fs::create_dir(root.join("later")).unwrap();
+        for (from, to) in [("data", "later"), ("prefix", "data")] {
+            for entry in fs::read_dir(root.join(from)).unwrap() {
+                let entry = entry.unwrap();
+                fs::rename(entry.path(), root.join(to).join(entry.file_name())).unwrap();
+            }
+        }
+        fs::write(root.join("data/hold-copy-apply"), first.to_string()).unwrap();
+    }
     let stream = current_log(root, id, pair::idle().replica);
     publish(root, "original-stream", stream.as_bytes().to_vec());
     let mut header = GenerationHeader {
@@ -83,7 +166,14 @@ async fn replacement(root: &Path) {
     startup.commit_reopen().await.unwrap();
     let mut node = startup.into_node().unwrap();
     node.start(&root.join("pkg"), "fabric:/Local", &[]).unwrap();
-    standby(&mut node, id, commit).await;
+    let address = standby(&mut node, id, commit).await;
+    if suffix.exists() {
+        let info = request(&address, "GET", "diagnostics").await;
+        for key in ["12", "13"] {
+            assert!(info["provider"]["replayed"][key].is_null());
+            assert!(info["provider"]["rebuilt"][key].is_null());
+        }
+    }
     assert!(node.interrupted_secondary_report().is_err());
     header.number.generation += 1;
     let inventory = upload_pair_inventory(&mut node, id, &header).await;
@@ -103,6 +193,21 @@ async fn replacement(root: &Path) {
                 let report = node.interrupted_secondary_report().unwrap();
                 publish(root, "replacement", serde_json::to_vec(&report).unwrap());
                 publish(root, "recreated", to_vec(&body).unwrap());
+                if suffix.exists() {
+                    drive_until(&mut node, |n| {
+                        n.activation()
+                            .logs()
+                            .iter()
+                            .any(|line| line.starts_with("LOCAL_TXN_APPLY_HELD "))
+                    })
+                    .await;
+                    let logs = node.activation().logs();
+                    let held = logs
+                        .iter()
+                        .find_map(|line| line.strip_prefix("LOCAL_TXN_APPLY_HELD "))
+                        .unwrap();
+                    publish(root, "held", held.as_bytes().to_vec());
+                }
                 return drive_until(&mut node, |_| false).await;
             }
         }
@@ -139,9 +244,10 @@ pub(super) async fn interrupt(
     intent.replica.state = NativeReplicaState::InBuild;
     intent.replica.replication_endpoint.clear();
     primary
-        .add_replica_from_fm(intent, &down.fm.source, &header)
+        .add_replica_from_fm(intent.clone(), &down.fm.source, &header)
         .unwrap();
     let until = Instant::now() + WAIT;
+    let mut retry = Instant::now() + Duration::from_millis(100);
     let mut watch = None;
     'drive: loop {
         assert!(
@@ -167,9 +273,31 @@ pub(super) async fn interrupt(
                 }
                 ra::Effect::BuildIdle { .. } if cut == Stop::Build => break 'drive,
                 ra::Effect::PeerActivate { .. } if cut == Stop::Copy => break 'drive,
+                ra::Effect::PeerActivate { .. } => panic!("copy finished before interruption"),
                 ra::Effect::AddReplicaReply(_) => panic!("rejoin completed without activation"),
                 _ => {}
             }
+        }
+        let stage = primary
+            .snapshot(id)
+            .committed
+            .unwrap()
+            .pair_recovery_stage();
+        if cut == Stop::MidCopy && root.join("held").exists() {
+            let [first, _]: [i64; 2] =
+                serde_json::from_slice(&fs::read(root.join("suffix")).unwrap()).unwrap();
+            assert_eq!(
+                fs::read_to_string(root.join("held")).unwrap(),
+                format!("12 {first}")
+            );
+            assert_eq!(stage, Some(ra::PairRecoveryStage::Build));
+            break;
+        }
+        if stage == Some(ra::PairRecoveryStage::Build) && Instant::now() >= retry {
+            primary
+                .add_replica_from_fm(intent.clone(), &down.fm.source, &header)
+                .unwrap();
+            retry = Instant::now() + Duration::from_millis(100);
         }
         tokio::time::sleep(Duration::from_millis(2)).await;
     }

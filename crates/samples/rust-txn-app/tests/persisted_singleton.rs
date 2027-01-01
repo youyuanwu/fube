@@ -221,6 +221,7 @@ enum Stop {
     Opening,
     Idle,
     Build,
+    MidCopy,
     Copy,
     Confirm,
     Refresh,

@@ -344,6 +344,11 @@ pub(crate) async fn run(
         assert!(Instant::now() < until);
         tokio::time::sleep(Duration::from_millis(5)).await;
     }
+    let suffix = if cut == Some(Stop::MidCopy) {
+        Some(interrupted::lagging_image(root, address, &diagnostics).await)
+    } else {
+        None
+    };
     let mut down = binding();
     let mut watch = if let Some(cut) = cut {
         interrupted::interrupt(primary, root, &mut child, &mut down, cut, commit).await
@@ -352,6 +357,10 @@ pub(crate) async fn run(
     };
     let (startup, store) = fenced(root, &mut child, &mut watch, &down).await;
     let original_log = current_log(root, id, pair::idle().replica);
+    if let Some(versions) = suffix {
+        fs::remove_file(root.join("data/hold-copy-apply")).unwrap();
+        interrupted::check_interrupted_log(root, id, original_log, commit, versions);
+    }
     if cut.is_some() {
         assert_eq!(
             fs::read(root.join("original-stream")).unwrap(),
@@ -381,6 +390,11 @@ pub(crate) async fn run(
         .start(&root.join("pkg"), "fabric:/Local", &[])
         .unwrap();
     let diagnostics = standby(&mut secondary, id, commit).await;
+    if let Some([first, _]) = suffix {
+        let info = request(&diagnostics, "GET", "diagnostics").await;
+        assert_eq!(info["provider"]["replayed"]["12"], first);
+        assert!(info["provider"]["replayed"]["13"].is_null());
+    }
     header.number.generation += 1;
     let p = pair_inventory(primary, id, &header).await;
     let s = upload_pair_inventory(&mut secondary, id, &header).await;
@@ -450,6 +464,11 @@ pub(crate) async fn run(
     let version = pending.await["commit"].as_i64().unwrap();
     assert!(version > commit);
     activation::replicate(address, &diagnostics, commit).await;
+    if let Some([first, last]) = suffix {
+        let info = request(&diagnostics, "GET", "diagnostics").await;
+        assert_eq!(info["provider"]["rows"]["12"], first);
+        assert_eq!(info["provider"]["rows"]["13"], last);
+    }
     assert_eq!(
         request(&diagnostics, "GET", "diagnostics").await["provider"]["rows"]["11"],
         version
@@ -462,6 +481,10 @@ pub(crate) async fn run(
     })
     .await;
     retire(&mut secondary, &store).await;
+    if let Some([_, last]) = suffix {
+        let log = failover::dedicated(root, id, pair::idle().replica, original_log);
+        failover::verify_copy(log, original_log, commit, last, version, false);
+    }
     assert_eq!(
         current_log(root, id, pair::idle().replica),
         original_log,
@@ -607,8 +630,10 @@ async fn rebuild(
             assert_eq!((opens, role_changes), (1, 1));
             break;
         }
-        if (state.pair_recovery_stage() == Some(ra::PairRecoveryStage::Build)
-            || (removed && completed.is_none() && state.pair_recovery_stage().is_none()))
+        if (matches!(
+            state.pair_recovery_stage(),
+            Some(ra::PairRecoveryStage::Build | ra::PairRecoveryStage::RemoveIdle)
+        ) || (removed && completed.is_none() && state.pair_recovery_stage().is_none()))
             && Instant::now() >= retry
         {
             from_fm.fm(p, &message, false).unwrap();

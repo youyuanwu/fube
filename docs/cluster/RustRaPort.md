@@ -3822,13 +3822,28 @@ CC uses `AddReplica`.
    creation. Resume the R11c Build, Activate and refresh barriers.
 
 The [process cases](../../crates/samples/rust-txn-app/tests/persisted_singleton/interrupted_rejoin.rs)
-kill the replacement at first Build dispatch (which can be cleanup only)
-and after successful copy before Activate delivery. Verify the retained KTL
-stream, acknowledged TStore value, refused writes until activation and
-refresh, then a replicated write. [Executor cases](../../crates/libs/fube-ra/tests/entity/persisted_build.rs)
+kill the replacement at first Build dispatch (which can be cleanup only),
+during Partial copy Apply and after successful copy before Activate delivery.
+Verify the retained KTL stream, refused writes until activation and refresh,
+then a replicated write. [Executor cases](../../crates/libs/fube-ra/tests/entity/persisted_build.rs)
 cover late Build, failed and mismatched removal, replay and an uncertain
-replacement commit. This does not qualify a crash mid-copy, a changed
-activation record, a failed survivor or a second former-Primary loss.
+replacement commit.
+
+**Mid-copy evidence.** The unchanged pair cannot commit a suffix with one
+voter absent. Instead, save a sparse image of the Secondary's application
+files before two acknowledged TStore writes. Verify both on the original
+Secondary. After fencing it, install the earlier image under the same
+directory lock without changing SQLite. This constructs lag, not a backup
+protocol. On Existing reopen verify both writes are missing. Enable
+secondary commit Apply acknowledgment for this attempt only and hold the
+[dictionary notification](../../crates/samples/rust-txn-app/src/store.rs)
+for the first copied commit. Kill the Node while the Primary is still in
+Build. The recovered log must contain the first commit but not the second
+and no new `CopyFinished`. The next owner replays the first, copies the
+remainder and records exactly one `CopyFinished` before live writes.
+Verify both original versions without tail rollback or stream replacement.
+Full copy interruption, a changed activation record, a failed survivor and
+a second former-Primary loss remain unqualified.
 
 #### R12. Failed repair Idle retirement
 
