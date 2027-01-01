@@ -980,9 +980,13 @@ async fn public_factory_advertises_wildcard_listener_without_changing_replica_id
         advertised_ip
     );
     tokio::time::timeout(Duration::from_secs(3), async {
+        // Replication peers reject the initiating client's default empty ListenInstance.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let channel = furpc::Endpoint::from_shared(format!("tcp://{}", endpoint.address))
             .unwrap()
             .connection_options(furpc::ConnectionOptions::raw_only())
+            .listen_address(listener.local_addr().unwrap().to_string())
+            .unwrap()
             .connect()
             .await
             .unwrap();
