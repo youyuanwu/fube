@@ -246,6 +246,25 @@ fn ack(intent: &Configuration, index: usize, activate: bool) -> Command {
     }
 }
 
+pub(super) async fn promote_three(executor: &Executor) {
+    let intent = start(executor, 3).await;
+    run(executor, progress(executor, &intent, 2, 8)).await;
+    let mut catchup = configured(&effects(executor));
+    catchup.local.service_endpoint = "127.0.0.1:12349".into();
+    run(executor, Command::CompleteConfiguration(Box::new(catchup))).await;
+    for activate in [false, true] {
+        effects(executor);
+        run(executor, ack(&intent, 2, activate)).await;
+    }
+    let end = configured(&effects(executor));
+    assert_eq!(end.flags, NativeProxyFlags::END_RECONFIGURATION);
+    run(executor, Command::CompleteConfiguration(Box::new(end))).await;
+    assert!(matches!(
+        effects(executor).as_slice(),
+        [Effect::DoReconfigurationReply(_)]
+    ));
+}
+
 async fn reach(executor: &Executor, intent: &Configuration, stage: SwapStage) -> Vec<Effect> {
     for i in [2, 3] {
         effects(executor);

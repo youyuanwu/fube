@@ -1118,11 +1118,13 @@ Kubernetes qualification.
 
 ## R12. Failed repair Idle retirement
 
-**Planned.** Extend the [R10d process cases](#r10d-qualify-physical-loss)
-for [RA retirement on Add](RustRaPort.md#r12-failed-repair-idle-retirement).
-Keep one FM generation and both survivors alive. Run each cut with B as
-the original Primary after Secondary loss and as the promoted Primary
-after Primary loss. Launch A.2 explicitly as an Idle in both histories.
+The [six process cases](../../crates/tools/fube-cluster/src/node/report_tests/controlled/logical/process/retirement.rs)
+extend [R10d](#r10d-qualify-physical-loss) for
+[RA retirement on Add](RustRaPort.md#r12-failed-repair-idle-retirement).
+They keep one FM generation and both survivors alive. Each cut runs with
+B as the original Primary after Secondary loss and as the promoted Primary
+after Primary loss. The standalone A.2 process launches in an Idle slot
+in both histories, retaining its assigned Node and replica identities.
 
 | A.2 process exit | Required removal behavior on B |
 |---|---|
@@ -1144,8 +1146,11 @@ after Primary loss. Launch A.2 explicitly as an Idle in both histories.
    A.3 as Secondary at E+1. Verify one Secondary role transition, the
    acknowledged data and a subsequent committed write.
 
-No new Node API, wire action, RAP operation or durable store is planned.
-FM loss, partitions and further replacement failures are outside this scope.
+The fixture scripts FM cancellation and acceptance of the replayed removal
+reply. It uses the existing Node and RAP operations, then transfers the
+Primary role to A.3 to verify the acknowledged data and a new commit.
+This is not persistent FM recovery. FM loss, partitions and further
+replacement failures are outside this scope.
 
 ## Downstream integration: Kuberic
 

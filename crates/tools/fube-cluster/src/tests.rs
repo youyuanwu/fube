@@ -7194,11 +7194,25 @@ fn logical_launches(fixture: &Fixture) -> (Cluster, [Launch; 3]) {
 }
 
 async fn logical_process(loss: Loss) {
+    logical_process_case(loss, None).await;
+}
+
+#[tokio::test]
+async fn logical_node_retires_failed_repair_idle() {
+    use logical::process::Cut;
+    for loss in [Loss::PrimaryExit, Loss::SecondaryExit] {
+        for cut in [Cut::Copy, Cut::Unaccepted, Cut::Ready] {
+            logical_process_case(loss, Some(cut)).await;
+        }
+    }
+}
+
+async fn logical_process_case(loss: Loss, cut: Option<logical::process::Cut>) {
     let fixture = Fixture::new("logical-process");
     let (mut cluster, launches) = logical_launches(&fixture);
-    let result = Box::pin(logical::process::run(&launches, &cluster.config.executable, loss)).await;
+    let result = Box::pin(logical::process::run(&launches, &cluster.config.executable, loss, cut)).await;
     assert_eq!(cluster.shutdown().await["clean"], true);
-    result.unwrap_or_else(|e| panic!("{loss:?}: {e}"));
+    result.unwrap_or_else(|e| panic!("{loss:?} {cut:?}: {e}"));
 }
 
 async fn logical_three(loss: Loss) {
