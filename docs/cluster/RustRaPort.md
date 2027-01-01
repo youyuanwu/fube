@@ -1872,6 +1872,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R9. [Logical FM transport](ExternalRaDispatch.md#r9-logical-fm-transport) | [R9a-b](ExternalRaDispatch.md#r9a-b-typed-operations-on-configured-links) complete the configured FM, bootstrap and peer contract and native fixture checks. [R9c-d](ExternalRaDispatch.md#r9c-d-independent-progress-and-route-authority) cover bounded receipt scheduling and opt-in ordinary FM route recovery. | [R9e](ExternalRaDispatch.md#r9e-completed-copy-with-an-unsent-result) and [R9f-g](ExternalRaDispatch.md#r9f-g-later-recovery-cases) complete the live volatile scope: exact replacement build and late End replay, coordinated transfer and 3/2 failover with peer links intact. No implicit resend, FM discovery or Node restart. |
 | R10. [Replay after peer exit](#r10-replay-after-peer-exit) | R10a-c implement fenced replay, peer replacement and attach-before-start for the logical profile. | [R10d](ExternalRaDispatch.md#r10d-qualify-physical-loss) covers abrupt Primary or Secondary Node process loss, two embedded logical survivors, fresh Idle rebuild, admission and transfer to the replacement. |
 | R11. Persisted Node restart | [R11a-b](#r11a-b-persisted-singleton-node-loss) recover a stable 1/1 Primary. [R11c](#r11c-persisted-secondary-node-loss) rejoins a configured 2/1 Secondary. [R11d](#r11d-persisted-primary-node-loss) promotes the surviving Secondary and rebuilds the former Primary. | [R11e](#r11e-interrupted-persisted-startup) covers abandoned startup and a second singleton process loss. The supervisor and FM must survive; repeated pair loss during Build is not qualified. |
+| R12. [Failed repair Idle retirement](#r12-failed-repair-idle-retirement) | **Planned.** In volatile 3/2, a promoted Primary counts a retired repair Idle alongside its replacement. | Supersede only the retired Idle on a fenced FM Add. [Qualify both Primary histories](ExternalRaDispatch.md#r12-failed-repair-idle-retirement) without changing the two voters or their epoch before admission. |
 
 For each increment, port native state-machine cases with the same starting
 state, inputs, timers, committed state and outgoing actions. Use a scripted
@@ -3792,6 +3793,44 @@ exercise abandoned pair startup before launching the replacement.
 
 This is not recovery of an unobserved replacement, a failed supervisor,
 an incomplete initial store reservation or a second pair process loss.
+
+#### R12. Failed repair Idle retirement
+
+**Planned for volatile 3/2 `LogicalNode`, not persisted restart.** After
+[R10](#r10-replay-after-peer-exit) removes A.1 or promotes B, voters B and C
+remain at epoch E. The replacement A.2 opens as an Idle but dies before
+admission. B retains its `RemoteIdle` to replay `RemoveReplicaReply`.
+An Add for A.3 on the same Node ID misses the exact Node instance lookup.
+Appending A.3 leaves two records for E: the unchanged Primary selects only
+the Ready, unremoved Idle, but the promoted Primary counts both at
+[admission](../../crates/libs/fube-ra/src/reconfiguration.rs).
+
+**R12a. Fix the [FM Add path](../../crates/libs/fube-ra/src/peer.rs).**
+Preserve exact-instance retries. On a miss after completed Secondary
+removal or Primary failover, look for a repair Idle with the same Node ID
+and current unit. Use normal creation if absent and reject ambiguity.
+For a match require:
+
+- The same service, unit and two-voter membership, the exact new peer
+  binding and strictly higher Node instance, replica ID and replica instance.
+- An FM-owned Add, successful peer Open, successful FM-requested removal
+  with a Dropped descriptor and no remaining entry for that Node in the
+  current configuration. An unopened cleanup echo is not sufficient.
+
+Remove only A.2 in tentative state, run normal `create_remote` validation
+and publish A.3's FM request and operation with the replacement. A rejected
+or deferred Add must preserve A.2's replayable result. Leave older units,
+unrelated peers, exact stale-message checks and the one-fresh-Idle
+admission rule intact.
+
+**R12b. Qualify retirement.** Exercise both Primary histories in the
+[RA executor](../../crates/libs/fube-ra/tests/entity.rs). Reject premature
+Add during Build, while Ready but unremoved, and after pending or failed
+removal. Reject wrong bindings, non-increasing identities and a second
+live Idle without mutation. After replacement, late A.2 Open, Build,
+removal and FM results must neither change A.3 nor satisfy its admission.
+Check catch-up and the final reply, then run the
+[six process cases](ExternalRaDispatch.md#r12-failed-repair-idle-retirement).
 
 #### Action inventory and ownership
 
