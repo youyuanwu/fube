@@ -1324,6 +1324,31 @@ is unchanged. [Executor cases](../../crates/libs/fube-ra/tests/entity/repair_idl
 exercise repeated errors, a changed replica instance and a late retry
 after success.
 
+## R20. FM takeover before the first repair Idle removal
+
+The Primary has sent a successful `AddReplicaReply` for A.2. A.2 exits
+before admission, and the FM fails before cancelling the build or sending
+`RemoveReplica`. The [process cases](../../crates/tools/fube-cluster/src/node/report_tests/controlled/logical/process/retirement.rs)
+retain the exact NodeDown proof and exercise both Primary histories with
+and without prior FM acceptance of the Add reply.
+
+1. After both survivors drain, reconcile their inventories at E. The
+   Primary still reports the opened Ready Idle. Check its exact identity,
+   role and endpoint separately. Both inventories must agree on the same
+   two Ready voters. The extra Idle neither votes nor proves FM acceptance.
+2. No removal exists to retry locally and no Add reply remains queued.
+   Activate the drained survivors without replay. A delayed Add reply
+   cannot revive the fenced destination, start admission or authorize
+   replacement.
+3. The successor explicitly cancels the build and sends the first removal
+   in its own generation. Use the [FM ledger's descriptor](../../crates/tools/fube-cluster/src/fm.rs):
+   the original InBuild request if Add was not accepted, or the accepted
+   Ready descriptor including its endpoint otherwise. Require the matching
+   Dropped reply before continuing R12 replacement and admission.
+
+This case requires the earlier Add reply to have been written. It does
+not authorize discard of an unsent reply or an unfinished copy.
+
 ## Downstream integration: Kuberic
 
 For R9, migrate typed operations on configured links before opting fresh

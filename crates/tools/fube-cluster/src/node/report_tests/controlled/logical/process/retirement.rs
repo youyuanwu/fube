@@ -1,4 +1,4 @@
-//! R12-R19: replacements exit before admission. Keep the two
+//! R12-R20: replacements exit before admission. Keep the two
 //! voters through explicit removal and reassignment, with or without FM loss.
 use super::*;
 
@@ -21,6 +21,8 @@ pub(crate) enum Cut {
     RetryFull,
     FailedRemoval,
     LateRemovalError,
+    BeforeRemovalUnaccepted,
+    BeforeRemovalReady,
 }
 
 impl Cut {
@@ -85,6 +87,7 @@ pub(super) async fn exercise(
             | Cut::RetryApplied
             | Cut::RetryChain
             | Cut::LateRemovalError
+            | Cut::BeforeRemovalReady
     );
     if copying {
         fs::write(work.join("local-copy-state.block"), b"hold").map_err(err)?;
@@ -149,15 +152,13 @@ pub(super) async fn exercise(
     if accepted {
         ledger.idle_reply(leader, late.take().unwrap())?;
     }
+    let before_removal = matches!(cut, Cut::BeforeRemovalUnaccepted | Cut::BeforeRemovalReady);
     let repair = ledger.repair.as_mut().unwrap();
-    assert!(!repair.unknown && repair.configuration.is_none());
-    let mut remove = build.clone();
-    if let Some(ready) = &repair.build.reply {
-        remove.replica = ready.replica.clone();
+    assert!(!repair.unknown && !repair.build.cancelled && repair.configuration.is_none());
+    if !before_removal {
+        repair.build.cancelled = true;
+        assert!(ledger.start_repair_configuration(Instant::now())?.is_none());
     }
-    assert_eq!(remove.replica.state == NativeReplicaState::Ready, accepted);
-    repair.build.cancelled = true;
-    assert!(ledger.start_repair_configuration(Instant::now())?.is_none());
     assert_eq!(ledger.current_membership()?, survivors);
 
     let placement = Placement {
@@ -218,11 +219,37 @@ pub(super) async fn exercise(
         .replace_peer_after_fencing(&launch.node, replacement(&exited.1))
         .is_err());
     assert!(ledger.prepare_node_restart(lost).is_err());
+    if before_removal {
+        assert!(!ledger.repair.as_ref().unwrap().build.cancelled);
+        assert!(ledger.start_repair_configuration(Instant::now())?.is_none());
+        Box::pin(recover_before_removal(
+            primary, voter, &exited, &survivors, &build,
+        ))
+        .await?;
+        assert!(ledger.prepare_node_restart(lost).is_err());
+    }
     if let Some(reply) = late {
         ledger.idle_reply(leader, reply)?;
         assert!(ledger.repair.as_ref().unwrap().build.reply.is_none());
     }
-    let message = || remove_replica_message(&remove, &launch.generation).map_err(err);
+    assert!(ledger.start_repair_configuration(Instant::now())?.is_none());
+    let repair = ledger.repair.as_mut().unwrap();
+    assert!(!repair.unknown && repair.configuration.is_none());
+    let mut remove = repair.build.body.clone();
+    remove.replica = repair
+        .idle_description()
+        .ok_or("missing FM Idle descriptor")?
+        .clone();
+    if accepted {
+        assert_eq!(remove.replica, remote.add_reply().unwrap().replica);
+    } else {
+        assert_eq!(remove, build);
+    }
+    if before_removal {
+        repair.build.cancelled = true;
+    }
+    let generation = primary.launch.generation.clone();
+    let message = || remove_replica_message(&remove, &generation).map_err(err);
     if copying {
         primary.input(message()?).await?;
         let retired = work.join("local-copy-state.retired");
@@ -307,6 +334,75 @@ pub(super) async fn exercise(
         fs::remove_file(work.join(format!("local-idle-removal{suffix}"))).map_err(err)?;
     }
     Ok(exited)
+}
+
+async fn recover_before_removal(
+    primary: &mut Participant,
+    voter: &mut Participant,
+    (closed, old): &(BindingId, Placement),
+    survivors: &Configuration,
+    build: &AddReplica,
+) -> Result<()> {
+    let state = primary.owner.control().snapshot().committed.unwrap();
+    let idle = state.remote_idle(&old.node).unwrap();
+    assert!(idle.ready && idle.removal.is_none());
+    let ready = idle.add_reply().unwrap();
+    assert_eq!(idle.fm_request.as_deref(), Some(build));
+    assert!(primary.owner.pending().drained);
+    let prior = primary.launch.generation.clone();
+    primary.reconnect().await?;
+    voter.reconnect().await?;
+    pump(primary, voter, |p, v| {
+        p.owner.inventory_ready() && v.owner.inventory_ready()
+    })
+    .await?;
+    assert_eq!(primary.launch.generation, voter.launch.generation);
+    assert_eq!(
+        primary.owner.control().generation_state().receive,
+        prior.number
+    );
+    assert_eq!(
+        voter.owner.control().generation_state().receive,
+        prior.number
+    );
+    // No removal was applied by the old FM. A local retry cannot create one.
+    assert!(primary
+        .owner
+        .retry_pending_removal_after_peer_exit(primary.fm_id, *closed, old, build)
+        .is_err());
+    let mut leader = primary
+        .inventory()
+        .await?
+        .ok_or("missing Primary inventory")?;
+    let secondary = voter.inventory().await?.ok_or("missing voter inventory")?;
+    assert!(leader.report_from_primary && !secondary.report_from_primary);
+    let index = leader
+        .replicas
+        .0
+        .iter()
+        .position(|r| r.description.node == old.node)
+        .ok_or("missing exited repair Idle")?;
+    let reported = leader.replicas.0.remove(index).description;
+    let mut expected = ready.replica;
+    expected.first_lsn = -1;
+    expected.last_lsn = -1;
+    assert_eq!(reported, expected);
+    assert_eq!(reported.current_role, NativeReplicaRole::Idle);
+    assert_eq!(reported.state, NativeReplicaState::Ready);
+    check_membership(&leader, survivors)?;
+    check_membership(&secondary, survivors)?;
+    voter.owner.activate_fm(voter.fm_id)?;
+    primary.owner.activate_fm(primary.fm_id)?;
+    assert_eq!(
+        primary.owner.control().snapshot().committed.as_ref(),
+        Some(&state)
+    );
+    assert!(primary.owner.control().offers().is_empty());
+    assert!(primary
+        .owner
+        .replace_peer_after_fencing(&old.node, replacement(old))
+        .is_err());
+    Ok(())
 }
 
 async fn recover_removal(
