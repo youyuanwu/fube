@@ -1,6 +1,8 @@
 use super::*;
 use std::sync::Arc;
 
+mod evidence;
+
 pub(super) struct Replay {
     binding: BindingId,
     session: ra::FmSession,
@@ -106,13 +108,9 @@ impl LogicalNode {
         self.check_route()?;
         let snapshot = self.inner.snapshot();
         if snapshot.fenced
-            || !snapshot.committed.is_some_and(|state| {
-                self.repair_removal(&state, predecessor).is_some_and(|m| {
-                    state.pending_repair_removal() == Some(m)
-                        && m.fm_request.as_deref() == Some(request)
-                        && m.fm_operation == self.inner.node.applied_intent.map(|(_, op)| op)
-                })
-            })
+            || !snapshot
+                .committed
+                .is_some_and(|state| self.matches_pending_removal(&state, predecessor, request))
         {
             return Err("expected the exact pending repair removal".into());
         }
@@ -200,16 +198,7 @@ impl LogicalNode {
             .committed
             .ok_or("missing committed replica")?;
         let result = self.held_result(held, exited, &state)?;
-        if result.entity != self.inner.ingress.partition.guid.0
-            || !self.inner.node.matches_rap_result(result)
-            || !state.fm_primary
-            || state.body.service.persisted
-            || state.body.replica.node != self.inner.ingress.local.node
-            || state.body.replica.current_role != NativeReplicaRole::Primary
-            || !state.body.replica.up
-            || state.body.replica.state != NativeReplicaState::Ready
-            || !self.completed_result(&state, result, loss.map(|(_, old)| old))
-        {
+        if !self.completed_result(&state, result, loss.map(|(_, old)| old)) {
             return Err("expected one committed successful RAP result".into());
         }
         if loss.is_some_and(|(id, old)| !self.closed_peer(id, old)) {
@@ -224,170 +213,6 @@ impl LogicalNode {
             command: None,
         });
         Ok(())
-    }
-
-    fn repair_removal<'a>(
-        &self,
-        state: &'a ra::EntityState,
-        old: &Placement,
-    ) -> Option<&'a ra::RemoteRemoval> {
-        let idle = state.remote_idle(&old.node)?;
-        let removal = idle.removal.as_ref()?;
-        let opened = idle.reply.as_ref()?;
-        let mut stable = state.configuration.clone()?;
-        if state.phase != ra::Phase::Ready
-            || !state.fm_primary
-            || state.body.service.persisted
-            || !self.inner.ingress.local.matches(&state.body.replica)
-            || state.body.replica.current_role != NativeReplicaRole::Primary
-            || stable.unit != state.body.unit
-            || stable.service != state.body.service
-            || idle.ready
-            || idle.fm_request.as_deref() != Some(&idle.body.replica.0)
-            || idle.body.replica.0.unit != stable.unit
-            || idle.body.replica.0.service != stable.service
-            || opened.error != 0
-            || !old.matches(&opened.replica)
-            || removal.body != state.body
-            || !old.matches(&removal.replica)
-            || removal.replica.current_role != NativeReplicaRole::Idle
-            || removal.replica.state != NativeReplicaState::Dropped
-            || removal.fm_operation.is_none()
-        {
-            return None;
-        }
-        // InDrop is still in the Primary's view until RAP succeeds. Compare
-        // the other two members with the completed original loss, not A.2.
-        if removal.result != Some(0) {
-            let index = stable
-                .replicas
-                .0
-                .iter()
-                .position(|r| r == &removal.replica)?;
-            stable.replicas.0.remove(index);
-        }
-        self.completed_peer_loss(state, old, &stable, true)
-            .then_some(removal)
-    }
-
-    fn completed_peer_loss(
-        &self,
-        state: &ra::EntityState,
-        old: &Placement,
-        stable: &Configuration,
-        repair: bool,
-    ) -> bool {
-        let ingress = &self.inner.ingress;
-        if (stable.unit.target, stable.unit.minimum) != (3, 2)
-            || ingress.peers.len() != 2
-            || !ingress.peers.contains(old)
-        {
-            return false;
-        }
-        let (intent, previous) = if let Some(s) = state
-            .swap
-            .as_ref()
-            .filter(|s| s.body.unit.current == stable.unit.current)
-        {
-            if !ra::completed_primary_failover(state) || s.error != 0 || &s.body != stable {
-                return false;
-            }
-            (&s.intent, NativeReplicaRole::Primary)
-        } else {
-            let Some(c) = state.reconfiguration.as_ref().filter(|c| {
-                c.secondary_loss && c.stage == ra::ConfigurationStage::Complete && c.error == 0
-            }) else {
-                return false;
-            };
-            (&c.request, NativeReplicaRole::Secondary)
-        };
-        let mut unit = intent.unit.clone();
-        unit.previous = Epoch::default();
-        unit == stable.unit
-            && intent.service == stable.service
-            && intent.replicas.0.len() == 3
-            && intent.replicas.0.iter().any(|r| {
-                (if repair {
-                    old.node.id == r.node.id
-                        && old.node.instance > r.node.instance
-                        && old.replica > r.id
-                        && old.incarnation > r.instance
-                } else {
-                    old.matches(r)
-                }) && r.previous_role == previous
-                    && r.current_role == NativeReplicaRole::None
-                    && !r.up
-                    && r.state == NativeReplicaState::Dropped
-            })
-            && stable.replicas.0.len() == 2
-            && std::iter::once(&ingress.local)
-                .chain(&ingress.peers)
-                .filter(|p| p.node != old.node)
-                .all(|p| Self::surviving_member(p, intent, stable))
-    }
-
-    fn surviving_member(peer: &Placement, intent: &Configuration, stable: &Configuration) -> bool {
-        let Some(member) = stable.replicas.0.iter().find(|r| peer.matches(r)) else {
-            return false;
-        };
-        member.up
-            && member.state == NativeReplicaState::Ready
-            && member.current_role.is_active()
-            && intent
-                .replicas
-                .0
-                .iter()
-                .any(|r| peer.matches(r) && r.up && r.current_role == member.current_role)
-    }
-
-    fn completed_result(
-        &self,
-        state: &ra::EntityState,
-        result: &ra::Dispatched,
-        exited: Option<&Placement>,
-    ) -> bool {
-        match &result.effect {
-            ra::Effect::RemoveReplicaReply(reply) if reply.error == 0 => {
-                exited.is_some_and(|old| {
-                    old.matches(&reply.replica)
-                        && self.repair_removal(state, old).is_some_and(|m| {
-                            let intent = if m.rap_operation == Some(result.operation) {
-                                m.fm_operation
-                            } else {
-                                Some(result.operation)
-                            };
-                            intent == self.inner.node.applied_intent.map(|(_, op)| op)
-                        })
-                })
-            }
-            ra::Effect::AddReplicaReply(reply) if reply.error == 0 && exited.is_none() => {
-                state.remote_idle(&reply.replica.node).is_some_and(|r| {
-                    r.fm_operation.is_some()
-                        && r.fm_operation == self.inner.node.applied_intent.map(|(_, op)| op)
-                        && r.fm_request.as_ref().is_some_and(|request| {
-                            request.unit == state.body.unit && request.service == state.body.service
-                        })
-                        && r.ready
-                        && r.build
-                            .as_ref()
-                            .is_some_and(|b| b.result == Some(0) && b.body == state.body)
-                        && r.add_reply().as_ref() == Some(reply)
-                })
-            }
-            ra::Effect::DoReconfigurationReply(reply) if reply.error == 0 => {
-                state.configuration.as_ref().is_some_and(|stable| {
-                    stable.unit == state.body.unit
-                        && stable.service == state.body.service
-                        && stable.unit.previous == Epoch::default()
-                        && stable.unit == reply.unit
-                        && stable.replicas == reply.replicas
-                        && stable.replicas.0.contains(&state.body.replica)
-                        && exited
-                            .is_none_or(|old| self.completed_peer_loss(state, old, stable, false))
-                })
-            }
-            _ => false,
-        }
     }
 
     fn current_replay(&self) -> Result<&Replay> {

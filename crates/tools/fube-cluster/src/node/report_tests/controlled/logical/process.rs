@@ -418,6 +418,20 @@ async fn replace(
     result.and(fresh.shutdown().await)
 }
 
+fn retry_build(
+    ledger: &mut Ledger,
+    leader: usize,
+    tick: &mut Instant,
+    build: &AddReplica,
+) -> Result<AddReplica> {
+    *tick += Duration::from_secs(11);
+    let retry = ledger
+        .idle_retry(leader, *tick)
+        .ok_or("missing FM repair retry")?;
+    assert_eq!(&retry, build);
+    Ok(retry)
+}
+
 async fn rebuild(
     ledger: &mut Ledger,
     primary: &mut Participant,
@@ -472,11 +486,7 @@ async fn rebuild(
             if build_held(primary) {
                 break;
             }
-            tick += Duration::from_secs(11);
-            let retry = ledger
-                .idle_retry(leader, tick)
-                .ok_or("missing FM repair retry")?;
-            assert_eq!(retry, build);
+            let retry = retry_build(ledger, leader, &mut tick, &build)?;
             primary
                 .input(add_replica_message(&retry, &launch.generation).map_err(err)?)
                 .await?;
@@ -492,10 +502,7 @@ async fn rebuild(
             ActionKind::AddReplicaReply,
         ))
         .await?;
-        let retry = ledger
-            .idle_retry(leader, tick + Duration::from_secs(11))
-            .ok_or("missing retained build intent")?;
-        assert_eq!(retry, build);
+        let retry = retry_build(ledger, leader, &mut tick, &build)?;
         replay(primary, voter, Loss::Unsent, None, &before, |header, _| {
             add_replica_message(&retry, header).map_err(err)
         })
