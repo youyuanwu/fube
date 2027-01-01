@@ -13,9 +13,19 @@ pub(super) async fn recover_before_removal(
     let (closed, old) = exited;
     let state = primary.owner.control().snapshot().committed.unwrap();
     let idle = state.remote_idle(&old.node).unwrap();
-    assert!(idle.ready && idle.removal.is_none());
-    let ready = idle.add_reply().unwrap();
-    assert_eq!(ready.replica.node, old.node);
+    assert!(idle.removal.is_none());
+    let reported = if stage == Build::Copying {
+        assert!(!idle.ready && idle.add_reply().is_none());
+        assert_eq!(idle.build.as_ref().unwrap().result, None);
+        assert!(!primary.owner.inventory_ready());
+        let opened = &idle.reply.as_ref().unwrap().replica;
+        assert_eq!(opened.state, NativeReplicaState::InBuild);
+        opened.clone()
+    } else {
+        assert!(idle.ready);
+        idle.add_reply().unwrap().replica
+    };
+    assert_eq!(reported.node, old.node);
     assert_eq!(idle.fm_request.as_deref(), Some(build));
     let before = primary.owner.pending();
     assert_eq!(before.drained, stage != Build::Unsent);
@@ -40,8 +50,9 @@ pub(super) async fn recover_before_removal(
         .owner
         .retry_pending_removal_after_peer_exit(primary.fm_id, *closed, old, build)
         .is_err());
-    reconcile_inventories(primary, voter, survivors, Some(ready.replica.clone())).await?;
+    reconcile_inventories(primary, voter, survivors, Some(reported)).await?;
     if stage == Build::Unsent {
+        let ready = idle.add_reply().unwrap();
         Box::pin(replay_exited_add(
             primary,
             voter,
@@ -54,6 +65,12 @@ pub(super) async fn recover_before_removal(
         .await?;
     } else {
         primary.owner.activate_fm(primary.fm_id)?;
+    }
+    if stage == Build::Copying {
+        assert!(primary.work().join("local-copy-state.held").exists());
+        assert!(!primary.work().join("local-copy-state.retired").exists());
+        assert!(primary.traffic.idle_adds.is_empty());
+        assert!(primary.traffic.idle_removals.is_empty());
     }
     assert_eq!(
         primary.owner.control().snapshot().committed.as_ref(),
@@ -490,7 +507,10 @@ async fn reconcile_inventories(
         expected.last_lsn = -1;
         assert_eq!(reported, expected);
         assert_eq!(reported.current_role, NativeReplicaRole::Idle);
-        assert_eq!(reported.state, NativeReplicaState::Ready);
+        assert!(matches!(
+            reported.state,
+            NativeReplicaState::Ready | NativeReplicaState::InBuild
+        ));
     }
     check_membership(&leader, stable)?;
     check_membership(&secondary, stable)?;

@@ -1377,6 +1377,32 @@ first try a premature removal, then recover the preserved action on a
 fresh route under both Primary histories. This does not cover unfinished
 copy or multiple held Add replies.
 
+## R22. FM takeover during unfinished repair copy
+
+A.2 has opened, but copy is still running when A.2 exits and the FM
+fails. No `RemoveReplica` has been sent. OpenSF
+`GenerationStateManager::GetLfumProcessor` calls
+`FailoverUnit::TryGetConfigurationInternal`, which reports the remote
+replicas of an open FT. A generation proposal does not cancel a build.
+
+1. Verify physical exit and join the peer links. With the original
+   survivor link intact, the [logical owner](../../crates/libs/fube-node/src/control/controlled/logical/replay/evidence.rs)
+   can report the exact opened InBuild Idle alongside the two voters.
+   Check its identity and endpoint, not a Ready or Dropped substitute.
+   The other survivor reports just the voters. This exception does not
+   apply to unresolved peer creation, reconfiguration or live copy.
+2. Complete the generation exchange and activate with the build unchanged.
+   Inventory neither admits the Idle nor starts cleanup. Only the active
+   FM's `RemoveReplica` starts InDrop and sends `ReplicatorRemoveIdleReplica`
+   to RAP (`ReconfigurationAgent::RemoveReplicaMessageProcessor`).
+3. If the first call only cancels copy, the FM retries `RemoveReplica`.
+   Wait for successful RAP completion and a matching `RemoveReplicaReply`
+   before reassignment. Cancellation alone is not a removal result.
+
+The [process cases](../../crates/tools/fube-cluster/src/node/report_tests/controlled/logical/process/retirement/takeover.rs)
+hold copy across inventory and activation under both Primary histories.
+The host still owns exit verification: closing a link is not NodeDown.
+
 ## Downstream integration: Kuberic
 
 For R9, migrate typed operations on configured links before opting fresh

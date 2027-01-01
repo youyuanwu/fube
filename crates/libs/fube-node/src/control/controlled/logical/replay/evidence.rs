@@ -7,6 +7,61 @@ enum LostPeer {
 }
 
 impl LogicalNode {
+    // LFUM reports the Primary's committed InBuild view. It does not cancel
+    // copy, mark the destination down or imply a completed Add.
+    pub(in super::super) fn reportable_repair_copy(
+        &self,
+        state: &ra::EntityState,
+        idle: &ra::RemoteIdle,
+    ) -> bool {
+        let Some(opened) = idle.reply.as_ref().filter(|r| r.error == 0) else {
+            return false;
+        };
+        let Some(peer) = self
+            .inner
+            .peers
+            .iter()
+            .find(|p| p.closed() && p.link.remote() == &idle.target)
+        else {
+            return false;
+        };
+        let request = &idle.body.replica.0;
+        let Some(old) = self
+            .inner
+            .ingress
+            .peers
+            .iter()
+            .find(|p| p.node == idle.target)
+        else {
+            return false;
+        };
+        matches!(
+            self.phase,
+            RoutePhase::Negotiating | RoutePhase::Reconciling
+        ) && state.fm_primary
+            && !state.body.service.persisted
+            && state.body.replica.current_role == NativeReplicaRole::Primary
+            && state.body.replica.up
+            && state.body.replica.state == NativeReplicaState::Ready
+            && !idle.ready
+            && idle.fm_request.as_deref() == Some(request)
+            && request.unit == state.body.unit
+            && request.service == state.body.service
+            && old.matches(&request.replica)
+            && idle.fm_operation.is_some()
+            && idle.fm_operation == self.inner.node.applied_intent.map(|(_, op)| op)
+            && idle
+                .build
+                .as_ref()
+                .is_some_and(|b| b.body == state.body && b.result.is_none())
+            && old.matches(&opened.replica)
+            && opened.replica.current_role == NativeReplicaRole::Idle
+            && opened.replica.state == NativeReplicaState::InBuild
+            && self.repair_survivors(state, old, Some(&opened.replica))
+            && self.recovery_ready(Some(peer.id))
+            && self.inner.pending_fm_replies().next().is_none()
+    }
+
     pub(super) fn matches_pending_removal(
         &self,
         state: &ra::EntityState,
@@ -66,7 +121,7 @@ impl LogicalNode {
         {
             return false;
         }
-        // Ready and InDrop Idles still appear in the Primary's configuration.
+        // InBuild, Ready and InDrop Idles still appear in the Primary's configuration.
         // Exclude only the exact descriptor when proving the two survivors.
         if let Some(replica) = extra {
             let Some(index) = stable.replicas.0.iter().position(|r| r == replica) else {

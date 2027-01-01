@@ -225,6 +225,11 @@ pub(super) async fn cancel_copy(
     })
     .await?;
     assert!(primary.traffic.idle_adds.is_empty());
+    assert!(primary.traffic.idle_removals.is_empty());
+    let state = primary.owner.control().snapshot().committed.unwrap();
+    let pending = state.pending_repair_removal().unwrap();
+    assert_eq!(pending.fm_request.as_deref(), Some(remove));
+    assert!(pending.result.is_none());
     fs::remove_file(work.join("local-copy-state.block")).map_err(err)?;
     fs::remove_file(work.join("local-copy-state.held")).map_err(err)?;
     fs::remove_file(retired).map_err(err)?;

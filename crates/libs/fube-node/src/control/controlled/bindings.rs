@@ -331,6 +331,13 @@ impl ControlledNode {
     }
 
     pub(super) fn continuation(&self) -> Result<Option<Box<Configuration>>> {
+        self.continuation_with_inventory(|_, _| false)
+    }
+
+    pub(super) fn continuation_with_inventory(
+        &self,
+        reportable: impl Fn(&ra::EntityState, &ra::RemoteIdle) -> bool,
+    ) -> Result<Option<Box<Configuration>>> {
         let snapshot = self.snapshot();
         if snapshot.fenced {
             return Err("fenced replica".into());
@@ -343,7 +350,10 @@ impl ControlledNode {
                 r.removal
                     .as_ref()
                     .is_some_and(|removal| removal.result.is_none())
-                    || (r.removal.is_none() && r.fm_request.is_some() && r.add_reply().is_none())
+                    || (r.removal.is_none()
+                        && r.fm_request.is_some()
+                        && r.add_reply().is_none()
+                        && !reportable(&state, r))
             })
             || state
                 .swap

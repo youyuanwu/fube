@@ -1,4 +1,4 @@
-//! R12-R21: replacements exit before admission. Keep the two
+//! R12-R22: replacements exit before admission. Keep the two
 //! voters through explicit removal and reassignment, with or without FM loss.
 use super::*;
 
@@ -70,6 +70,7 @@ pub(crate) enum Cut {
     BeforeRemovalUnaccepted,
     BeforeRemovalReady,
     BeforeRemovalUnsent,
+    BeforeRemovalCopy,
 }
 
 impl Cut {
@@ -85,6 +86,7 @@ impl Cut {
             Self::BeforeRemovalUnaccepted => (Unaccepted, BeforeRemoval),
             Self::BeforeRemovalReady => (Accepted, BeforeRemoval),
             Self::BeforeRemovalUnsent => (Build::Unsent, BeforeRemoval),
+            Self::BeforeRemovalCopy => (Copying, BeforeRemoval),
             Self::Cancelled => (Copying, DuringRemoval(Removal::Cancelled)),
             Self::Removing => (Unaccepted, DuringRemoval(Removal::Removing)),
             Self::Unsent => (Accepted, DuringRemoval(Removal::Unsent)),

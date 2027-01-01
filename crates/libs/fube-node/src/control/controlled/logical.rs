@@ -270,7 +270,7 @@ impl LogicalNode {
                 if duplicate || header != link.generation() {
                     return Err("generation update outside logical FM grant".into());
                 }
-                // Do not freeze an incomplete copy or a private transition.
+                // Do not freeze a private transition or unresolved peer traffic.
                 if !self.inventory_ready() {
                     self.retained = Some(Box::new(frame));
                     return Ok(());
@@ -326,7 +326,13 @@ impl LogicalNode {
                         && c.request.unit == s.body.unit
                 });
         }
-        s.pending_repair_removal().is_none() && matches!(self.inner.continuation(), Ok(None))
+        s.pending_repair_removal().is_none()
+            && matches!(
+                self.inner.continuation_with_inventory(
+                    |state, idle| self.reportable_repair_copy(state, idle)
+                ),
+                Ok(None)
+            )
     }
 
     /// Check every participant before sending any GenerationUpdate. A local
