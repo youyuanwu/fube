@@ -201,7 +201,7 @@ enum Scenario {
     Promote,
     Build,
     Activate,
-    Rejoin,
+    Rejoin(Option<Stop>),
     RecoverPair(Recovery),
 }
 
@@ -382,7 +382,7 @@ async fn singleton(scenario: Scenario) {
     let restart = scenario != Scenario::Fresh;
     let pair = matches!(
         scenario,
-        Scenario::Build | Scenario::Activate | Scenario::Rejoin | Scenario::RecoverPair(_)
+        Scenario::Build | Scenario::Activate | Scenario::Rejoin(_) | Scenario::RecoverPair(_)
     );
     let fixture = Fixture::new(if pair { 2 } else { 1 });
     let work = fixture.0.join("data");
@@ -572,8 +572,8 @@ async fn singleton(scenario: Scenario) {
             .await;
         }
         if pair {
-            if scenario == Scenario::Rejoin {
-                crash::rejoin::run(&mut node, id, &header).await;
+            if let Scenario::Rejoin(cut) = scenario {
+                crash::rejoin::run(&mut node, id, &header, cut).await;
                 node.close(body.unit.id, ra::CloseMode::Close).unwrap();
                 drive_until(&mut node, |n| {
                     n.snapshot(id).committed.is_some_and(|s| s.down_standby())

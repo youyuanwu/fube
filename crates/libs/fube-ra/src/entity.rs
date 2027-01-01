@@ -170,6 +170,21 @@ pub fn ready_persisted_pair(body: &AddInstance) -> bool {
             && !body.replica.service_endpoint.is_empty())
 }
 
+/// Same-CC Secondary after its Idle Open, before activation.
+pub fn interrupted_secondary(body: &AddInstance) -> bool {
+    let replica = &body.replica;
+    valid_persisted_replica(body, 2)
+        && body.unit.previous == body.unit.current
+        && body.unit.current != Epoch::default()
+        && replica.previous_role == NativeReplicaRole::Secondary
+        && replica.current_role == NativeReplicaRole::Idle
+        && replica.state == NativeReplicaState::InBuild
+        && replica.up
+        && replica.version == body.service.version
+        && replica.service_endpoint.is_empty()
+        && !replica.replication_endpoint.is_empty()
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 pub struct PersistedPeer {
     remote: Replica,
@@ -352,6 +367,7 @@ pub struct PersistedReopen {
     store: store::Store,
     id: EntityId,
     former_primary: bool,
+    interrupted_secondary: Option<Box<Replica>>,
 }
 
 /// Profiles for the separate volatile handoff protocol.
@@ -908,6 +924,7 @@ pub enum PairRecoveryStage {
     GetLsn,
     Catchup,
     OpenIdle,
+    RemoveIdle,
     Build,
     ConfirmBuild,
     Refresh,
@@ -1185,6 +1202,7 @@ struct View {
     persisted_failover: Option<persisted_failover::Loss>,
     persisted_return: Option<persisted_failover::Return>,
     former_primary: bool,
+    interrupted_secondary: Option<Box<Replica>>,
     generations: GenerationState,
     fmm_generations: GenerationState,
     generations_touched: bool,

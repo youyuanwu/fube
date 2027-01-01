@@ -369,6 +369,16 @@ Drive both owners and dispatch FM `AddReplica` for the returned Secondary,
 not a fresh Idle allocation. The Primary receives one configuration update
 to exclude the old incarnation and a separate refresh after activation.
 
+For [R11f](RustRaPort.md#r11f-interrupted-secondary-rejoin), capture a new
+`Node::interrupted_secondary_report` after Idle Open and before delivering
+Activate. Observe it with the replacement's actual process, Node context
+and FM generation. On another loss, repeat physical fencing with that
+watch and a strictly newer generation. An earlier watch or a changed
+on-disk role cannot stand in for this evidence. Reconcile the new StandBy
+against the same Primary's old InBuild member. The first FM `AddReplica`
+retires the previous Idle session; retry that exact Add after successful
+RAP removal to start the replacement. Do not remove the configured voter.
+
 ### Persisted Primary Node loss
 
 For [R11d](RustRaPort.md#r11d-persisted-primary-node-loss), capture the

@@ -99,6 +99,18 @@ impl SavedNode {
 }
 
 impl EntityState {
+    pub fn interrupted_secondary_peer(&self) -> Result<PersistedPeer> {
+        if !self.opened_rejoin_idle() || !interrupted_secondary(&self.body) {
+            return Err(Failure::Admission("expected an opened rejoin Idle"));
+        }
+        let member = live_membership(self)?;
+        member.validate(&self.body)?;
+        Ok(PersistedPeer {
+            remote: member.remote,
+            history: member.history,
+        })
+    }
+
     pub fn persisted_secondary_peer(&self) -> Result<PersistedPeer> {
         if !ready_persisted_secondary(&self.body) {
             return Err(Failure::Admission("expected stable persisted Secondary"));
@@ -231,8 +243,8 @@ impl RestartBinding {
             .await
     }
 
-    /// Reopen only the observed stable membership. A former Primary has
-    /// no serving authority and must be rebuilt as an Idle.
+    /// Reopen the exact observed stable member or same-CC rejoin Idle.
+    /// A former Primary has no serving authority and must be rebuilt as an Idle.
     pub async fn open_crashed_member(
         &self,
         path: impl AsRef<Path>,
@@ -242,10 +254,11 @@ impl RestartBinding {
         node: NodeDescription,
         settings: Settings,
     ) -> Result<(store::Store, PersistedReopen)> {
+        let interrupted = interrupted_secondary(ready);
         if settings.max_entities != 1
             || ready.replica.node != self.local
             || !settings.persisted_pair
-            || !ready_persisted_pair(ready)
+            || !(ready_persisted_pair(ready) || interrupted)
         {
             return Err(Failure::Unsupported("expected a stable persisted replica"));
         }
@@ -260,6 +273,11 @@ impl RestartBinding {
             key: entity_key(ready.unit.id.guid.0),
             value: encode_membership(ready, Phase::Ready, &member)?,
         };
+        let predecessor = if interrupted {
+            Predecessor::InterruptedSecondary(&expected, self.local.instance)
+        } else {
+            Predecessor::Reserved(&expected, self.local.instance)
+        };
         let (store, discovery) = self
             .open_inventory(
                 path,
@@ -267,16 +285,23 @@ impl RestartBinding {
                 now_ticks,
                 node,
                 settings,
-                Some(Predecessor::Reserved(&expected, self.local.instance)),
+                Some(predecessor),
             )
             .await?;
         let id = ready.unit.id.guid.0;
-        Ok(PersistedReopen::new(
+        let (store, mut reopen) = PersistedReopen::new(
             store,
             discovery,
             id,
             ready.replica.current_role == NativeReplicaRole::Primary,
-        ))
+        );
+        if interrupted {
+            let mut old = ready.replica.clone();
+            old.previous_role = NativeReplicaRole::None;
+            old.current_role = NativeReplicaRole::Secondary;
+            reopen.interrupted_secondary = Some(Box::new(old));
+        }
+        Ok((store, reopen))
     }
 
     pub async fn open_persisted_singleton(
@@ -377,6 +402,7 @@ impl PersistedReopen {
                 store,
                 id,
                 former_primary,
+                interrupted_secondary: None,
             },
         )
     }
@@ -447,12 +473,9 @@ impl PersistedReopen {
             Some(Predecessor::Reserved(&expected, local.instance)),
         )
         .await?;
-        Ok(Self::new(
-            self.store,
-            discovery,
-            self.id,
-            self.former_primary,
-        ))
+        let (store, mut reopen) = Self::new(self.store, discovery, self.id, self.former_primary);
+        reopen.interrupted_secondary = self.interrupted_secondary;
+        Ok((store, reopen))
     }
 
     pub fn local_node(&self) -> &NodeInstance {
@@ -526,6 +549,7 @@ impl PersistedReopen {
         }
         let mut view = lock(&executor.shared.view);
         view.former_primary = self.former_primary;
+        view.interrupted_secondary = self.interrupted_secondary;
         view.entities.insert(
             self.id,
             Snapshot {

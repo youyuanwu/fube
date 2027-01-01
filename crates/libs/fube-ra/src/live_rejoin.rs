@@ -6,6 +6,8 @@ use NativeReplicaState::{InBuild, Ready, StandBy};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Step {
+    Removing,
+    Removed,
     Preparing { updated: bool, created: bool },
     Build,
     Activate,
@@ -22,6 +24,8 @@ pub(super) struct Rejoin {
 impl Rejoin {
     pub(super) fn stage(&self) -> Option<PairRecoveryStage> {
         match self.step {
+            Step::Removing => Some(PairRecoveryStage::RemoveIdle),
+            Step::Removed => None,
             Step::Preparing { .. } => Some(PairRecoveryStage::OpenIdle),
             Step::Build => Some(PairRecoveryStage::Build),
             Step::Activate => Some(PairRecoveryStage::Activate),
@@ -32,11 +36,34 @@ impl Rejoin {
 }
 
 impl PairBinding {
+    pub(in crate::entity::replica_upload::standby) fn interrupted_build(
+        &self,
+        state: &EntityState,
+        remote: &Replica,
+        generation: &GenerationNumber,
+    ) -> bool {
+        let mut prior = self.peer.clone();
+        prior.state = InBuild;
+        self.rejoin
+            && self.candidate
+            && self.generation.older_than(generation)
+            && self.active(state, &self.generation)
+            && prior == *remote
+            && state.pair_recovery.as_ref().is_some_and(|round| {
+                round.generation == self.generation
+                    && matches!(&round.work, Round::Rejoin(r) if matches!(r.step, Step::Build | Step::Activate))
+            })
+    }
+
     fn add(&self, state: &EntityState, request: &AddReplica) -> bool {
         if !self.rejoin || !self.candidate {
             return false;
         }
-        if let Some(round) = &state.pair_recovery {
+        if let Some(round) = state
+            .pair_recovery
+            .as_ref()
+            .filter(|r| r.generation == self.generation)
+        {
             return matches!(&round.work, Round::Rejoin(r) if r.request == *request);
         }
         let mut remote = self.peer.clone();
@@ -78,6 +105,13 @@ impl Executor {
 }
 
 impl EntityState {
+    pub(in crate::entity::replica_upload::standby) fn opened_rejoin_idle(&self) -> bool {
+        matches!(
+            self.pair_recovery.as_ref().map(|r| &r.work),
+            Some(Round::Idle(_))
+        )
+    }
+
     pub fn rejoining_secondary(&self) -> bool {
         matches!(
             self.pair_recovery.as_ref().map(|r| &r.work),
@@ -94,6 +128,16 @@ impl EntityState {
         let target = member.remote.node.clone();
         let mut effects = vec![];
         match rejoin.step {
+            Step::Removing => {
+                let mut idle = member.remote.clone();
+                idle.current_role = Idle;
+                effects.push(Effect::RemoveIdle {
+                    body: self.body.clone(),
+                    replica: Box::new(idle),
+                    registration: registration.clone(),
+                });
+            }
+            Step::Removed => {}
             Step::Preparing { updated, created } => {
                 if !updated {
                     effects.push(self.pair_update(NativeProxyFlags::NONE));
@@ -155,7 +199,11 @@ impl EntityState {
         let peer = |source: &NodeInstance, header: &GenerationHeader| {
             *source == binding.peer.node && !header.for_fm_replica && header.number == *generation
         };
-        let active = self.pair_recovery.as_ref().map(|r| &r.work);
+        let active = self
+            .pair_recovery
+            .as_ref()
+            .filter(|r| r.generation == *generation)
+            .map(|r| &r.work);
         let mut member = storage_load::live_membership(self)?;
         let mut body = (*self.body).clone();
         if !binding.candidate {
@@ -221,8 +269,24 @@ impl EntityState {
             {
                 return stale();
             }
-            if active.is_some() {
+            if active
+                .is_some_and(|round| !matches!(round, Round::Rejoin(r) if r.step == Step::Removed))
+            {
                 return replay();
+            }
+            // A new binding fences replies, but does not retire the old RAP
+            // session. Only an exact FM retry after removal can replace it.
+            if active.is_none() && member.remote.state == InBuild {
+                return self.advance_pair(
+                    body,
+                    member,
+                    Round::Rejoin(Box::new(Rejoin {
+                        request,
+                        step: Step::Removing,
+                    })),
+                    generation,
+                    false,
+                );
             }
             member.remote = binding.peer.clone();
             member.remote.state = InBuild;
@@ -246,6 +310,16 @@ impl EntityState {
         let mut next = round.clone();
         match (&work.kind, &mut next.step) {
             (Kind::RetryConfiguration, _) if round.stage().is_some() => return replay(),
+            (Kind::CompleteRemoval, Step::Removing) => {
+                let reply: RemovalCompletion = from_slice(&work.bytes).map_err(invalid)?;
+                let mut idle = member.remote.clone();
+                idle.current_role = Idle;
+                if !peer::matches_local(&body, &reply) || reply.error != 0 || reply.remote != idle {
+                    return stale();
+                }
+                next.step = Step::Removed;
+                return self.advance_pair(body, member, Round::Rejoin(next), generation, false);
+            }
             (
                 Kind::CreateReplicaReply {
                     source,

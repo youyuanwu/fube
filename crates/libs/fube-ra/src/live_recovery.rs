@@ -372,7 +372,7 @@ impl EntityState {
         view: &View,
     ) -> Option<Result<Transition>> {
         let binding = view.recovery_peer.as_ref()?;
-        if !(binding.rejoin && matches!(work.kind, Kind::AddReplica { .. }))
+        if !(binding.rejoin && matches!(work.kind, Kind::AddReplica { .. } | Kind::CompleteRemoval))
             && !matches!(
                 work.kind,
                 Kind::DoReconfiguration { .. }

@@ -24,6 +24,7 @@ fn recovered_member(view: &View) -> Result<&EntityState> {
         || !view.node.activation.activated
         || !view.activation_seeded
         || view.former_primary
+        || view.interrupted_secondary.is_some()
         || !view.peers.is_empty()
         || view.stats.outstanding != 0
         || view.entities.len() != 1
@@ -194,7 +195,7 @@ impl Executor {
         Ok(())
     }
 
-    /// Stable CC only. The supervisor independently fences `previous` and
+    /// Unchanged CC only. The supervisor independently fences `previous` and
     /// authenticates the opposite owner's current ordinary-FM inventory.
     pub fn bind_persisted_rejoin(
         &self,
@@ -218,12 +219,26 @@ impl Executor {
             .ok_or_else(invalid)?;
         let local = &state.body.replica;
         let primary = local.current_role == Primary;
-        let member = state.reopenable_membership().ok_or_else(invalid)?;
+        let member = storage_load::live_membership(state)?;
+        member.validate(&state.body)?;
+        let interrupted = if let Some(binding) = &view.recovery_peer {
+            if !primary
+                || view.stats.effects != 0
+                || !binding.interrupted_build(state, &member.remote, &inventory.generation)
+            {
+                return Err(invalid());
+            }
+            true
+        } else {
+            if state.pair_recovery.is_some() {
+                return Err(invalid());
+            }
+            view.interrupted_secondary.is_some()
+        };
         if !self.shared.settings.persisted_pair
             || !view.accepting
             || !view.node.activation.activated
             || view.stats.outstanding != 0
-            || view.recovery_peer.is_some()
             || view.persisted_failover.is_some()
             || view.persisted_return.is_some()
             || view.former_primary
@@ -234,7 +249,6 @@ impl Executor {
             || !local.up
             || state.runtime.is_none()
             || state.usage.is_none()
-            || state.pair_recovery.is_some()
             || state
                 .reconfiguration
                 .as_ref()
@@ -284,7 +298,8 @@ impl Executor {
             || live.service_endpoint.is_empty()
             || live.replication_endpoint.is_empty()
             || old.node != *previous
-            || old.state != Ready
+            || old.state != if interrupted { InBuild } else { Ready }
+            || (!primary && interrupted && view.interrupted_secondary.as_deref() != Some(old))
             || !old.up
             || !old.service_endpoint.is_empty()
             || (!primary && (old.first_lsn, old.last_lsn) != (-1, -1))

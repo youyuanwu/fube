@@ -420,6 +420,11 @@ async fn persisted_failover_requires_the_survivors_progress_and_both_configurati
 
 #[tokio::test]
 async fn secondary_rejoin_joins_creation_and_configuration_before_durable_build() {
+    let ((store, primary, _), _) = rejoining_at_build(true).await;
+    finish(&store, &primary).await;
+}
+
+async fn rejoining_at_build(uncertain_build: bool) -> (Member, LfumInventory) {
     let (store, primary, hooks) = admitted(false).await;
     let stable = state(&primary);
     let mut report = capture_lfum_at_generation(
@@ -507,12 +512,102 @@ async fn secondary_rejoin_joins_creation_and_configuration_before_durable_build(
         &primary,
         &hooks,
         Command::CompleteConfiguration(Box::new(update)),
-        true,
+        uncertain_build,
     )
     .await;
     assert!(
         matches!(&actions[..], [Effect::BuildIdle { replica, .. }] if replica.node == report.units.0[0].replicas.0[1].description.node)
     );
+    ((store, primary, hooks), report)
+}
+
+#[tokio::test]
+async fn interrupted_rejoin_requires_exact_removal_and_another_fm_add() {
+    let ((store, primary, hooks), mut report) = rejoining_at_build(false).await;
+    let before = state(&primary);
+    let pair = before.persisted_membership().unwrap();
+    let old = &pair.replicas.0[1];
+    let returning = &mut report.units.0[0].replicas.0[1].description;
+    returning.node.instance += 1;
+    returning.instance += 1;
+    returning.replication_endpoint = "next".into();
+    let mut request = (*before.body).clone();
+    request.replica = returning.clone();
+    request.replica.state = NativeReplicaState::InBuild;
+    request.replica.replication_endpoint.clear();
+    let source = &request.replica.node;
+    assert!(primary
+        .bind_persisted_rejoin(&old.node, source, &report)
+        .is_err());
+    let inventory = capture_lfum_at_generation(&primary, 9, pair, Epoch::default(), true).await;
+    let header = generation_header(9);
+    report.generation = header.number.clone();
+    primary
+        .complete_lfum_upload(inventory.upload, &admission().fm_source, &header)
+        .unwrap();
+    primary
+        .bind_persisted_rejoin(&old.node, source, &report)
+        .unwrap();
+    let add = || Command::AddReplica {
+        body: Box::new(request.clone()),
+        source: admission().fm_source,
+        generation: header.clone(),
+    };
+    let mut idle = old.clone();
+    idle.current_role = NativeReplicaRole::Idle;
+    let removed = RemovalCompletion {
+        unit: before.body.unit.clone(),
+        local: before.body.replica.clone(),
+        remote: idle.clone(),
+        error: 0,
+        detail: ProxyErrorDetail::default(),
+    };
+    let late = || Command::CompleteBuild(Box::new(removed.clone()));
+    assert_eq!(run(&primary, late()).await, Disposition::IgnoredStale);
+    assert_eq!(state(&primary), before);
+    assert!(effects(&primary).is_empty());
+    run(&primary, add()).await;
+    let removal = effects(&primary);
+    assert!(matches!(&removal[..], [Effect::RemoveIdle { replica, .. }] if **replica == idle));
+    let mut wrong = removed.clone();
+    wrong.remote.instance += 1;
+    let mut failed = removed.clone();
+    failed.error = -1;
+    for command in [
+        late(),
+        Command::CompleteRemoval(Box::new(wrong)),
+        Command::CompleteRemoval(Box::new(failed)),
+    ] {
+        assert_eq!(run(&primary, command).await, Disposition::IgnoredStale);
+        assert!(effects(&primary).is_empty());
+        run(&primary, add()).await;
+        assert_eq!(effects(&primary), removal);
+    }
+    assert_eq!(
+        run(
+            &primary,
+            Command::CompleteRemoval(Box::new(removed.clone()))
+        )
+        .await,
+        Disposition::Applied
+    );
+    assert!(effects(&primary).is_empty());
+    assert_eq!(state(&primary).pair_recovery_stage(), None);
+    assert_eq!(state(&primary).persisted_membership(), Some(pair));
+    let actions = committed(&primary, &hooks, add(), true).await;
+    assert!(
+        matches!(&actions[..], [Effect::UpdateConfiguration { .. }, Effect::PeerCreateReplica { target, .. }] if target == source)
+    );
+    assert_eq!(
+        state(&primary).persisted_membership().unwrap().replicas.0[1].node,
+        *source
+    );
+    assert_eq!(run(&primary, late()).await, Disposition::IgnoredStale);
+    assert_eq!(
+        run(&primary, Command::CompleteRemoval(Box::new(removed))).await,
+        Disposition::IgnoredStale
+    );
+    assert!(effects(&primary).is_empty());
     finish(&store, &primary).await;
 }
 

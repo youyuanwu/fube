@@ -44,7 +44,9 @@ impl PersistedNodeWatch {
                         || ra::reopening_singleton(&inventory.ready))
             }
             h::local::Profile::PersistedStatefulPair => {
-                inventory.peer.0.is_some() && ra::ready_persisted_pair(&inventory.ready)
+                inventory.peer.0.is_some()
+                    && (ra::ready_persisted_pair(&inventory.ready)
+                        || ra::interrupted_secondary(&inventory.ready))
             }
             _ => false,
         };
@@ -69,8 +71,8 @@ impl PersistedNodeWatch {
         })
     }
 
-    /// The original Ready observation, or the non-serving StandBy for an
-    /// interrupted singleton watch. This description is never access proof.
+    /// The original Ready, reopening StandBy or rejoining Idle observation.
+    /// This description is never access proof.
     pub fn ready(&self) -> &AddInstance {
         &self.ready
     }
@@ -95,7 +97,7 @@ impl PersistedNodeWatch {
             || down.deployment != self.binding.deployment
             || down.fm.source != self.binding.fm.source
             || down.fm.generation.older_than(&self.binding.fm.generation)
-            || (ra::reopening_singleton(&self.ready)
+            || ((ra::reopening_singleton(&self.ready) || ra::interrupted_secondary(&self.ready))
                 && down.fm.generation == self.binding.fm.generation)
         {
             return Err(Error::Unsupported);
@@ -219,6 +221,18 @@ impl Node {
     /// Observe an already launched replacement before Existing Open or
     /// on StandBy. Promotion must not yet have been dispatched.
     pub fn interrupted_singleton_report(&self) -> Result<PersistedNodeReport> {
+        if self.persisted_pair() {
+            return Err(Error::Unsupported);
+        }
+        self.report_persisted(true)
+    }
+
+    /// Pin an opened S/I owner before dispatching Activate. A changed
+    /// membership on disk invalidates this observation.
+    pub fn interrupted_secondary_report(&self) -> Result<PersistedNodeReport> {
+        if !self.persisted_pair() {
+            return Err(Error::Unsupported);
+        }
         self.report_persisted(true)
     }
 
@@ -231,7 +245,12 @@ impl Node {
         }
         let live =
             state.phase == ra::Phase::Ready && state.runtime.is_some() && state.usage.is_some();
-        let host = if reopening {
+        let host = if reopening && self.persisted_pair() {
+            if !live || !self.activation.is_persisted_successor() {
+                return Err(Error::Busy);
+            }
+            self.activation.persisted_host_report()?
+        } else if reopening {
             if !ra::reopening_singleton(&state.body)
                 || state.reconfiguration.is_some()
                 || !(live || state.phase == ra::Phase::Opening)
@@ -255,7 +274,13 @@ impl Node {
             generation: self.generation_state().receive,
             peer: Trailing(
                 self.persisted_pair()
-                    .then(|| state.persisted_pair_peer())
+                    .then(|| {
+                        if reopening {
+                            state.interrupted_secondary_peer()
+                        } else {
+                            state.persisted_pair_peer()
+                        }
+                    })
                     .transpose()?,
             ),
         };

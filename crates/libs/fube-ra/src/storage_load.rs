@@ -11,6 +11,7 @@ enum Predecessor<'a> {
     Retired(&'a Record),
     CrashedPrimary(&'a AddInstance),
     Reserved(&'a Record, u64),
+    InterruptedSecondary(&'a Record, u64),
     Interrupted(&'a SingletonRecovery),
 }
 
@@ -484,6 +485,14 @@ fn fixup(
     replica.service_endpoint.clear();
     replica.replication_endpoint.clear();
     if let Some(mut member) = membership {
+        if matches!(observed, Some(Predecessor::InterruptedSecondary(..))) {
+            // S/I with PC == CC is a temporary build role, not a new
+            // configuration. Reopen the original voter without a vote.
+            body.unit.previous = Epoch::default();
+            replica.previous_role = NativeReplicaRole::None;
+            replica.current_role = NativeReplicaRole::Secondary;
+            member.remote.previous_role = NativeReplicaRole::None;
+        }
         member.clear_remote_runtime();
         replica.state = NativeReplicaState::StandBy;
         return Ok((body, Fixed::Member(member)));
@@ -563,7 +572,10 @@ impl StandbyDiscovery {
                 "LFUM load requires an exclusive, quiescent open store",
             ));
         }
-        let interrupted = matches!(expected, Some(Predecessor::Interrupted(_)));
+        let interrupted = matches!(
+            expected,
+            Some(Predecessor::Interrupted(_) | Predecessor::InterruptedSecondary(..))
+        );
         let (local, previous, reservation) =
             restart::prepare(store, local, &owner, now_ticks, interrupted).await?;
         let snapshot = execute(store, Request::Enumerate(ENTITY_RECORD_TYPE.into())).await?;
@@ -576,7 +588,10 @@ impl StandbyDiscovery {
             };
             let matches = match check {
                 Predecessor::Retired(row) => record == *row,
-                Predecessor::Reserved(row, instance) => previous == *instance && record == *row,
+                Predecessor::Reserved(row, instance)
+                | Predecessor::InterruptedSecondary(row, instance) => {
+                    previous == *instance && record == *row
+                }
                 Predecessor::CrashedPrimary(ready) => previous == ready.replica.node.instance,
                 Predecessor::Interrupted(recovery) => {
                     previous == recovery.observed.replica.node.instance
