@@ -1304,6 +1304,10 @@ histories.
 
 ## R19. Failed RAP removal during FM takeover
 
+This case uses the earlier InBuild or Ready removal request. For an FM
+that has already marked a volatile Idle Dropped/down on NodeDown, use
+[R23](#r23-fm-retry-of-a-pending-idle-removal) instead.
+
 The Primary marks the repair Idle Dropped **before** calling RAP. A
 nonzero removal result leaves that descriptor in the Primary's inventory
 and emits no `RemoveReplicaReply`. Even when the command queues drain,
@@ -1402,6 +1406,31 @@ replicas of an open FT. A generation proposal does not cancel a build.
 The [process cases](../../crates/tools/fube-cluster/src/node/report_tests/controlled/logical/process/retirement/takeover.rs)
 hold copy across inventory and activation under both Primary histories.
 The host still owns exit verification: closing a link is not NodeDown.
+
+## R23. FM retry of a pending Idle removal
+
+OpenSF `FailoverUnit::OnReplicaDown` marks a lost volatile Idle Dropped,
+down and pending removal, clearing its non-member roles. With an available
+Primary, `PendingTask` sends `RemoveReplica` for that lifetime. The
+[FM record](../../crates/tools/fube-cluster/src/fm/node_lifecycle.rs)
+and the [Primary's remote Idle](../../crates/libs/fube-ra/src/peer.rs)
+are different views: RAP removes the opened replica using its retained
+endpoint, not the FM's down descriptor.
+
+If the FM fails after cancellation or a RAP error, repeat the generation
+exchange. Following `Replica::GetDescription`, the Primary's
+[LFUM](../../crates/libs/fube-ra/src/generation.rs) reports InDrop as
+Dropped/down while retaining the Idle role. This is not a removal ACK.
+The two voters remain unchanged; the FM's pending flag still requires
+an exact `RemoveReplica` retry after activation. No host-local retry
+is authorized for this request. Only successful RAP completion produces
+`RemoveReplicaReply`; the FM checks the pending lifetime before clearing
+the flag (`FailoverUnitMessageProcessor::RemoveReplicaReplyProcessor`).
+
+The [process cases](../../crates/tools/fube-cluster/src/node/report_tests/controlled/logical/process/retirement/takeover.rs)
+start with R22, lose the next FM after cancellation and another after a
+failed removal, then finish with a fresh FM retry. Both Primary histories
+retain the same two voters through these interruptions.
 
 ## Downstream integration: Kuberic
 

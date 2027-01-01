@@ -7308,6 +7308,14 @@ async fn logical_node_reports_unfinished_repair_copy_before_successor_fm_removal
     }
 }
 
+#[tokio::test]
+async fn logical_node_successor_retries_pending_remove_after_copy_cancellation() {
+    use logical::process::Cut;
+    for loss in [Loss::PrimaryExit, Loss::SecondaryExit] {
+        logical_process_case(loss, &[Cut::CopyThenInDrop]).await;
+    }
+}
+
 async fn logical_process_case(loss: Loss, cuts: &[logical::process::Cut]) {
     let fixture = Fixture::new("logical-process");
     let (mut cluster, launches) = logical_launches(&fixture);

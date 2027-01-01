@@ -1487,7 +1487,10 @@ pub(super) fn retry_pending_removal(
         .and_then(EntityState::pending_repair_removal)
         .and_then(|r| r.fm_request.as_deref());
     // A late RAP completion may have won after the host requested the retry.
-    if pending != Some(&body) || peer != Some(&body.replica.node) {
+    if pending != Some(&body)
+        || peer != Some(&body.replica.node)
+        || body.replica.state == NativeReplicaState::Dropped
+    {
         return Ok(Transition::ignored(Disposition::IgnoredStale));
     }
     start_removal(current, admission, peer)
@@ -1541,16 +1544,31 @@ pub(super) fn remove_from_fm(
         return Ok(Transition::ignored(Disposition::IgnoredStale));
     }
     let mut replica = body.replica.clone();
+    // OnReplicaDown drops a volatile non-member and clears its roles in FM.
+    // RAP still needs the Primary's opened Idle, not that down descriptor.
+    let dropped_repair = repair_pair(current)
+        && !local_only
+        && remote.body.replica.0.unit == current.body.unit
+        && remote.body.replica.0.service == current.body.service
+        && remote.fm_request.as_deref() == Some(&remote.body.replica.0)
+        && !replica.up
+        && replica.state == NativeReplicaState::Dropped
+        && replica.current_role == NativeReplicaRole::None;
+    if dropped_repair {
+        replica.up = expected.up;
+        replica.current_role = expected.current_role;
+    }
     // FM may still have InBuild/empty endpoint after losing AddReplicaReply.
     replica.state = expected.state;
     replica.replication_endpoint = expected.replication_endpoint.clone();
     if body.unit != current.body.unit
         || body.service != current.body.service
         || replica != *expected
-        || !matches!(
-            body.replica.state,
-            NativeReplicaState::InBuild | NativeReplicaState::Ready
-        )
+        || !(dropped_repair
+            || matches!(
+                body.replica.state,
+                NativeReplicaState::InBuild | NativeReplicaState::Ready
+            ))
         || (!body.replica.replication_endpoint.is_empty()
             && remote.reply.as_ref().is_none_or(|opened| {
                 body.replica.replication_endpoint != opened.replica.replication_endpoint

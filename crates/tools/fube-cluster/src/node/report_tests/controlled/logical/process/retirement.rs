@@ -1,4 +1,4 @@
-//! R12-R22: replacements exit before admission. Keep the two
+//! R12-R23: replacements exit before admission. Keep the two
 //! voters through explicit removal and reassignment, with or without FM loss.
 use super::*;
 
@@ -18,6 +18,7 @@ enum Interruption {
     None,
     Disconnected,
     BeforeRemoval,
+    BeforeAndDuringRemoval,
     DuringRemoval(Removal),
 }
 
@@ -71,6 +72,7 @@ pub(crate) enum Cut {
     BeforeRemovalReady,
     BeforeRemovalUnsent,
     BeforeRemovalCopy,
+    CopyThenInDrop,
 }
 
 impl Cut {
@@ -87,6 +89,7 @@ impl Cut {
             Self::BeforeRemovalReady => (Accepted, BeforeRemoval),
             Self::BeforeRemovalUnsent => (Build::Unsent, BeforeRemoval),
             Self::BeforeRemovalCopy => (Copying, BeforeRemoval),
+            Self::CopyThenInDrop => (Copying, Interruption::BeforeAndDuringRemoval),
             Self::Cancelled => (Copying, DuringRemoval(Removal::Cancelled)),
             Self::Removing => (Unaccepted, DuringRemoval(Removal::Removing)),
             Self::Unsent => (Accepted, DuringRemoval(Removal::Unsent)),
@@ -133,7 +136,10 @@ pub(super) async fn exercise(
     }
     let repair = ledger.repair.as_ref().unwrap();
     assert!(!repair.unknown && !repair.build.cancelled && repair.configuration.is_none());
-    let before_removal = interruption == Interruption::BeforeRemoval;
+    let before_removal = matches!(
+        interruption,
+        Interruption::BeforeRemoval | Interruption::BeforeAndDuringRemoval
+    );
     if !before_removal {
         cancel_build(ledger)?;
     }
@@ -166,14 +172,24 @@ pub(super) async fn exercise(
         }
         assert!(ledger.prepare_node_restart(lost).is_err());
     }
-    let remove = removal_request(ledger, leader, stage, &request, reply)?;
+    let mut remove = removal_request(ledger, leader, stage, &request, reply)?;
     if before_removal {
         cancel_build(ledger)?;
     }
     if stage == Build::Copying {
+        if before_removal {
+            remove.replica = pending_drop(ledger, &request)?;
+        }
         build::cancel_copy(primary, voter, &remove).await?;
     }
-    if let Interruption::DuringRemoval(point) = interruption {
+    if interruption == Interruption::BeforeAndDuringRemoval {
+        Box::pin(takeover::retry_in_drop(
+            primary, voter, &survivors, &exited, &remove,
+        ))
+        .await?;
+        assert_eq!(pending_drop(ledger, &request)?, remove.replica);
+        assert!(ledger.prepare_node_restart(lost).is_err());
+    } else if let Interruption::DuringRemoval(point) = interruption {
         Box::pin(takeover::recover_removal(
             primary,
             voter,
@@ -203,6 +219,8 @@ pub(super) async fn exercise(
     assert_eq!(ledger.current_membership()?, survivors);
     if let Interruption::DuringRemoval(point) = interruption {
         clear_barriers(&primary.work(), point)?;
+    } else if interruption == Interruption::BeforeAndDuringRemoval {
+        clear_barriers(&primary.work(), Removal::ErrorBeforeProposal)?;
     }
     Ok(exited)
 }
@@ -213,6 +231,20 @@ fn cancel_build(ledger: &mut Ledger) -> Result<()> {
     ledger.repair.as_mut().unwrap().build.cancelled = true;
     assert!(ledger.start_repair_configuration(Instant::now())?.is_none());
     Ok(())
+}
+
+fn pending_drop(ledger: &Ledger, build: &AddReplica) -> Result<Replica> {
+    let record = ledger
+        .catalog
+        .replica(&build.unit.id, &build.replica.node)
+        .ok_or("missing fenced repair Idle")?;
+    let mut down = build.replica.clone();
+    down.up = false;
+    down.state = NativeReplicaState::Dropped;
+    down.current_role = NativeReplicaRole::None;
+    assert_eq!(record.description, down);
+    assert!(record.flags.pending_remove);
+    Ok(record.description.clone())
 }
 
 fn removal_request(
@@ -265,6 +297,12 @@ fn accept_removal(ledger: &mut Ledger, expected: &RemoveReplicaReply) -> Result<
     ledger
         .catalog
         .dropped(&expected.unit.id, &expected.replica.node)?;
+    ledger
+        .catalog
+        .edit_replica(&expected.unit.id, &expected.replica.node, |record| {
+            assert_eq!(record.description.instance, expected.replica.instance);
+            record.flags.pending_remove = false;
+        })?;
     ledger.repair_history.push(ledger.repair.take().unwrap());
     Ok(())
 }

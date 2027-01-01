@@ -326,13 +326,16 @@ impl LogicalNode {
                         && c.request.unit == s.body.unit
                 });
         }
-        s.pending_repair_removal().is_none()
-            && matches!(
-                self.inner.continuation_with_inventory(
-                    |state, idle| self.reportable_repair_copy(state, idle)
-                ),
-                Ok(None)
-            )
+        matches!(
+            self.inner.continuation_with_idle_check(|state, idle| {
+                let pending = idle.removal.as_ref().is_some_and(|m| {
+                    m.result != Some(0) && state.pending_repair_removal() == Some(m)
+                });
+                (ControlledNode::unresolved_idle(idle) || pending)
+                    && !self.reportable_repair_idle(state, idle)
+            }),
+            Ok(None)
+        )
     }
 
     /// Check every participant before sending any GenerationUpdate. A local

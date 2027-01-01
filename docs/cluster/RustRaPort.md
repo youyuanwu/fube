@@ -1883,6 +1883,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R20. [FM takeover before the first repair Idle removal](ExternalRaDispatch.md#r20-fm-takeover-before-the-first-repair-idle-removal) | Reconcile a drained Primary's Ready Idle with the two surviving voters after physical exit. | The successor uses the FM's Add acceptance record, not inventory readiness, to choose the first removal descriptor. |
 | R21. [Unsent Add reply after repair Idle exit](ExternalRaDispatch.md#r21-unsent-add-reply-after-repair-idle-exit) | Replay the completed Add for the exact fenced Idle before issuing the first removal. | The regenerated success cannot admit the exited Idle. Remove it using the unaccepted InBuild descriptor. |
 | R22. [FM takeover during unfinished repair copy](ExternalRaDispatch.md#r22-fm-takeover-during-unfinished-repair-copy) | Report the opened InBuild Idle in LFUM without cancelling copy. | Only the active successor's `RemoveReplica` starts RAP cleanup. A cancelled callback is not removal success. |
+| R23. [FM retry of a pending Idle removal](ExternalRaDispatch.md#r23-fm-retry-of-a-pending-idle-removal) | Report InDrop as Dropped/down after cancellation or RAP error, then retry the pending FM removal. | The FM's down descriptor identifies the lifetime; the Primary retains the opened RAP endpoint. Inventory is not a removal ACK. |
 
 For each increment, port native state-machine cases with the same starting
 state, inputs, timers, committed state and outgoing actions. Use a scripted

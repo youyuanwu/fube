@@ -283,6 +283,7 @@ fn configuration(state: Option<&EntityState>) -> Option<FailoverUnitInfo> {
         && (reconfiguring
             || (local.current_role == NativeReplicaRole::Primary
                 && local.state != NativeReplicaState::StandBy));
+    let in_drop = state.pending_repair_removal().map(|m| &m.replica);
     Some(FailoverUnitInfo {
         service: state.body.service.clone(),
         unit: state.body.unit.clone(),
@@ -292,6 +293,11 @@ fn configuration(state: Option<&EntityState>) -> Option<FailoverUnitInfo> {
             replicas
                 .into_iter()
                 .map(|mut description| {
+                    // SF Replica::GetDescription reports InDrop as Dropped/down
+                    // even while the Primary's RAP removal is outstanding.
+                    if in_drop == Some(&description) {
+                        description.up = false;
+                    }
                     description.first_lsn = -1;
                     description.last_lsn = -1;
                     let intermediate_role = if dropped {

@@ -84,6 +84,78 @@ pub(super) async fn recover_before_removal(
     Ok(())
 }
 
+pub(super) async fn retry_in_drop(
+    primary: &mut Participant,
+    voter: &mut Participant,
+    survivors: &Configuration,
+    exited: &(BindingId, Placement),
+    remove: &RemoveReplica,
+) -> Result<()> {
+    // The first successor lost its route after cancellation. The next
+    // successor's native retry reaches RAP but fails before removal.
+    recover_in_drop(primary, voter, survivors, exited, remove).await?;
+    begin_removal(
+        primary,
+        voter,
+        Removal::ErrorBeforeProposal,
+        &exited.1,
+        remove,
+    )
+    .await?;
+    fail_removal(primary, voter, &exited.1, remove).await?;
+    recover_in_drop(primary, voter, survivors, exited, remove).await?;
+    primary
+        .input(remove_replica_message(remove, &primary.launch.generation).map_err(err)?)
+        .await?;
+    let work = primary.work();
+    pump(primary, voter, |_, _| {
+        fs::read_to_string(work.join("local-idle-removal-retry.held"))
+            .is_ok_and(|id| id == exited.1.replica.to_string())
+    })
+    .await?;
+    assert!(primary.traffic.idle_removals.is_empty());
+    fs::write(work.join("local-idle-removal-retry.release"), b"finish").map_err(err)
+}
+
+async fn recover_in_drop(
+    primary: &mut Participant,
+    voter: &mut Participant,
+    survivors: &Configuration,
+    (closed, old): &(BindingId, Placement),
+    remove: &RemoveReplica,
+) -> Result<()> {
+    let state = primary.owner.control().snapshot().committed.unwrap();
+    let pending = state.pending_repair_removal().unwrap();
+    assert_eq!(pending.fm_request.as_deref(), Some(remove));
+    assert!(pending.rap_operation.is_none());
+    let mut reported = pending.replica.clone();
+    assert_eq!(reported.state, NativeReplicaState::Dropped);
+    reported.up = false;
+    primary.reconnect().await?;
+    voter.reconnect().await?;
+    pump(primary, voter, |p, v| {
+        p.owner.inventory_ready() && v.owner.inventory_ready()
+    })
+    .await?;
+    assert!(primary
+        .owner
+        .retry_pending_removal_after_peer_exit(primary.fm_id, *closed, old, remove)
+        .is_err());
+    reconcile_inventories(primary, voter, survivors, Some(reported)).await?;
+    primary.owner.activate_fm(primary.fm_id)?;
+    assert_eq!(
+        primary.owner.control().snapshot().committed.as_ref(),
+        Some(&state)
+    );
+    assert!(primary.owner.pending().drained);
+    assert!(primary.traffic.idle_removals.is_empty());
+    assert!(primary
+        .owner
+        .replace_peer_after_fencing(&old.node, replacement(old))
+        .is_err());
+    Ok(())
+}
+
 async fn replay_exited_add(
     primary: &mut Participant,
     voter: &mut Participant,
@@ -507,10 +579,7 @@ async fn reconcile_inventories(
         expected.last_lsn = -1;
         assert_eq!(reported, expected);
         assert_eq!(reported.current_role, NativeReplicaRole::Idle);
-        assert!(matches!(
-            reported.state,
-            NativeReplicaState::Ready | NativeReplicaState::InBuild
-        ));
+        assert_eq!(reported.up, reported.state != NativeReplicaState::Dropped);
     }
     check_membership(&leader, stable)?;
     check_membership(&secondary, stable)?;

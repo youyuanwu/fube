@@ -74,6 +74,49 @@ async fn reject(executor: &Executor, command: Command) {
 }
 
 #[tokio::test]
+async fn fm_down_descriptor_removes_only_the_exact_opened_repair_idle() {
+    let (store, executor, hooks) = setup(WAIT).await;
+    let add = repair(&executor, &hooks, false).await;
+    let mut down = add.clone();
+    down.replica.up = false;
+    down.replica.current_role = NativeReplicaRole::None;
+    down.replica.state = NativeReplicaState::Dropped;
+    reject(&executor, fm_remove_idle(down.clone())).await;
+    let mut completion = open(&executor, &add).await;
+    for change in [
+        |r: &mut Replica| r.id += 1,
+        |r: &mut Replica| r.instance += 1,
+        |r: &mut Replica| r.current_role = NativeReplicaRole::Secondary,
+        |r: &mut Replica| r.up = true,
+    ] {
+        let mut changed = down.clone();
+        change(&mut changed.replica);
+        reject(&executor, fm_remove_idle(changed)).await;
+    }
+    run(&executor, fm_remove_idle(down.clone())).await;
+    let cleanup = effects(&executor);
+    completion.remote.state = NativeReplicaState::Dropped;
+    assert!(matches!(cleanup.as_slice(),
+        [Effect::RemoveIdle { replica, .. }] if **replica == completion.remote));
+    reject(
+        &executor,
+        Command::RetryPendingRemoval(Box::new(down.clone())),
+    )
+    .await;
+    reject(&executor, fm_remove_idle(add)).await;
+    run(&executor, fm_remove_idle(down)).await;
+    assert_eq!(effects(&executor), cleanup);
+    run(
+        &executor,
+        Command::CompleteRemoval(Box::new(completion.clone())),
+    )
+    .await;
+    assert!(matches!(effects(&executor).as_slice(),
+        [Effect::RemoveReplicaReply(r)] if r.replica == completion.remote));
+    finish(&store, &executor).await;
+}
+
+#[tokio::test]
 async fn local_removal_retry_requires_the_exact_pending_fm_intent() {
     let (store, executor, hooks) = setup(WAIT).await;
     let old = repair(&executor, &hooks, true).await;

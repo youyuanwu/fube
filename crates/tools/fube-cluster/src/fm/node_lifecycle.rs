@@ -625,7 +625,8 @@ impl Ledger {
         // A lost volatile Idle never voted. Retire it from the Primary's
         // replicator, not by starting a membership reconfiguration.
         if let Some(body) = failure.body.as_ref().filter(|body| {
-            placement.restart_inventory.is_some()
+            (placement.restart_inventory.is_some()
+                || (!body.service.persisted && (body.unit.target, body.unit.minimum) == (3, 2)))
                 && affects_membership == Some(false)
                 && body.replica.current_role == NativeReplicaRole::Idle
                 && self.repair.as_ref().is_some_and(|repair| {
@@ -634,9 +635,17 @@ impl Ledger {
         }) {
             self.catalog
                 .edit_replica(&body.unit.id, &body.replica.node, |record| {
-                    record.description = dropped_replica(&body.replica);
+                    if placement.restart_inventory.is_some() {
+                        record.description = dropped_replica(&body.replica);
+                        record.flags.to_be_dropped_by_fm = true;
+                    } else {
+                        // SF OnReplicaDown preserves the lifetime and package
+                        // version, but clears the volatile non-member's role.
+                        record.description.up = false;
+                        record.description.state = NativeReplicaState::Dropped;
+                        record.description.current_role = NativeReplicaRole::None;
+                    }
                     record.flags.pending_remove = true;
-                    record.flags.to_be_dropped_by_fm = true;
                 })?;
         }
         // After admission starts the destination belongs to the proposed CC,

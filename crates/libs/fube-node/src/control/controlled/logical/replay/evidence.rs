@@ -7,9 +7,8 @@ enum LostPeer {
 }
 
 impl LogicalNode {
-    // LFUM reports the Primary's committed InBuild view. It does not cancel
-    // copy, mark the destination down or imply a completed Add.
-    pub(in super::super) fn reportable_repair_copy(
+    // LFUM reports committed InBuild or InDrop. Neither is a completion.
+    pub(in super::super) fn reportable_repair_idle(
         &self,
         state: &ra::EntityState,
         idle: &ra::RemoteIdle,
@@ -35,31 +34,43 @@ impl LogicalNode {
         else {
             return false;
         };
-        matches!(
+        if !matches!(
             self.phase,
             RoutePhase::Negotiating | RoutePhase::Reconciling
-        ) && state.fm_primary
-            && !state.body.service.persisted
-            && state.body.replica.current_role == NativeReplicaRole::Primary
-            && state.body.replica.up
-            && state.body.replica.state == NativeReplicaState::Ready
-            && !idle.ready
-            && idle.fm_request.as_deref() == Some(request)
-            && request.unit == state.body.unit
-            && request.service == state.body.service
-            && old.matches(&request.replica)
-            && idle.fm_operation.is_some()
-            && idle.fm_operation == self.inner.node.applied_intent.map(|(_, op)| op)
+        ) || !state.fm_primary
+            || state.body.service.persisted
+            || state.body.replica.current_role != NativeReplicaRole::Primary
+            || !state.body.replica.up
+            || state.body.replica.state != NativeReplicaState::Ready
+            || idle.ready
+            || idle.fm_request.as_deref() != Some(request)
+            || request.unit != state.body.unit
+            || request.service != state.body.service
+            || !old.matches(&request.replica)
+            || !old.matches(&opened.replica)
+            || !self.recovery_ready(Some(peer.id))
+            || self.inner.pending_fm_replies().next().is_some()
+        {
+            return false;
+        }
+        let applied = self.inner.node.applied_intent.map(|(_, op)| op);
+        if let Some(removal) = &idle.removal {
+            return removal.fm_request.as_ref().is_some_and(|body| {
+                !body.replica.up
+                    && body.replica.state == NativeReplicaState::Dropped
+                    && old.matches(&body.replica)
+            }) && removal.fm_operation == applied
+                && self.repair_removal(state, old) == Some(removal);
+        }
+        idle.fm_operation.is_some()
+            && idle.fm_operation == applied
             && idle
                 .build
                 .as_ref()
                 .is_some_and(|b| b.body == state.body && b.result.is_none())
-            && old.matches(&opened.replica)
             && opened.replica.current_role == NativeReplicaRole::Idle
             && opened.replica.state == NativeReplicaState::InBuild
             && self.repair_survivors(state, old, Some(&opened.replica))
-            && self.recovery_ready(Some(peer.id))
-            && self.inner.pending_fm_replies().next().is_none()
     }
 
     pub(super) fn matches_pending_removal(
@@ -68,11 +79,12 @@ impl LogicalNode {
         predecessor: &Placement,
         request: &RemoveReplica,
     ) -> bool {
-        self.repair_removal(state, predecessor).is_some_and(|m| {
-            state.pending_repair_removal() == Some(m)
-                && m.fm_request.as_deref() == Some(request)
-                && m.fm_operation == self.inner.node.applied_intent.map(|(_, op)| op)
-        })
+        request.replica.state != NativeReplicaState::Dropped
+            && self.repair_removal(state, predecessor).is_some_and(|m| {
+                state.pending_repair_removal() == Some(m)
+                    && m.fm_request.as_deref() == Some(request)
+                    && m.fm_operation == self.inner.node.applied_intent.map(|(_, op)| op)
+            })
     }
 
     fn repair_removal<'a>(
