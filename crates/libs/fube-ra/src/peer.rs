@@ -351,6 +351,8 @@ pub struct RemoteRemoval {
     pub replica: Replica,
     pub fm_request: Option<Arc<RemoveReplica>>,
     pub fm_operation: Option<u64>,
+    /// Successful RAP completion, not a local cleanup or a cached FM retry.
+    pub rap_operation: Option<u64>,
     pub result: Option<i64>,
     pub detail: ProxyErrorDetail,
 }
@@ -1432,6 +1434,7 @@ pub(super) fn start_removal(
             replica,
             fm_request: None,
             fm_operation: None,
+            rap_operation: None,
             result: None,
             detail: ProxyErrorDetail::default(),
         }
@@ -1575,6 +1578,7 @@ pub(super) fn remove_from_fm(
             replica: body.replica.clone(),
             fm_request: Some(Arc::new(body)),
             fm_operation: Some(work.id),
+            rap_operation: None,
             result: Some(0),
             detail: ProxyErrorDetail::default(),
         });
@@ -1633,6 +1637,7 @@ pub(super) fn complete_removal(
         .as_mut()
         .expect("checked removal");
     removal.result = Some(event.error);
+    removal.rap_operation = (event.error == 0).then_some(work.id);
     removal.detail = event.detail;
     if reconfiguration::pending_admission_removal(current)
         .is_some_and(|r| r.replica == event.remote)

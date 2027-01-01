@@ -68,8 +68,11 @@ impl LogicalNode {
         let snapshot = self.inner.snapshot();
         if snapshot.fenced
             || !snapshot.committed.is_some_and(|state| {
-                self.repair_removal(&state, predecessor)
-                    .is_some_and(|m| m.result.is_none() && m.fm_request.as_deref() == Some(request))
+                self.repair_removal(&state, predecessor).is_some_and(|m| {
+                    m.result.is_none()
+                        && m.fm_request.as_deref() == Some(request)
+                        && m.fm_operation == self.inner.node.applied_intent.map(|(_, op)| op)
+                })
             })
         {
             return Err("expected the exact pending repair removal".into());
@@ -113,14 +116,14 @@ impl LogicalNode {
             .ok_or("missing committed replica")?;
         let result = self.inner.core.sole_fm_reply(held)?;
         if result.entity != self.inner.ingress.partition.guid.0
-            || self.inner.node.completed_rap != Some(result.operation)
+            || !self.inner.node.matches_rap_result(result)
             || !state.fm_primary
             || state.body.service.persisted
             || state.body.replica.node != self.inner.ingress.local.node
             || state.body.replica.current_role != NativeReplicaRole::Primary
             || !state.body.replica.up
             || state.body.replica.state != NativeReplicaState::Ready
-            || !self.completed_result(&state, &result.effect, loss.map(|(_, old)| old))
+            || !self.completed_result(&state, result, loss.map(|(_, old)| old))
         {
             return Err("expected one committed successful RAP result".into());
         }
@@ -165,7 +168,6 @@ impl LogicalNode {
             || removal.replica.current_role != NativeReplicaRole::Idle
             || removal.replica.state != NativeReplicaState::Dropped
             || removal.fm_operation.is_none()
-            || removal.fm_operation != self.inner.node.applied_intent.map(|(_, op)| op)
         {
             return None;
         }
@@ -256,19 +258,21 @@ impl LogicalNode {
     fn completed_result(
         &self,
         state: &ra::EntityState,
-        effect: &ra::Effect,
+        result: &ra::Dispatched,
         exited: Option<&Placement>,
     ) -> bool {
-        match effect {
+        match &result.effect {
             ra::Effect::RemoveReplicaReply(reply) if reply.error == 0 => {
                 exited.is_some_and(|old| {
                     old.matches(&reply.replica)
-                        && self.repair_removal(state, old).is_some()
-                        && state
-                            .remote_idle(&old.node)
-                            .and_then(ra::RemoteIdle::remove_reply)
-                            .as_ref()
-                            == Some(reply)
+                        && self.repair_removal(state, old).is_some_and(|m| {
+                            let intent = if m.rap_operation == Some(result.operation) {
+                                m.fm_operation
+                            } else {
+                                Some(result.operation)
+                            };
+                            intent == self.inner.node.applied_intent.map(|(_, op)| op)
+                        })
                 })
             }
             ra::Effect::AddReplicaReply(reply) if reply.error == 0 && exited.is_none() => {

@@ -1,4 +1,4 @@
-//! R12-R15: replacements exit before admission. Keep the two
+//! R12-R16: replacements exit before admission. Keep the two
 //! voters through explicit removal and reassignment, with or without FM loss.
 use super::*;
 
@@ -12,6 +12,8 @@ pub(crate) enum Cut {
     Unsent,
     DisconnectedCopy,
     DisconnectedReady,
+    Written,
+    Received,
 }
 
 pub(super) async fn exercise(
@@ -61,7 +63,10 @@ pub(super) async fn exercise(
     }
     let work = primary.work();
     let copying = matches!(cut, Cut::Copy | Cut::Cancelled | Cut::DisconnectedCopy);
-    let accepted = matches!(cut, Cut::Ready | Cut::Unsent | Cut::DisconnectedReady);
+    let accepted = matches!(
+        cut,
+        Cut::Ready | Cut::Unsent | Cut::DisconnectedReady | Cut::Received
+    );
     if copying {
         fs::write(work.join("local-copy-state.block"), b"hold").map_err(err)?;
     }
@@ -218,7 +223,10 @@ pub(super) async fn exercise(
         replica: dropped,
         error: 0,
     };
-    if matches!(cut, Cut::Cancelled | Cut::Removing | Cut::Unsent) {
+    if matches!(
+        cut,
+        Cut::Cancelled | Cut::Removing | Cut::Unsent | Cut::Written | Cut::Received
+    ) {
         Box::pin(recover_removal(
             primary,
             voter,
@@ -266,15 +274,13 @@ async fn recover_removal(
     expected: &RemoveReplicaReply,
 ) -> Result<()> {
     let (closed, old) = exited;
-    let prior = primary.launch.generation.clone();
-    let previous_fm = primary.fm_id;
     let work = primary.work();
     if cut == Cut::Removing {
         fs::write(work.join("local-idle-removal.block"), b"hold").map_err(err)?;
     }
     if cut != Cut::Cancelled {
         primary
-            .input(remove_replica_message(remove, &prior).map_err(err)?)
+            .input(remove_replica_message(remove, &primary.launch.generation).map_err(err)?)
             .await?;
         pump(primary, voter, |p, _| {
             if cut == Cut::Removing {
@@ -298,10 +304,11 @@ async fn recover_removal(
         .as_ref()
         .unwrap();
     assert_eq!(removal.fm_request.as_deref(), Some(remove));
-    assert_eq!(removal.result, (cut == Cut::Unsent).then_some(0));
-    assert_eq!(primary.owner.inventory_ready(), cut == Cut::Unsent);
+    let complete = matches!(cut, Cut::Unsent | Cut::Written | Cut::Received);
+    assert_eq!(removal.result, complete.then_some(0));
+    assert_eq!(primary.owner.inventory_ready(), complete);
     assert!(primary.traffic.idle_removals.is_empty());
-    if cut == Cut::Unsent {
+    if complete {
         assert_eq!(
             primary
                 .owner
@@ -309,6 +316,19 @@ async fn recover_removal(
             Err(PeerReplacementError::Busy)
         );
     }
+    if matches!(cut, Cut::Written | Cut::Received) {
+        Box::pin(recover_written(
+            primary, voter, cut, exited, remove, expected,
+        ))
+        .await?;
+        if cut == Cut::Written {
+            return Ok(());
+        }
+        // Lose the successor as well, after the retry emitted a fresh
+        // result but before it submitted that result to transport.
+    }
+    let prior = primary.launch.generation.clone();
+    let previous_fm = primary.fm_id;
     primary.reconnect().await?;
     voter.reconnect().await?;
     assert_eq!(primary.launch.generation, voter.launch.generation);
@@ -360,18 +380,9 @@ async fn recover_removal(
     let stable = state.configuration.as_ref().unwrap();
     assert_eq!(stable.unit, remove.unit);
     assert_eq!(stable.replicas.0.len(), 2);
-    let mut reject_changed = cut == Cut::Unsent;
+    let mut reject_changed = matches!(cut, Cut::Unsent | Cut::Received);
     loop {
-        assert!(primary.owner.inventory_ready() && voter.owner.inventory_ready());
-        let leader = primary
-            .inventory()
-            .await?
-            .ok_or("missing Primary inventory")?;
-        let secondary = voter.inventory().await?.ok_or("missing voter inventory")?;
-        assert!(leader.report_from_primary && !secondary.report_from_primary);
-        check_membership(&leader, stable)?;
-        check_membership(&secondary, stable)?;
-        voter.owner.activate_fm(voter.fm_id)?;
+        reconcile_survivors(primary, voter, stable).await?;
         assert!(primary.owner.activate_fm(primary.fm_id).is_err());
         assert_eq!(primary.owner.pending().actions, before);
         assert!(primary
@@ -426,5 +437,109 @@ async fn recover_removal(
         .next()
         .unwrap()
         .matches_remove_replica(expected));
+    Ok(())
+}
+
+async fn reconcile_survivors(
+    primary: &mut Participant,
+    voter: &mut Participant,
+    stable: &Configuration,
+) -> Result<()> {
+    assert!(primary.owner.inventory_ready() && voter.owner.inventory_ready());
+    let leader = primary
+        .inventory()
+        .await?
+        .ok_or("missing Primary inventory")?;
+    let secondary = voter.inventory().await?.ok_or("missing voter inventory")?;
+    assert!(leader.report_from_primary && !secondary.report_from_primary);
+    check_membership(&leader, stable)?;
+    check_membership(&secondary, stable)?;
+    voter.owner.activate_fm(voter.fm_id)
+}
+
+async fn recover_written(
+    primary: &mut Participant,
+    voter: &mut Participant,
+    cut: Cut,
+    (closed, old): &(BindingId, Placement),
+    remove: &RemoveReplica,
+    expected: &RemoveReplicaReply,
+) -> Result<()> {
+    let state = primary.owner.control().snapshot().committed.unwrap();
+    let stable = state.configuration.as_ref().unwrap();
+    assert_eq!(stable.unit, remove.unit);
+    assert_eq!(stable.replicas.0.len(), 2);
+    let [written] = primary
+        .owner
+        .control()
+        .offers()
+        .try_into()
+        .map_err(|_| "expected one removal")?;
+    assert_eq!(written.kind, ActionKind::RemoveReplicaReply);
+    let removal = state
+        .remote_idle(&old.node)
+        .unwrap()
+        .removal
+        .as_ref()
+        .unwrap();
+    assert_eq!(removal.rap_operation, Some(written.operation));
+    if cut == Cut::Written {
+        primary.write_action(&written).await?;
+    } else {
+        primary.dispatch(None, written.clone()).await?;
+        assert_eq!(primary.traffic.idle_removals.remove(0), *expected);
+    }
+    assert!(primary.owner.pending().drained);
+    primary.reconnect().await?;
+    voter.reconnect().await?;
+    assert_eq!(primary.launch.generation, voter.launch.generation);
+    reconcile_survivors(primary, voter, stable).await?;
+    assert!(primary
+        .owner
+        .authorize_replay_after_peer_exit(primary.fm_id, written.id, *closed, old)
+        .is_err());
+    primary.owner.activate_fm(primary.fm_id)?;
+    assert!(primary.owner.pending().drained);
+    assert!(primary.owner.control().offers().is_empty());
+    assert!(primary
+        .owner
+        .start_send(written.id, primary.fm_id, wire::deadline())
+        .is_err());
+
+    primary
+        .input(remove_replica_message(remove, &primary.launch.generation).map_err(err)?)
+        .await?;
+    pump(primary, voter, |p, _| {
+        p.owner.inventory_ready()
+            && p.owner
+                .control()
+                .offers()
+                .iter()
+                .any(|a| a.kind == ActionKind::RemoveReplicaReply)
+    })
+    .await?;
+    let offers = primary.owner.control().offers();
+    let [retry] = offers.as_slice() else {
+        return Err("expected one regenerated removal result".into());
+    };
+    assert!(retry.id > written.id && retry.operation > written.operation);
+    assert_eq!(retry.scope, written.scope);
+    assert_eq!(
+        primary.owner.control().snapshot().committed.as_ref(),
+        Some(&state)
+    );
+    assert!(primary
+        .owner
+        .control()
+        .pending_fm_replies()
+        .next()
+        .unwrap()
+        .matches_remove_replica(expected));
+    assert_eq!(
+        primary
+            .owner
+            .replace_peer_after_fencing(&old.node, replacement(old)),
+        Err(PeerReplacementError::Busy)
+    );
     Ok(())
 }

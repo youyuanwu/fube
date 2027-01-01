@@ -159,7 +159,7 @@ impl Core {
         }
         let original = &self.replies[0];
         let retry = &self.replies[1];
-        if node.completed_rap != Some(original.operation)
+        if !node.matches_rap_result(original)
             || node.applied_intent != Some((command, retry.operation))
             || original.operation >= retry.operation
             || original.entity != retry.entity

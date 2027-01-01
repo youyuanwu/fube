@@ -7,7 +7,7 @@ and [native message catalog](NativeRaProtocol.md). The Rust sketches
 describe the target API, not a complete available implementation.
 [R9 logical FM transport](#r9-logical-fm-transport) is opt-in through
 `LogicalNode`. Only an explicit exact retry can supersede a qualified
-unsent build or final configuration result. [R10](#r10-replay-after-peer-exit)
+unsent build, repair Idle removal or final configuration result. [R10](#r10-replay-after-peer-exit)
 adds a bounded exception for one fenced peer after volatile 3/2 failover
 or removal.
 
@@ -1226,6 +1226,28 @@ live-observed owner. The ledger cannot observe process exit: the
 match the owned child PID and verify both process groups. `LogicalNode`
 continues to rely on host attestation; a closed `BindingId` alone is not
 permission to invoke the after-exit APIs.
+
+## R16. Written removal reply without FM acceptance
+
+`ControlEvent::Written` retires the action, not the FM's pending removal.
+The [process cases](../../crates/tools/fube-cluster/src/node/report_tests/controlled/logical/process/retirement.rs)
+lose the FM before it reads the InBuild removal reply or after it reads
+the Ready-Idle removal reply but before accepting it. Both Primary histories
+retain the fenced A.2 placement and the two voters at E.
+
+1. Reconcile both inventories. The drained Primary has no held result to
+   authorize or supersede. Activate it directly; the old action ID cannot
+   be sent again. The successor retries the exact retained `RemoveReplica`
+   as ordinary FM input. RA returns the cached success under a new operation
+   and action ID without repeating RAP removal.
+2. In the Ready case, lose the successor before it sends that regenerated
+   reply. Now there **is** an unsent action. Use the [R13 protocol](#r13-fm-takeover-during-repair-idle-retirement)
+   with its ID. The [Node](../../crates/libs/fube-node/src/local.rs) checks
+   the original FM operation, the same Idle's successful RAP operation and
+   the later retry that emitted this result. A changed request fences the
+   candidate without consuming the action.
+3. Accept only the fresh matching reply before assigning A.3. A write of
+   uncertain outcome is not a confirmed write and still blocks handover.
 
 ## Downstream integration: Kuberic
 
