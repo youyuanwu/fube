@@ -564,7 +564,8 @@ the existing ID, operation, payload scope and kind; `entity()` gives the
 original dispatch entity. Look up the ID in `pending().in_flight` and
 `pending().uncertain` for current delivery state, not attempt history.
 
-`matches_add_replica` and `matches_reconfiguration` compare the effect
+`matches_add_replica`, `matches_remove_replica` and
+`matches_reconfiguration` compare the effect
 variant and entire typed result, including replica order. A remove result
 can have the same body type as an add result. Neither `ChangeConfiguration`
 nor `DataLossReport` is a successful configuration reply. These checks
@@ -1037,7 +1038,8 @@ establish all of the following:
    before superseding anything. On revocation or changed evidence, discard
    the permission, retain the held result and refuse activation.
 
-This exception applies only to replay of the completed configuration.
+R10 applies only to replay of the completed configuration. [R13](#r13-fm-takeover-during-repair-idle-retirement)
+separately qualifies removal of a later repair Idle.
 It never excuses a missing copy target, replacement awaiting admission or
 required survivor. It supplies no peer vote, report ACK, deletion proof or
 placement authority. Keep build replay and configured links unchanged.
@@ -1151,6 +1153,39 @@ reply. It uses the existing Node and RAP operations, then transfers the
 Primary role to A.3 to verify the acknowledged data and a new commit.
 This is not persistent FM recovery. FM loss, partitions and further
 replacement failures are outside this scope.
+
+## R13. FM takeover during repair Idle retirement
+
+The old FM has already fenced admission and B has applied its `RemoveReplica`
+for A.2. The host retains that exact intent, proves A.2 and its application
+have exited and joins the closed peer binding. Keep both voters alive at E
+on their original peer link. The [process cases](../../crates/tools/fube-cluster/src/node/report_tests/controlled/logical/process/retirement.rs)
+interrupt both R12 Primary histories at three points:
+
+| FM loss | Before either survivor receives `GenerationUpdate` |
+|---|---|
+| Copy cancelled, no RAP removal result | After the fresh proposal, call `retry_pending_removal_after_peer_exit(binding, closed, &placement, &request)` on B. This retries only the committed local RAP work. |
+| Removal callback in progress | Let that invocation finish. The Primary is not inventory-ready just because the target is marked Dropped. |
+| Successful `RemoveReplicaReply` queued but unsent | Keep the original action. Neither reconnection nor an LFUM ACK authorizes delivery. |
+
+1. Wait for both `inventory_ready()` checks and drain peer input. Require
+   the successful RAP result and exactly one held reply matching the opened
+   A.2 descriptor with state Dropped. Compare both acknowledged inventories
+   with the two surviving voters at E. Do not infer removal from inventory.
+2. Use `authorize_replay_after_peer_exit` with **A.2**, not A.1 from the
+   original loss. The [logical owner](../../crates/libs/fube-node/src/control/controlled/logical/replay.rs)
+   checks the closed binding, unchanged survivor, earlier loss, later Idle
+   incarnation and FM and RAP operations. Retry the exact `RemoveReplica`
+   on the candidate link. Substituting InBuild for Ready fences the candidate
+   and preserves the result for a later round.
+3. Activation supersedes the original only with the applied retry's matching
+   result. `replace_peer_after_fencing` remains busy while that result is
+   queued. Require FM acceptance and a separate A.3 assignment before
+   continuing R12 rebuild, admission and transfer.
+
+This is logical route recovery with a scripted FM, not durable FM state
+reconstruction. Missing exit evidence, unknown admission, an uncertain
+write, survivor loss and repeated replacement failure are not covered.
 
 ## Downstream integration: Kuberic
 

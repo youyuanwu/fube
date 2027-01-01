@@ -7207,6 +7207,16 @@ async fn logical_node_retires_failed_repair_idle() {
     }
 }
 
+#[tokio::test]
+async fn logical_node_recovers_failed_repair_idle_retirement() {
+    use logical::process::Cut;
+    for loss in [Loss::PrimaryExit, Loss::SecondaryExit] {
+        for cut in [Cut::Cancelled, Cut::Removing, Cut::Unsent] {
+            logical_process_case(loss, Some(cut)).await;
+        }
+    }
+}
+
 async fn logical_process_case(loss: Loss, cut: Option<logical::process::Cut>) {
     let fixture = Fixture::new("logical-process");
     let (mut cluster, launches) = logical_launches(&fixture);

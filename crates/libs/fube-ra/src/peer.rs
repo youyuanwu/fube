@@ -350,6 +350,7 @@ pub struct RemoteRemoval {
     pub body: Arc<AddInstance>,
     pub replica: Replica,
     pub fm_request: Option<Arc<RemoveReplica>>,
+    pub fm_operation: Option<u64>,
     pub result: Option<i64>,
     pub detail: ProxyErrorDetail,
 }
@@ -475,7 +476,7 @@ pub(super) fn selected_peer<'a>(
                 .map_err(|_| Failure::Admission("invalid remote descriptor"))?;
             Some(body.node)
         }
-        Kind::AddReplica { .. } | Kind::RemoveReplica { .. } => {
+        Kind::AddReplica { .. } | Kind::RemoveReplica { .. } | Kind::RetryPendingRemoval => {
             let body: AddInstance = from_slice(&work.bytes)
                 .map_err(|_| Failure::Admission("invalid remote control"))?;
             Some(body.replica.node)
@@ -1430,6 +1431,7 @@ pub(super) fn start_removal(
             body: current.body.clone(),
             replica,
             fm_request: None,
+            fm_operation: None,
             result: None,
             detail: ProxyErrorDetail::default(),
         }
@@ -1447,6 +1449,32 @@ pub(super) fn start_removal(
     let description = remote.removal.as_ref().expect("removal").replica.clone();
     state.update_remote_configuration(description);
     Ok(lifecycle::changed(state, vec![effect], false))
+}
+
+pub(super) fn retry_pending_removal(
+    work: &Submission,
+    current: Option<&EntityState>,
+    admission: &Admission,
+    peer: Option<&NodeInstance>,
+) -> Result<Transition> {
+    let body: RemoveReplica =
+        from_slice(&work.bytes).map_err(|_| Failure::Admission("invalid removal retry"))?;
+    let Some(state) = current.filter(|s| repair_pair(s) && s.body.unit == body.unit) else {
+        return Ok(Transition::ignored(Disposition::IgnoredStale));
+    };
+    let pending = state.remote_idle(&body.replica.node).is_some_and(|idle| {
+        idle.fm_request.as_deref() == Some(&idle.body.replica.0)
+            && idle.removal.as_ref().is_some_and(|r| {
+                r.fm_request.as_deref() == Some(&body)
+                    && r.fm_operation.is_some()
+                    && r.result.is_none()
+            })
+    });
+    // A late RAP completion may have won after the host requested the retry.
+    if !pending || peer != Some(&body.replica.node) {
+        return Ok(Transition::ignored(Disposition::IgnoredStale));
+    }
+    start_removal(Some(state), admission, peer)
 }
 
 pub(super) fn remove_from_fm(
@@ -1546,6 +1574,7 @@ pub(super) fn remove_from_fm(
             body: current.body.clone(),
             replica: body.replica.clone(),
             fm_request: Some(Arc::new(body)),
+            fm_operation: Some(work.id),
             result: Some(0),
             detail: ProxyErrorDetail::default(),
         });
@@ -1562,13 +1591,14 @@ pub(super) fn remove_from_fm(
     let target = body.replica.node.clone();
     let mut transition = start_removal(Some(current), admission, peer)?;
     if let Update::Memory(state) = &mut transition.update {
-        state
+        let removal = state
             .remote_idle_mut(&target)
             .expect("checked remote")
             .removal
             .as_mut()
-            .expect("started removal")
-            .fm_request = Some(Arc::new(body));
+            .expect("started removal");
+        removal.fm_request = Some(Arc::new(body));
+        removal.fm_operation = Some(work.id);
     }
     Ok(transition)
 }

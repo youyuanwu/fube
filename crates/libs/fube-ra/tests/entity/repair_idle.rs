@@ -74,6 +74,33 @@ async fn reject(executor: &Executor, command: Command) {
 }
 
 #[tokio::test]
+async fn local_removal_retry_requires_the_exact_pending_fm_intent() {
+    let (store, executor, hooks) = setup(WAIT).await;
+    let old = repair(&executor, &hooks, true).await;
+    let mut completion = open(&executor, &old).await;
+    let retry = || Command::RetryPendingRemoval(Box::new(old.clone()));
+    reject(&executor, retry()).await;
+    run(&executor, fm_remove_idle(old.clone())).await;
+    let original = effects(&executor);
+    assert!(matches!(original.as_slice(), [Effect::RemoveIdle { .. }]));
+    let pending = state(&executor);
+    let mut changed = old.clone();
+    changed.replica.state = NativeReplicaState::Ready;
+    reject(&executor, Command::RetryPendingRemoval(Box::new(changed))).await;
+    run(&executor, retry()).await;
+    assert_eq!(effects(&executor), original);
+    assert_eq!(state(&executor), pending);
+    completion.remote.state = NativeReplicaState::Dropped;
+    run(&executor, Command::CompleteRemoval(Box::new(completion))).await;
+    assert!(matches!(
+        effects(&executor).as_slice(),
+        [Effect::RemoveReplicaReply(_)]
+    ));
+    reject(&executor, retry()).await;
+    finish(&store, &executor).await;
+}
+
+#[tokio::test]
 async fn retired_repair_idle_is_replaced_only_by_a_fresh_fm_add() {
     for promoted in [true, false] {
         let (store, executor, hooks) = setup(WAIT).await;

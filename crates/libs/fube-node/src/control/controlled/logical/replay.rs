@@ -13,12 +13,17 @@ pub(super) struct Replay {
 impl LogicalNode {
     fn replay_ready(&self, exited: Option<BindingId>) -> bool {
         self.phase == RoutePhase::Reconciling
-            && self.inner.shutdown.is_none()
+            && self.recovery_ready(exited)
+            && self.inner.negotiation_ready(&self.session())
+            && matches!(self.inner.continuation(), Ok(None))
+    }
+
+    fn recovery_ready(&self, exited: Option<BindingId>) -> bool {
+        self.inner.shutdown.is_none()
             && self.inner.transport_drained()
             && self.inner.core.drained_except_fm_replies(&self.inner.node)
             && self.inner.held.is_empty()
             && self.inner.peer_command_error().is_none()
-            && self.inner.negotiation_ready(&self.session())
             && self
                 .active_generation
                 .older_than(&self.session().generation)
@@ -31,7 +36,45 @@ impl LogicalNode {
                     p.live() && self.recovery_peers.contains(&(p.id, true))
                 }
             })
-            && matches!(self.inner.continuation(), Ok(None))
+    }
+
+    fn closed_peer(&self, id: BindingId, old: &Placement) -> bool {
+        self.inner
+            .peers
+            .iter()
+            .any(|p| p.id == id && p.closed() && p.link.remote() == &old.node)
+    }
+
+    /// After confirming physical exit and committing the exact loss, the host
+    /// may retry the original RAP work if cancellation left no completion.
+    /// This neither admits successor FM input nor authorizes result replay.
+    pub fn retry_pending_removal_after_peer_exit(
+        &mut self,
+        binding: BindingId,
+        closed: BindingId,
+        predecessor: &Placement,
+        request: &RemoveReplica,
+    ) -> Result<()> {
+        if self.phase != RoutePhase::Negotiating
+            || self.inner.fm.id != binding
+            || self.inner.node.generation_state().proposed != self.session().generation
+            || !self.recovery_ready(Some(closed))
+            || !self.closed_peer(closed, predecessor)
+            || self.inner.pending_fm_replies().next().is_some()
+        {
+            return Err("pending removal requires a fresh proposal and fenced peer".into());
+        }
+        self.check_route()?;
+        let snapshot = self.inner.snapshot();
+        if snapshot.fenced
+            || !snapshot.committed.is_some_and(|state| {
+                self.repair_removal(&state, predecessor)
+                    .is_some_and(|m| m.result.is_none() && m.fm_request.as_deref() == Some(request))
+            })
+        {
+            return Err("expected the exact pending repair removal".into());
+        }
+        self.inner.node.retry_pending_removal(request).map_err(err)
     }
 
     /// After the host's inventory probe, allow one native retry for this
@@ -77,21 +120,12 @@ impl LogicalNode {
             || state.body.replica.current_role != NativeReplicaRole::Primary
             || !state.body.replica.up
             || state.body.replica.state != NativeReplicaState::Ready
-            || !self.completed_result(&state, &result.effect)
+            || !self.completed_result(&state, &result.effect, loss.map(|(_, old)| old))
         {
             return Err("expected one committed successful RAP result".into());
         }
-        if let Some((id, old)) = loss {
-            if !matches!(result.effect, ra::Effect::DoReconfigurationReply(_))
-                || !self
-                    .inner
-                    .peers
-                    .iter()
-                    .any(|p| p.id == id && p.closed() && p.link.remote() == &old.node)
-                || !self.completed_peer_loss(&state, old)
-            {
-                return Err("expected the exact exited peer of a completed configuration".into());
-            }
+        if loss.is_some_and(|(id, old)| !self.closed_peer(id, old)) {
+            return Err("expected the exact exited peer binding".into());
         }
         self.replay = Some(Replay {
             binding,
@@ -104,10 +138,58 @@ impl LogicalNode {
         Ok(())
     }
 
-    fn completed_peer_loss(&self, state: &ra::EntityState, old: &Placement) -> bool {
-        let Some(stable) = &state.configuration else {
-            return false;
-        };
+    fn repair_removal<'a>(
+        &self,
+        state: &'a ra::EntityState,
+        old: &Placement,
+    ) -> Option<&'a ra::RemoteRemoval> {
+        let idle = state.remote_idle(&old.node)?;
+        let removal = idle.removal.as_ref()?;
+        let opened = idle.reply.as_ref()?;
+        let mut stable = state.configuration.clone()?;
+        if state.phase != ra::Phase::Ready
+            || !state.fm_primary
+            || state.body.service.persisted
+            || !self.inner.ingress.local.matches(&state.body.replica)
+            || state.body.replica.current_role != NativeReplicaRole::Primary
+            || stable.unit != state.body.unit
+            || stable.service != state.body.service
+            || idle.ready
+            || idle.fm_request.as_deref() != Some(&idle.body.replica.0)
+            || idle.body.replica.0.unit != stable.unit
+            || idle.body.replica.0.service != stable.service
+            || opened.error != 0
+            || !old.matches(&opened.replica)
+            || removal.body != state.body
+            || !old.matches(&removal.replica)
+            || removal.replica.current_role != NativeReplicaRole::Idle
+            || removal.replica.state != NativeReplicaState::Dropped
+            || removal.fm_operation.is_none()
+            || removal.fm_operation != self.inner.node.applied_intent.map(|(_, op)| op)
+        {
+            return None;
+        }
+        // InDrop is still in the Primary's view until RAP succeeds. Compare
+        // the other two members with the completed original loss, not A.2.
+        if removal.result.is_none() {
+            let index = stable
+                .replicas
+                .0
+                .iter()
+                .position(|r| r == &removal.replica)?;
+            stable.replicas.0.remove(index);
+        }
+        self.completed_peer_loss(state, old, &stable, true)
+            .then_some(removal)
+    }
+
+    fn completed_peer_loss(
+        &self,
+        state: &ra::EntityState,
+        old: &Placement,
+        stable: &Configuration,
+        repair: bool,
+    ) -> bool {
         let ingress = &self.inner.ingress;
         if (stable.unit.target, stable.unit.minimum) != (3, 2)
             || ingress.peers.len() != 2
@@ -138,8 +220,14 @@ impl LogicalNode {
             && intent.service == stable.service
             && intent.replicas.0.len() == 3
             && intent.replicas.0.iter().any(|r| {
-                old.matches(r)
-                    && r.previous_role == previous
+                (if repair {
+                    old.node.id == r.node.id
+                        && old.node.instance > r.node.instance
+                        && old.replica > r.id
+                        && old.incarnation > r.instance
+                } else {
+                    old.matches(r)
+                }) && r.previous_role == previous
                     && r.current_role == NativeReplicaRole::None
                     && !r.up
                     && r.state == NativeReplicaState::Dropped
@@ -165,9 +253,25 @@ impl LogicalNode {
                 .any(|r| peer.matches(r) && r.up && r.current_role == member.current_role)
     }
 
-    fn completed_result(&self, state: &ra::EntityState, effect: &ra::Effect) -> bool {
+    fn completed_result(
+        &self,
+        state: &ra::EntityState,
+        effect: &ra::Effect,
+        exited: Option<&Placement>,
+    ) -> bool {
         match effect {
-            ra::Effect::AddReplicaReply(reply) if reply.error == 0 => {
+            ra::Effect::RemoveReplicaReply(reply) if reply.error == 0 => {
+                exited.is_some_and(|old| {
+                    old.matches(&reply.replica)
+                        && self.repair_removal(state, old).is_some()
+                        && state
+                            .remote_idle(&old.node)
+                            .and_then(ra::RemoteIdle::remove_reply)
+                            .as_ref()
+                            == Some(reply)
+                })
+            }
+            ra::Effect::AddReplicaReply(reply) if reply.error == 0 && exited.is_none() => {
                 state.remote_idle(&reply.replica.node).is_some_and(|r| {
                     r.fm_operation.is_some()
                         && r.fm_operation == self.inner.node.applied_intent.map(|(_, op)| op)
@@ -189,6 +293,8 @@ impl LogicalNode {
                         && stable.unit == reply.unit
                         && stable.replicas == reply.replicas
                         && stable.replicas.0.contains(&state.body.replica)
+                        && exited
+                            .is_none_or(|old| self.completed_peer_loss(state, old, stable, false))
                 })
             }
             _ => false,

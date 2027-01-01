@@ -142,6 +142,10 @@ impl Participant {
         self.owner.revoke_fm(self.fm_id, wire::deadline())?;
         self.expect(RouteEvent::Control(ControlEvent::Closed(self.fm_id)))
             .await?;
+        self.connect_successor().await
+    }
+
+    async fn connect_successor(&mut self) -> Result<()> {
         self.fm.close().await?;
         let target = successor(&self.launch);
         let listener = TcpListener::bind("127.0.0.1:0").await.map_err(err)?;

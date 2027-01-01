@@ -1873,6 +1873,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R10. [Replay after peer exit](#r10-replay-after-peer-exit) | R10a-c implement fenced replay, peer replacement and attach-before-start for the logical profile. | [R10d](ExternalRaDispatch.md#r10d-qualify-physical-loss) covers abrupt Primary or Secondary Node process loss, two embedded logical survivors, fresh Idle rebuild, admission and transfer to the replacement. |
 | R11. Persisted Node restart | [R11a-b](#r11a-b-persisted-singleton-node-loss) recover a stable 1/1 Primary. [R11c](#r11c-persisted-secondary-node-loss) rejoins a configured 2/1 Secondary. [R11d](#r11d-persisted-primary-node-loss) promotes the surviving Secondary and rebuilds the former Primary. | [R11e](#r11e-interrupted-persisted-startup) covers abandoned startup and a second singleton process loss. [R11f](#r11f-interrupted-secondary-rejoin) covers a second Secondary loss during Partial or Full copy and before Activate delivery. The supervisor and FM must survive. |
 | R12. [Failed repair Idle retirement](#r12-failed-repair-idle-retirement) | A fresh FM Add replaces a removed repair Idle on the same Node ID in volatile 3/2. | [Both Primary histories](ExternalRaDispatch.md#r12-failed-repair-idle-retirement) retain the two voters and their epoch until separate admission. |
+| R13. [FM takeover during repair Idle retirement](#r13-fm-takeover-during-repair-idle-retirement) | Recover the original removal after cancellation, during RAP removal or with an unsent success. | [Logical takeover](ExternalRaDispatch.md#r13-fm-takeover-during-repair-idle-retirement) requires the exact fenced Idle and two live voters. |
 
 For each increment, port native state-machine cases with the same starting
 state, inputs, timers, committed state and outgoing actions. Use a scripted
@@ -3907,6 +3908,21 @@ cleanup. They check wrong bindings, non-increasing identities and late A.2
 Open, Build, removal and FM messages without mutation. Only A.3 can pass
 admission through catch-up and the final reply. See the
 [six process cases](ExternalRaDispatch.md#r12-failed-repair-idle-retirement).
+
+#### R13. FM takeover during repair Idle retirement
+
+RAP may cancel a running build without replying to the first removal.
+Waiting for a reply before inventory then blocks the successor indefinitely.
+The host can explicitly retry the [pending local removal](../../crates/libs/fube-ra/src/peer.rs)
+after a fresh proposal, without injecting an old FM message or raising the
+receive generation. RA rechecks the retained FM request and original peer
+at execution. A late completion wins over the retry; the local command
+cannot initiate removal or generate a cached FM reply.
+
+`RemoteRemoval` retains the applied FM operation independently of the RAP
+completion and the successor's replay ticket. The [takeover cases](ExternalRaDispatch.md#r13-fm-takeover-during-repair-idle-retirement)
+require all three before exposing a regenerated reply. The R12 gates for
+replacing the retired Idle and admitting a new voter are unchanged.
 
 #### Action inventory and ownership
 

@@ -251,10 +251,12 @@ async fn collected_fm_evidence_preserves_fifo_and_compares_entire_typed_results(
         assert_eq!(reply.action().operation, i as u64);
         assert_eq!(reply.entity(), [1; 16]);
         assert_eq!(reply.matches_add_replica(&build), matches!(i, 1 | 5));
+        assert_eq!(reply.matches_remove_replica(&build), i == 2);
         assert_eq!(reply.matches_reconfiguration(&config), i == 4);
     }
     build.replica.instance += 1;
     assert!(!replies.iter().any(|r| r.matches_add_replica(&build)));
+    assert!(!replies.iter().any(|r| r.matches_remove_replica(&build)));
     for change in [
         |c: &mut ConfigurationReply| c.error = -1,
         |c: &mut ConfigurationReply| c.unit.current.configuration += 1,

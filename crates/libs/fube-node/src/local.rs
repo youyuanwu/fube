@@ -195,6 +195,7 @@ enum Work {
     BuildIdle(PartitionId),
     Built(ra::BuildCompletion),
     RemoveIdle(PartitionId),
+    RetryPendingRemoval(Box<RemoveReplica>),
     Removed(ra::RemovalCompletion),
     PeerIdle(PartitionId, Replica),
     PeerCreate(Arc<CreateReplica>, NodeInstance, GenerationHeader),
@@ -2254,6 +2255,10 @@ impl Node {
             generation.clone(),
         ))
     }
+    pub(crate) fn retry_pending_removal(&mut self, body: &RemoveReplica) -> Result<()> {
+        self.enqueue(Work::RetryPendingRemoval(Box::new(body.clone())))?;
+        Ok(())
+    }
     fn admit_remote_control(
         &self,
         body: &AddInstance,
@@ -2642,6 +2647,7 @@ impl Node {
                 generation: generation.clone(),
             },
             Work::RemoveIdle(unit) => ra::Command::RemoveRemoteIdle(unit.clone()),
+            Work::RetryPendingRemoval(body) => ra::Command::RetryPendingRemoval(body.clone()),
             Work::Removed(event) => ra::Command::CompleteRemoval(Box::new(event.clone())),
             Work::PeerIdle(unit, replica) => ra::Command::CreateRemoteIdle {
                 unit: unit.clone(),
@@ -2940,10 +2946,11 @@ impl Node {
                     match &front.work {
                         Work::AddReplica(request, ..) if self.retries_pending_build(request) => {}
                         Work::AddReplica(..)
+                        | Work::RemoveReplica(..)
                         | Work::Reconfigure(_, _, _, ra::ReconfigurationOrigin::Fm) => {
                             self.applied_intent = Some((front.id, operation));
                         }
-                        Work::Built(event) if event.error == 0 => {
+                        Work::Built(event) | Work::Removed(event) if event.error == 0 => {
                             self.completed_rap = Some(operation);
                         }
                         Work::Configured(event, _)

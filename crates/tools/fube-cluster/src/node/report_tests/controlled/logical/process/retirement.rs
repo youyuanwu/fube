@@ -1,5 +1,5 @@
-//! R12: the first replacement exits before admission. Keep the two voters
-//! and the same logical FM session through explicit removal and reassignment.
+//! R12/R13: the first replacement exits before admission. Keep the two
+//! voters through explicit removal and reassignment, with or without FM loss.
 use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -7,6 +7,9 @@ pub(crate) enum Cut {
     Copy,
     Unaccepted,
     Ready,
+    Cancelled,
+    Removing,
+    Unsent,
 }
 
 pub(super) async fn exercise(
@@ -37,12 +40,17 @@ pub(super) async fn exercise(
     assert!(ledger.begin_node_replica_rebuild(lost, lost)?);
     let build = ledger.repair.as_ref().unwrap().build.body.clone();
     let work = primary.work();
-    if cut == Cut::Copy {
+    let copying = matches!(cut, Cut::Copy | Cut::Cancelled);
+    let accepted = matches!(cut, Cut::Ready | Cut::Unsent);
+    if copying {
         fs::write(work.join("local-copy-state.block"), b"hold").map_err(err)?;
     }
-    let reached = |p: &Participant| match cut {
-        Cut::Copy => work.join("local-copy-state.held").exists(),
-        _ => !p.traffic.idle_adds.is_empty(),
+    let reached = |p: &Participant| {
+        if copying {
+            work.join("local-copy-state.held").exists()
+        } else {
+            !p.traffic.idle_adds.is_empty()
+        }
     };
     let mut tick = Instant::now();
     for attempt in 0..4 {
@@ -81,11 +89,11 @@ pub(super) async fn exercise(
         .ok_or("missing repair Idle")?;
     let opened = remote.reply.as_ref().ok_or("missing peer Open")?;
     assert_eq!(opened.error, 0);
-    assert_eq!(remote.ready, cut != Cut::Copy);
+    assert_eq!(remote.ready, !copying);
     let mut late = primary.traffic.idle_adds.pop();
     assert_eq!(late, remote.add_reply());
     assert!(primary.traffic.idle_adds.is_empty());
-    if cut == Cut::Ready {
+    if accepted {
         ledger.idle_reply(leader, late.take().unwrap())?;
     }
     let repair = ledger.repair.as_mut().unwrap();
@@ -94,16 +102,13 @@ pub(super) async fn exercise(
     if let Some(ready) = &repair.build.reply {
         remove.replica = ready.replica.clone();
     }
-    assert_eq!(
-        remove.replica.state == NativeReplicaState::Ready,
-        cut == Cut::Ready
-    );
+    assert_eq!(remove.replica.state == NativeReplicaState::Ready, accepted);
     repair.build.cancelled = true;
     assert!(ledger.start_repair_configuration(Instant::now())?.is_none());
     assert_eq!(ledger.current_membership()?, survivors);
 
     let proof = idle.kill().await?;
-    primary.close_extra().await?;
+    let closed = primary.close_extra().await?;
     voter.close_extra().await?;
     ledger.record_node_down(lost, proof)?;
     let previous = Placement {
@@ -121,7 +126,7 @@ pub(super) async fn exercise(
         assert!(ledger.repair.as_ref().unwrap().build.reply.is_none());
     }
     let message = || remove_replica_message(&remove, &launch.generation).map_err(err);
-    if cut == Cut::Copy {
+    if copying {
         primary.input(message()?).await?;
         let retired = work.join("local-copy-state.retired");
         pump(primary, voter, |_, _| {
@@ -138,19 +143,196 @@ pub(super) async fn exercise(
         replica: dropped,
         error: 0,
     };
-    // Discard the first success. RA completion cannot authorize allocation
-    // until this scripted FM accepts the matching replay.
-    for _ in 0..2 {
+    if matches!(cut, Cut::Cancelled | Cut::Removing | Cut::Unsent) {
+        Box::pin(recover_removal(
+            primary,
+            voter,
+            cut,
+            (closed, previous),
+            &remove,
+            &expected,
+        ))
+        .await?;
+        assert!(ledger.prepare_node_restart(lost).is_err());
+    } else {
+        // Lose the first success and retry on the original FM session.
         primary.input(message()?).await?;
         pump(primary, voter, |p, _| !p.traffic.idle_removals.is_empty()).await?;
         assert_eq!(primary.traffic.idle_removals.remove(0), expected);
         assert!(primary.traffic.idle_adds.is_empty());
         assert!(ledger.prepare_node_restart(lost).is_err());
+        primary.input(message()?).await?;
     }
+    pump(primary, voter, |p, _| !p.traffic.idle_removals.is_empty()).await?;
+    assert_eq!(primary.traffic.idle_removals.remove(0), expected);
+    assert!(primary.traffic.idle_adds.is_empty());
+    assert!(ledger.prepare_node_restart(lost).is_err());
     ledger
         .catalog
         .dropped(&expected.unit.id, &expected.replica.node)?;
     ledger.repair_history.push(ledger.repair.take().unwrap());
     assert_eq!(ledger.current_membership()?, survivors);
+    Ok(())
+}
+
+async fn recover_removal(
+    primary: &mut Participant,
+    voter: &mut Participant,
+    cut: Cut,
+    exited: (BindingId, Placement),
+    remove: &RemoveReplica,
+    expected: &RemoveReplicaReply,
+) -> Result<()> {
+    let (closed, old) = &exited;
+    let prior = primary.launch.generation.clone();
+    let previous_fm = primary.fm_id;
+    let work = primary.work();
+    if cut == Cut::Removing {
+        fs::write(work.join("local-idle-removal.block"), b"hold").map_err(err)?;
+    }
+    if cut != Cut::Cancelled {
+        primary
+            .input(remove_replica_message(remove, &prior).map_err(err)?)
+            .await?;
+        pump(primary, voter, |p, _| {
+            if cut == Cut::Removing {
+                fs::read_to_string(work.join("local-idle-removal.held"))
+                    .is_ok_and(|id| id == old.replica.to_string())
+            } else {
+                p.owner
+                    .control()
+                    .offers()
+                    .iter()
+                    .any(|a| a.kind == ActionKind::RemoveReplicaReply)
+            }
+        })
+        .await?;
+    }
+    let state = primary.owner.control().snapshot().committed.unwrap();
+    let removal = state
+        .remote_idle(&old.node)
+        .unwrap()
+        .removal
+        .as_ref()
+        .unwrap();
+    assert_eq!(removal.fm_request.as_deref(), Some(remove));
+    assert_eq!(removal.result, (cut == Cut::Unsent).then_some(0));
+    assert_eq!(primary.owner.inventory_ready(), cut == Cut::Unsent);
+    assert!(primary.traffic.idle_removals.is_empty());
+    if cut == Cut::Unsent {
+        assert_eq!(
+            primary
+                .owner
+                .replace_peer_after_fencing(&old.node, replacement(old)),
+            Err(PeerReplacementError::Busy)
+        );
+    }
+    primary.reconnect().await?;
+    voter.reconnect().await?;
+    assert_eq!(primary.launch.generation, voter.launch.generation);
+    if cut == Cut::Cancelled {
+        let mut changed = remove.clone();
+        changed.replica.state = NativeReplicaState::Ready;
+        for (fm, peer, request) in [
+            (previous_fm, *closed, remove),
+            (primary.fm_id, primary.peer_id, remove),
+            (primary.fm_id, *closed, &changed),
+        ] {
+            assert!(primary
+                .owner
+                .retry_pending_removal_after_peer_exit(fm, peer, old, request)
+                .is_err());
+        }
+        primary
+            .owner
+            .retry_pending_removal_after_peer_exit(primary.fm_id, *closed, old, remove)?;
+    } else if cut == Cut::Removing {
+        assert!(!primary.owner.inventory_ready());
+        fs::write(work.join("local-idle-removal.release"), b"finish").map_err(err)?;
+    }
+    pump(primary, voter, |p, v| {
+        p.owner.inventory_ready()
+            && v.owner.inventory_ready()
+            && p.owner
+                .control()
+                .pending_fm_replies()
+                .any(|r| r.matches_remove_replica(expected))
+    })
+    .await?;
+    assert!(primary
+        .owner
+        .retry_pending_removal_after_peer_exit(primary.fm_id, *closed, old, remove)
+        .is_err());
+    assert_eq!(
+        primary.owner.control().generation_state().receive,
+        prior.number
+    );
+    assert_eq!(
+        voter.owner.control().generation_state().receive,
+        prior.number
+    );
+    let before = primary.owner.pending().actions;
+    assert!(primary.owner.control().offers().is_empty());
+    let state = primary.owner.control().snapshot().committed.unwrap();
+    let stable = state.configuration.as_ref().unwrap();
+    assert_eq!(stable.unit, remove.unit);
+    assert_eq!(stable.replicas.0.len(), 2);
+    let mut reject_changed = cut == Cut::Unsent;
+    loop {
+        assert!(primary.owner.inventory_ready() && voter.owner.inventory_ready());
+        let leader = primary
+            .inventory()
+            .await?
+            .ok_or("missing Primary inventory")?;
+        let secondary = voter.inventory().await?.ok_or("missing voter inventory")?;
+        assert!(leader.report_from_primary && !secondary.report_from_primary);
+        check_membership(&leader, stable)?;
+        check_membership(&secondary, stable)?;
+        voter.owner.activate_fm(voter.fm_id)?;
+        assert!(primary.owner.activate_fm(primary.fm_id).is_err());
+        assert_eq!(primary.owner.pending().actions, before);
+        if !reject_changed {
+            break;
+        }
+        // An InBuild descriptor could have started removal, but cannot
+        // replace a retained Ready request, even for the same incarnation.
+        primary.owner.authorize_replay_after_peer_exit(
+            primary.fm_id,
+            before[0].id,
+            *closed,
+            old,
+        )?;
+        let mut changed = remove.clone();
+        changed.replica.state = NativeReplicaState::InBuild;
+        changed.replica.replication_endpoint.clear();
+        assert!(primary
+            .input(remove_replica_message(&changed, &primary.launch.generation).map_err(err)?)
+            .await
+            .is_err());
+        primary
+            .expect(RouteEvent::Control(ControlEvent::Closed(primary.fm_id)))
+            .await?;
+        assert_eq!(primary.owner.pending().actions, before);
+        assert!(primary.owner.control().offers().is_empty());
+        primary.connect_successor().await?;
+        voter.reconnect().await?;
+        reject_changed = false;
+    }
+    replay(
+        primary,
+        voter,
+        Loss::Unsent,
+        Some(&exited),
+        &before,
+        |header, _| remove_replica_message(remove, header).map_err(err),
+    )
+    .await?;
+    assert!(primary
+        .owner
+        .control()
+        .pending_fm_replies()
+        .next()
+        .unwrap()
+        .matches_remove_replica(expected));
     Ok(())
 }

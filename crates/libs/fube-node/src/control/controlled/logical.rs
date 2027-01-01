@@ -471,7 +471,8 @@ impl LogicalNode {
     }
 
     /// The host must confirm predecessor termination, FM acceptance of the
-    /// completed configuration and a separate assignment. A write is not an ACK.
+    /// completed configuration or Idle removal and a separate assignment.
+    /// A write is not an ACK.
     pub fn replace_peer_after_fencing(
         &mut self,
         old: &NodeInstance,
@@ -494,7 +495,10 @@ impl LogicalNode {
                 .inner
                 .core
                 .fm_replies()
-                .any(|(_, reply)| matches!(reply.effect, ra::Effect::DoReconfigurationReply(_)))
+                .any(|(_, reply)| {
+                    matches!(reply.effect, ra::Effect::DoReconfigurationReply(_))
+                        || matches!(&reply.effect, ra::Effect::RemoveReplicaReply(body) if &body.replica.node == old)
+                })
         {
             return Err(PeerReplacementError::Busy);
         }
