@@ -1249,6 +1249,35 @@ retain the fenced A.2 placement and the two voters at E.
 3. Accept only the fresh matching reply before assigning A.3. A write of
    uncertain outcome is not a confirmed write and still blocks handover.
 
+## R17. Interrupted removal retry before activation
+
+An R13 candidate can disappear after submitting its exact `RemoveReplica`
+retry but before `activate_fm`. The original reply and the retry's reply
+then remain together, both unsent. The [logical owner](../../crates/libs/fube-node/src/control/controlled/logical/replay.rs)
+revokes the grant but retains the submitted command ID, binding, generation,
+original action, committed state and closed peer identity as evidence. It
+can collect the retry's result after revocation.
+
+1. Negotiate a strictly newer FM generation. Wait for both survivors to be
+   inventory-ready and reconcile both inventories as in R13. Verify two
+   matching `RemoveReplicaReply` actions in FIFO order.
+2. Call `authorize_interrupted_removal_after_peer_exit(binding, [original,
+   retry], closed, &placement)` with the same physical exit evidence. The
+   [dispatch core](../../crates/libs/fube-node/src/control/dispatch/core.rs)
+   must match the second operation to the revoked candidate's applied
+   command. Two ordinary duplicate replies, even with identical bodies,
+   cannot supply that proof. Neither single-action API accepts the pair.
+3. Send the exact removal on the new link. All three actions remain visible
+   and ineligible until activation checks the new command and both original
+   IDs. Only then does the core retire the pair and expose the fresh result.
+   A rejected request preserves the pair for another candidate.
+
+The [process cases](../../crates/tools/fube-cluster/src/node/report_tests/controlled/logical/process/retirement.rs)
+cover revocation before local execution and after collection, plus refusal
+of an unproven pair, under both Primary histories. This exception covers
+one interrupted removal retry, not arbitrary reply queues, a second
+interruption with three unsent actions, or build and configuration retries.
+
 ## Downstream integration: Kuberic
 
 For R9, migrate typed operations on configured links before opting fresh

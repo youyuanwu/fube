@@ -47,6 +47,7 @@ pub struct LogicalNode {
     active_generation: GenerationNumber,
     recovery_peers: Vec<(BindingId, bool)>,
     replay: Option<replay::Replay>,
+    interrupted_removal: Option<replay::InterruptedRemoval>,
 }
 
 impl LogicalNode {
@@ -62,6 +63,7 @@ impl LogicalNode {
                 active_generation: inner.fm_session().generation,
                 recovery_peers: vec![],
                 replay: None,
+                interrupted_removal: None,
                 inner,
                 phase: RoutePhase::Active,
                 dial: None,
@@ -188,7 +190,7 @@ impl LogicalNode {
         if self.phase == RoutePhase::Active {
             self.recovery_peers = self.inner.peers.iter().map(|p| (p.id, p.live())).collect();
         }
-        self.replay = None;
+        self.revoke_replay();
         self.inner.handover = Handover::LogicalPaused;
         self.phase = RoutePhase::Disconnected;
         self.until = None;
