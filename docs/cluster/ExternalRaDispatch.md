@@ -1185,7 +1185,26 @@ interrupt both R12 Primary histories at three points:
 
 This is logical route recovery with a scripted FM, not durable FM state
 reconstruction. Missing exit evidence, unknown admission, an uncertain
-write, survivor loss and repeated replacement failure are not covered.
+write and survivor loss are not covered.
+
+## R14. Repeated repair Idle failure
+
+The [process fixture](../../crates/tools/fube-cluster/src/node/report_tests/controlled/logical/process/retirement.rs)
+now retires A.2 and A.3 at the **same** survivor epoch E before assigning
+A.4. Each failed Idle has its own process and application exit proof, joined
+binding, FM removal intent, takeover and accepted result. For both original
+and promoted Primaries, interrupt two cancellations, two pending removal
+callbacks, or a cancellation and an unsent Ready-Idle removal in either
+order. The latter cases include a rejected FM candidate; each new grant
+still advances by one round.
+
+Replaying the predecessor's exit receipt cannot fence the current process.
+An old Ready reply cannot admit the newer Idle, and a retired binding cannot
+authorize its local retry or result replay. Require one repair Idle at E,
+strictly advancing Node and replica identities, and the same two voters
+through both removals. Only a separate admission of A.4 advances to E+1.
+Transfer the Primary to A.4, read the acknowledged state and commit another
+write. This qualifies two successive failures, not an automatic retry policy.
 
 ## Downstream integration: Kuberic
 

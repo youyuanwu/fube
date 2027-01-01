@@ -13,7 +13,8 @@ pub(crate) mod logical;
 // Only the next preconfigured successor can advance the round. Ordinary
 // control changes source at the accepted update, not at connection time.
 struct Authority {
-    sessions: [ra::FmSession; 3],
+    // Original FM, two retirement rounds and a rejected replay candidate.
+    sessions: [ra::FmSession; 4],
     current: AtomicUsize,
 }
 

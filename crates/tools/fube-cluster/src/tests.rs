@@ -7194,7 +7194,7 @@ fn logical_launches(fixture: &Fixture) -> (Cluster, [Launch; 3]) {
 }
 
 async fn logical_process(loss: Loss) {
-    logical_process_case(loss, None).await;
+    logical_process_case(loss, &[]).await;
 }
 
 #[tokio::test]
@@ -7202,7 +7202,7 @@ async fn logical_node_retires_failed_repair_idle() {
     use logical::process::Cut;
     for loss in [Loss::PrimaryExit, Loss::SecondaryExit] {
         for cut in [Cut::Copy, Cut::Unaccepted, Cut::Ready] {
-            logical_process_case(loss, Some(cut)).await;
+            logical_process_case(loss, &[cut]).await;
         }
     }
 }
@@ -7212,17 +7212,32 @@ async fn logical_node_recovers_failed_repair_idle_retirement() {
     use logical::process::Cut;
     for loss in [Loss::PrimaryExit, Loss::SecondaryExit] {
         for cut in [Cut::Cancelled, Cut::Removing, Cut::Unsent] {
-            logical_process_case(loss, Some(cut)).await;
+            logical_process_case(loss, &[cut]).await;
         }
     }
 }
 
-async fn logical_process_case(loss: Loss, cut: Option<logical::process::Cut>) {
+#[tokio::test]
+async fn logical_node_retires_two_failed_repair_idles_across_fm_takeovers() {
+    use logical::process::Cut;
+    for loss in [Loss::PrimaryExit, Loss::SecondaryExit] {
+        for cuts in [
+            [Cut::Unsent, Cut::Cancelled],
+            [Cut::Cancelled, Cut::Unsent],
+            [Cut::Cancelled, Cut::Cancelled],
+            [Cut::Removing, Cut::Removing],
+        ] {
+            logical_process_case(loss, &cuts).await;
+        }
+    }
+}
+
+async fn logical_process_case(loss: Loss, cuts: &[logical::process::Cut]) {
     let fixture = Fixture::new("logical-process");
     let (mut cluster, launches) = logical_launches(&fixture);
-    let result = Box::pin(logical::process::run(&launches, &cluster.config.executable, loss, cut)).await;
+    let result = Box::pin(logical::process::run(&launches, &cluster.config.executable, loss, cuts)).await;
     assert_eq!(cluster.shutdown().await["clean"], true);
-    result.unwrap_or_else(|e| panic!("{loss:?} {cut:?}: {e}"));
+    result.unwrap_or_else(|e| panic!("{loss:?} {cuts:?}: {e}"));
 }
 
 async fn logical_three(loss: Loss) {

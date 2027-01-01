@@ -186,7 +186,8 @@ async fn exercise(
     voter: &mut Participant,
     ledger: &mut Ledger,
     loss: Loss,
-    retirement: Option<(&Path, Cut)>,
+    executable: &Path,
+    retirements: &[Cut],
 ) -> Result<()> {
     for host in [&mut *primary, &mut *voter] {
         old.connect(host).await?;
@@ -272,7 +273,7 @@ async fn exercise(
         .input(do_reconfiguration_message(&intent, &generation).map_err(err)?)
         .await?;
     let exited = (closed, placement);
-    if retirement.is_none() {
+    if retirements.is_empty() {
         recover(primary, voter, loss, Some(&exited), |header, _| {
             do_reconfiguration_message(&intent, header).map_err(err)
         })
@@ -303,11 +304,14 @@ async fn exercise(
     {
         return Err("lost committed state or repeated a survivor role change".into());
     }
-    let second = if let Some((executable, cut)) = retirement {
-        Box::pin(retirement::exercise(
-            ledger, lost, primary, voter, executable, cut,
-        ))
-        .await?;
+    let second = if !retirements.is_empty() {
+        let mut previous = exited;
+        for &cut in retirements {
+            previous = Box::pin(retirement::exercise(
+                ledger, lost, primary, voter, executable, cut, &previous,
+            ))
+            .await?;
+        }
         RepairLoss::None
     } else {
         match loss {
@@ -334,6 +338,10 @@ fn assign(
     let predecessor = ledger.placements[lost].observed_body()?;
     let old = predecessor.replica.node.clone();
     let mut launch = ledger.prepare_node_restart(lost)?;
+    assert_eq!(launch.node.id, old.id);
+    assert!(launch.node.instance > old.instance);
+    assert!(launch.replica > predecessor.replica.id);
+    assert!(launch.incarnation > predecessor.replica.instance);
     launch.fm = primary.launch.fm.clone();
     launch.generation = primary.launch.generation.clone();
     ledger.install_node_restart(lost, launch.clone())?;
@@ -375,8 +383,8 @@ async fn replace(
     let (voter_link, extra) = peer_links(&voter.launch, &launch).await?;
     primary.bind_extra(source)?;
     voter.bind_extra(voter_link)?;
-    // Even on the new Channel with a current generation, A.1's reply
-    // cannot be admitted as evidence about A.2.
+    // Even on the new Channel with a current generation, the predecessor's
+    // reply cannot be admitted as evidence about the new incarnation.
     let stale = CreateReplicaReply {
         unit: predecessor.unit,
         replica: predecessor.replica,
@@ -753,7 +761,7 @@ pub(crate) async fn run(
     launches: &[Launch; 3],
     executable: &Path,
     loss: Loss,
-    cut: Option<Cut>,
+    retirements: &[Cut],
 ) -> Result<()> {
     let (lost, leader, survivor) = if matches!(loss, Loss::SecondaryExit | Loss::Admission) {
         (2, 0, 1)
@@ -771,7 +779,8 @@ pub(crate) async fn run(
             &mut voter,
             &mut ledger,
             loss,
-            cut.map(|cut| (executable, cut)),
+            executable,
+            retirements,
         ))
         .await;
         if result.is_err() {

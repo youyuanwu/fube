@@ -1,4 +1,4 @@
-//! R12/R13: the first replacement exits before admission. Keep the two
+//! R12-R14: replacements exit before admission. Keep the two
 //! voters through explicit removal and reassignment, with or without FM loss.
 use super::*;
 
@@ -19,9 +19,15 @@ pub(super) async fn exercise(
     voter: &mut Participant,
     executable: &Path,
     cut: Cut,
-) -> Result<()> {
+    predecessor: &(BindingId, Placement),
+) -> Result<(BindingId, Placement)> {
     let survivors = ledger.current_membership()?;
     let leader = usize::from(primary.launch.placement - 1);
+    let prior_exit = ledger.placements[lost]
+        .node_down
+        .clone()
+        .ok_or("missing prior exit")?;
+    assert_eq!(prior_exit.node, predecessor.1.node);
     let (launch, _) = assign(ledger, lost, primary, voter)?;
     // StatefulThree uses bootstrap slot one for the Primary-only host.
     // Order this child launch by current role, not the lost owner's role.
@@ -39,6 +45,18 @@ pub(super) async fn exercise(
     destination.admit_profile(idle.metadata.profile.clone().ok_or("missing Idle app")?)?;
     assert!(ledger.begin_node_replica_rebuild(lost, lost)?);
     let build = ledger.repair.as_ref().unwrap().build.body.clone();
+    assert!(ledger.record_node_down(lost, prior_exit)?.is_none());
+    assert!(ledger.placements[lost].node_down.is_none());
+    if let Some(ready) = ledger
+        .repair_history
+        .last()
+        .and_then(|r| r.build.reply.clone())
+    {
+        assert_eq!(ready.replica.node, predecessor.1.node);
+        ledger.idle_reply(leader, ready)?;
+        assert!(ledger.repair.as_ref().unwrap().build.reply.is_none());
+        assert!(ledger.start_repair_configuration(Instant::now())?.is_none());
+    }
     let work = primary.work();
     let copying = matches!(cut, Cut::Copy | Cut::Cancelled);
     let accepted = matches!(cut, Cut::Ready | Cut::Unsent);
@@ -84,9 +102,18 @@ pub(super) async fn exercise(
     }
     assert!(reached(primary));
     let state = primary.owner.control().snapshot().committed.unwrap();
+    assert_eq!(
+        state
+            .remote_idles
+            .iter()
+            .filter(|r| r.body.replica.0.unit == build.unit)
+            .count(),
+        1
+    );
     let remote = state
         .remote_idle(&launch.node)
         .ok_or("missing repair Idle")?;
+    assert_eq!(remote.fm_request.as_deref(), Some(&build));
     let opened = remote.reply.as_ref().ok_or("missing peer Open")?;
     assert_eq!(opened.error, 0);
     assert_eq!(remote.ready, !copying);
@@ -111,14 +138,17 @@ pub(super) async fn exercise(
     let closed = primary.close_extra().await?;
     voter.close_extra().await?;
     ledger.record_node_down(lost, proof)?;
-    let previous = Placement {
-        node: launch.node.clone(),
-        replica: launch.replica,
-        incarnation: launch.incarnation,
-    };
+    let exited = (
+        closed,
+        Placement {
+            node: launch.node.clone(),
+            replica: launch.replica,
+            incarnation: launch.incarnation,
+        },
+    );
     assert!(primary
         .owner
-        .replace_peer_after_fencing(&launch.node, replacement(&previous))
+        .replace_peer_after_fencing(&launch.node, replacement(&exited.1))
         .is_err());
     assert!(ledger.prepare_node_restart(lost).is_err());
     if let Some(reply) = late {
@@ -135,6 +165,8 @@ pub(super) async fn exercise(
         .await?;
         assert!(primary.traffic.idle_adds.is_empty());
         fs::remove_file(work.join("local-copy-state.block")).map_err(err)?;
+        fs::remove_file(work.join("local-copy-state.held")).map_err(err)?;
+        fs::remove_file(retired).map_err(err)?;
     }
     let mut dropped = opened.replica.clone();
     dropped.state = NativeReplicaState::Dropped;
@@ -148,7 +180,8 @@ pub(super) async fn exercise(
             primary,
             voter,
             cut,
-            (closed, previous),
+            &exited,
+            predecessor,
             &remove,
             &expected,
         ))
@@ -172,18 +205,24 @@ pub(super) async fn exercise(
         .dropped(&expected.unit.id, &expected.replica.node)?;
     ledger.repair_history.push(ledger.repair.take().unwrap());
     assert_eq!(ledger.current_membership()?, survivors);
-    Ok(())
+    if cut == Cut::Removing {
+        for suffix in ["block", "held", "release"] {
+            fs::remove_file(work.join(format!("local-idle-removal.{suffix}"))).map_err(err)?;
+        }
+    }
+    Ok(exited)
 }
 
 async fn recover_removal(
     primary: &mut Participant,
     voter: &mut Participant,
     cut: Cut,
-    exited: (BindingId, Placement),
+    exited: &(BindingId, Placement),
+    predecessor: &(BindingId, Placement),
     remove: &RemoveReplica,
     expected: &RemoveReplicaReply,
 ) -> Result<()> {
-    let (closed, old) = &exited;
+    let (closed, old) = exited;
     let prior = primary.launch.generation.clone();
     let previous_fm = primary.fm_id;
     let work = primary.work();
@@ -235,6 +274,7 @@ async fn recover_removal(
         changed.replica.state = NativeReplicaState::Ready;
         for (fm, peer, request) in [
             (previous_fm, *closed, remove),
+            (primary.fm_id, predecessor.0, remove),
             (primary.fm_id, primary.peer_id, remove),
             (primary.fm_id, *closed, &changed),
         ] {
@@ -291,6 +331,15 @@ async fn recover_removal(
         voter.owner.activate_fm(voter.fm_id)?;
         assert!(primary.owner.activate_fm(primary.fm_id).is_err());
         assert_eq!(primary.owner.pending().actions, before);
+        assert!(primary
+            .owner
+            .authorize_replay_after_peer_exit(
+                primary.fm_id,
+                before[0].id,
+                predecessor.0,
+                &predecessor.1,
+            )
+            .is_err());
         if !reject_changed {
             break;
         }
@@ -322,7 +371,7 @@ async fn recover_removal(
         primary,
         voter,
         Loss::Unsent,
-        Some(&exited),
+        Some(exited),
         &before,
         |header, _| remove_replica_message(remove, header).map_err(err),
     )

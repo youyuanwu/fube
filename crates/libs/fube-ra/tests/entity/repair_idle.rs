@@ -91,12 +91,43 @@ async fn local_removal_retry_requires_the_exact_pending_fm_intent() {
     assert_eq!(effects(&executor), original);
     assert_eq!(state(&executor), pending);
     completion.remote.state = NativeReplicaState::Dropped;
-    run(&executor, Command::CompleteRemoval(Box::new(completion))).await;
+    run(
+        &executor,
+        Command::CompleteRemoval(Box::new(completion.clone())),
+    )
+    .await;
     assert!(matches!(
         effects(&executor).as_slice(),
         [Effect::RemoveReplicaReply(_)]
     ));
     reject(&executor, retry()).await;
+
+    // The next failed repair shares the epoch, but neither the old local
+    // retry nor a late success can complete its pending removal.
+    let next = successor(&old);
+    executor
+        .replace_peer_after_fencing(&old.replica.node, next.replica.node.clone())
+        .unwrap();
+    run(&executor, fm_add_idle(next.clone())).await;
+    effects(&executor);
+    let mut current = open(&executor, &next).await;
+    run(&executor, fm_remove_idle(next.clone())).await;
+    let pending = effects(&executor);
+    assert!(matches!(pending.as_slice(), [Effect::RemoveIdle { .. }]));
+    reject(&executor, retry()).await;
+    reject(&executor, Command::CompleteRemoval(Box::new(completion))).await;
+    run(&executor, Command::RetryPendingRemoval(Box::new(next))).await;
+    assert_eq!(effects(&executor), pending);
+    current.remote.state = NativeReplicaState::Dropped;
+    run(
+        &executor,
+        Command::CompleteRemoval(Box::new(current.clone())),
+    )
+    .await;
+    assert!(matches!(
+        effects(&executor).as_slice(),
+        [Effect::RemoveReplicaReply(r)] if r.replica == current.remote
+    ));
     finish(&store, &executor).await;
 }
 
