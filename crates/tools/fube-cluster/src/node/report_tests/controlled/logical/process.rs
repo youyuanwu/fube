@@ -316,7 +316,7 @@ async fn exercise(
                 ledger, lost, primary, voter, executable, cut, &previous,
             ))
             .await?;
-            if cut == Cut::UnprovenPair {
+            if cut.blocks_replacement() {
                 return Ok(());
             }
         }

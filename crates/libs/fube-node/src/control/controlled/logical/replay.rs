@@ -4,8 +4,7 @@ use std::sync::Arc;
 pub(super) struct Replay {
     binding: BindingId,
     session: ra::FmSession,
-    held: ActionId,
-    previous: Option<ActionId>,
+    held: Arc<[ActionId]>,
     state: Arc<ra::EntityState>,
     exited: Option<BindingId>,
     command: Option<u64>,
@@ -15,7 +14,7 @@ pub(super) struct Replay {
 pub(super) struct InterruptedRemoval {
     binding: BindingId,
     generation: GenerationNumber,
-    held: ActionId,
+    held: Arc<[ActionId]>,
     state: Arc<ra::EntityState>,
     exited: BindingId,
     command: u64,
@@ -29,15 +28,16 @@ impl LogicalNode {
         let (Some(command), Some(exited)) = (replay.command, replay.exited) else {
             return;
         };
-        if replay.previous.is_none()
-            && self
-                .inner
-                .core
-                .fm_replies()
-                .next()
-                .is_some_and(|(id, result)| {
-                    id == replay.held && matches!(result.effect, ra::Effect::RemoveReplicaReply(_))
-                })
+        // Each earlier action was proven before we submitted this command.
+        // Only the newest ticket can still be pending when the route closes.
+        if self
+            .inner
+            .core
+            .fm_replies()
+            .next()
+            .is_some_and(|(id, result)| {
+                id == replay.held[0] && matches!(result.effect, ra::Effect::RemoveReplicaReply(_))
+            })
         {
             self.interrupted_removal = Some(InterruptedRemoval {
                 binding: replay.binding,
@@ -122,7 +122,7 @@ impl LogicalNode {
     /// After the host's inventory probe, allow one native retry for this
     /// specific unsent result. This does not submit, retire or offer anything.
     pub fn authorize_replay(&mut self, binding: BindingId, held: ActionId) -> Result<()> {
-        self.authorize(binding, held, None, None)
+        self.authorize(binding, &[held], None)
     }
 
     /// The host must confirm physical exit and commit the loss of this exact
@@ -134,44 +134,45 @@ impl LogicalNode {
         closed: BindingId,
         predecessor: &Placement,
     ) -> Result<()> {
-        self.authorize(binding, held, Some((closed, predecessor)), None)
+        self.authorize(binding, &[held], Some((closed, predecessor)))
     }
 
-    /// After a candidate submitted an exact removal retry but lost its route
-    /// before activation, attest the same exit and name both unsent actions
-    /// in FIFO order. Neither action is retired until the new retry commits.
+    /// Maximum number of held removal results that still leaves room for a retry.
+    pub const MAX_INTERRUPTED_REMOVAL_ACTIONS: usize = local::SLOTS - 1;
+
+    /// After interrupted removal retries, attest the same exit and name all
+    /// unsent actions in FIFO order. Leave one slot for the fresh result.
     pub fn authorize_interrupted_removal_after_peer_exit(
         &mut self,
         binding: BindingId,
-        actions: [ActionId; 2],
+        actions: impl AsRef<[ActionId]>,
         closed: BindingId,
         predecessor: &Placement,
     ) -> Result<()> {
-        self.authorize(
-            binding,
-            actions[1],
-            Some((closed, predecessor)),
-            Some(actions[0]),
-        )
+        let actions = actions.as_ref();
+        if !(2..=Self::MAX_INTERRUPTED_REMOVAL_ACTIONS).contains(&actions.len()) {
+            return Err("expected interrupted removal results and room for one retry".into());
+        }
+        self.authorize(binding, actions, Some((closed, predecessor)))
     }
 
     fn held_result(
         &self,
-        held: ActionId,
-        previous: Option<ActionId>,
+        held: &[ActionId],
         exited: Option<BindingId>,
         state: &ra::EntityState,
     ) -> Result<&ra::Dispatched> {
-        let Some(first) = previous else {
-            return self.inner.core.sole_fm_reply(held);
-        };
+        if let [only] = held {
+            return self.inner.core.sole_fm_reply(*only);
+        }
+        let (last, prefix) = held.split_last().ok_or("missing held result")?;
         let proof = self
             .interrupted_removal
             .as_ref()
             .ok_or("no interrupted removal")?;
         if proof.binding == self.inner.fm.id
             || !proof.generation.older_than(&self.session().generation)
-            || proof.held != first
+            || proof.held.as_ref() != prefix
             || Some(proof.exited) != exited
             || proof.state.as_ref() != state
         {
@@ -179,15 +180,14 @@ impl LogicalNode {
         }
         self.inner
             .core
-            .interrupted_removal(&self.inner.node, [first, held], proof.command)
+            .interrupted_removal(&self.inner.node, prefix, *last, proof.command)
     }
 
     fn authorize(
         &mut self,
         binding: BindingId,
-        held: ActionId,
+        held: &[ActionId],
         loss: Option<(BindingId, &Placement)>,
-        previous: Option<ActionId>,
     ) -> Result<()> {
         let exited = loss.map(|(id, _)| id);
         if self.inner.fm.id != binding || self.replay.is_some() || !self.replay_ready(exited) {
@@ -199,7 +199,7 @@ impl LogicalNode {
             .snapshot()
             .committed
             .ok_or("missing committed replica")?;
-        let result = self.held_result(held, previous, exited, &state)?;
+        let result = self.held_result(held, exited, &state)?;
         if result.entity != self.inner.ingress.partition.guid.0
             || !self.inner.node.matches_rap_result(result)
             || !state.fm_primary
@@ -218,8 +218,7 @@ impl LogicalNode {
         self.replay = Some(Replay {
             binding,
             session: self.session(),
-            held,
-            previous,
+            held: Arc::from(held),
             state,
             exited,
             command: None,
@@ -406,7 +405,7 @@ impl LogicalNode {
     pub(super) fn admit_replay(&mut self, frame: Incoming) -> Result<()> {
         let replay = self.current_replay()?;
         let link = &self.inner.fm.link;
-        let held = self.held_result(replay.held, replay.previous, replay.exited, &replay.state)?;
+        let held = self.held_result(&replay.held, replay.exited, &replay.state)?;
         if replay.command.is_some() || !self.inner.exact_replay(&frame, Some(&held.effect))? {
             return Err("expected the exact completed FM intent".into());
         }
@@ -424,12 +423,11 @@ impl LogicalNode {
 
     pub(super) fn finish_replay(&mut self) -> Result<()> {
         let replay = self.current_replay()?;
-        let held = replay.held;
-        let previous = replay.previous;
+        let held = replay.held.clone();
         let command = replay.command.ok_or("recovery retry not submitted")?;
         self.inner
             .core
-            .supersede(&self.inner.node, held, command, previous)?;
+            .supersede(&self.inner.node, &held, command)?;
         self.replay = None;
         self.interrupted_removal = None;
         Ok(())

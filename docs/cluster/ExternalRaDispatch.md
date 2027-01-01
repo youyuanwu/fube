@@ -1274,9 +1274,32 @@ can collect the retry's result after revocation.
 
 The [process cases](../../crates/tools/fube-cluster/src/node/report_tests/controlled/logical/process/retirement.rs)
 cover revocation before local execution and after collection, plus refusal
-of an unproven pair, under both Primary histories. This exception covers
-one interrupted removal retry, not arbitrary reply queues, a second
-interruption with three unsent actions, or build and configuration retries.
+of an unproven pair, under both Primary histories. R18 extends this case
+to repeated interruptions of the same removal, not arbitrary reply queues
+or build and configuration retries.
+
+## R18. Repeated removal retries before activation
+
+Pass **all** held action IDs in FIFO order to
+`authorize_interrupted_removal_after_peer_exit`. The R17 pair remains
+valid. For each additional takeover, negotiate a newer generation and
+repeat the inventory and exit checks. The [logical owner](../../crates/libs/fube-node/src/control/controlled/logical/replay.rs)
+retains the IDs proven before the last submission and the revoked
+candidate's command ID. The new list must be exactly that prefix plus
+the result of that command. The [core](../../crates/libs/fube-node/src/control/dispatch/core.rs)
+checks increasing operation IDs, the same entity and typed reply, the
+original RAP completion and the latest applied ticket. Activation retires
+the entire verified prefix at once and exposes only the fresh reply.
+
+`LogicalNode::MAX_INTERRUPTED_REMOVAL_ACTIONS` is one less than the
+32-slot reply queue. With 31 held actions, the candidate can still submit
+its retry and activate. If it loses the route with all 32 slots occupied,
+another candidate cannot submit a retry, activate or replace the peer.
+The Node retains every result; it does not evict one to make room.
+The [process cases](../../crates/tools/fube-cluster/src/node/report_tests/controlled/logical/process/retirement.rs)
+alternate interruption before execution and after collection, reject
+partial and reordered lists, and exercise both outcomes for both Primary
+histories.
 
 ## Downstream integration: Kuberic
 

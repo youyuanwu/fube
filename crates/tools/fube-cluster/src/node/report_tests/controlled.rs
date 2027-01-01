@@ -13,8 +13,8 @@ pub(crate) mod logical;
 // Only the next preconfigured successor can advance the round. Ordinary
 // control changes source at the accepted update, not at connection time.
 struct Authority {
-    // Original FM, two takeovers and a rejected replay candidate.
-    sessions: [ra::FmSession; 4],
+    // Include the original FM and one candidate after the reply FIFO fills.
+    sessions: [ra::FmSession; fube_node::control::LogicalNode::MAX_INTERRUPTED_REMOVAL_ACTIONS + 2],
     current: AtomicUsize,
 }
 

@@ -153,23 +153,28 @@ impl Core {
     fn checked_retry(
         &self,
         node: &Node,
-        index: usize,
-        held: ActionId,
+        held: &[ActionId],
         command: u64,
     ) -> Result<&ra::Dispatched> {
         if !self.drained_except_fm_replies(node)
-            || self.replies.len() != index + 2
-            || self.replies.ids[index] != held
+            || held.is_empty()
+            || self.replies.len() != held.len() + 1
+            || self.replies.ids.iter().take(held.len()).ne(held)
         {
             return Err("ambiguous recovery results".into());
         }
-        let original = &self.replies[index];
-        let retry = &self.replies[index + 1];
+        let original = &self.replies[0];
+        let retry = &self.replies[held.len()];
+        // Earlier tickets were checked before their successor was submitted.
+        // Only the newest command can still be the Node's applied intent.
         if !node.matches_rap_result(original)
             || node.applied_intent != Some((command, retry.operation))
-            || original.operation >= retry.operation
-            || original.entity != retry.entity
-            || original.effect != retry.effect
+            || (held.len() > 1 && !matches!(retry.effect, ra::Effect::RemoveReplicaReply(_)))
+            || self.replies.as_slice().windows(2).any(|pair| {
+                pair[0].operation >= pair[1].operation
+                    || pair[0].entity != pair[1].entity
+                    || pair[0].effect != pair[1].effect
+            })
             || eligibility::fm_obsolete(node, retry)
         {
             return Err("recovery result does not belong to the applied retry".into());
@@ -180,11 +185,12 @@ impl Core {
     pub fn interrupted_removal(
         &self,
         node: &Node,
-        actions: [ActionId; 2],
+        prefix: &[ActionId],
+        last: ActionId,
         command: u64,
     ) -> Result<&ra::Dispatched> {
-        let retry = self.checked_retry(node, 0, actions[0], command)?;
-        if self.replies.ids[1] != actions[1]
+        let retry = self.checked_retry(node, prefix, command)?;
+        if self.replies.ids.back() != Some(&last)
             || !matches!(retry.effect, ra::Effect::RemoveReplicaReply(_))
         {
             return Err("expected the interrupted removal retry".into());
@@ -192,29 +198,11 @@ impl Core {
         Ok(retry)
     }
 
-    pub fn supersede(
-        &mut self,
-        node: &Node,
-        held: ActionId,
-        command: u64,
-        previous: Option<ActionId>,
-    ) -> Result<()> {
-        let index = usize::from(previous.is_some());
-        self.checked_retry(node, index, held, command)?;
-        // The latest applied ticket now belongs to the new candidate. The
-        // prior pair was proven before submission; recheck both immutable IDs.
-        if let Some(previous) = previous {
-            if self.replies.front_id() != Some(previous)
-                || !matches!(self.replies[0].effect, ra::Effect::RemoveReplicaReply(_))
-                || self.replies[0].entity != self.replies[1].entity
-                || self.replies[0].effect != self.replies[1].effect
-                || self.replies[0].operation >= self.replies[1].operation
-            {
-                return Err("interrupted removal results changed".into());
-            }
+    pub fn supersede(&mut self, node: &Node, held: &[ActionId], command: u64) -> Result<()> {
+        self.checked_retry(node, held, command)?;
+        for _ in held {
             self.replies.pop_front();
         }
-        self.replies.pop_front();
         Ok(())
     }
 

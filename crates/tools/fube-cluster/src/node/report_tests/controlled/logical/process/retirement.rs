@@ -1,4 +1,4 @@
-//! R12-R17: replacements exit before admission. Keep the two
+//! R12-R18: replacements exit before admission. Keep the two
 //! voters through explicit removal and reassignment, with or without FM loss.
 use super::*;
 
@@ -17,6 +17,14 @@ pub(crate) enum Cut {
     RetrySubmitted,
     RetryApplied,
     UnprovenPair,
+    RetryChain,
+    RetryFull,
+}
+
+impl Cut {
+    pub(super) fn blocks_replacement(self) -> bool {
+        matches!(self, Self::UnprovenPair | Self::RetryFull)
+    }
 }
 
 pub(super) async fn exercise(
@@ -68,7 +76,12 @@ pub(super) async fn exercise(
     let copying = matches!(cut, Cut::Copy | Cut::Cancelled | Cut::DisconnectedCopy);
     let accepted = matches!(
         cut,
-        Cut::Ready | Cut::Unsent | Cut::DisconnectedReady | Cut::Received | Cut::RetryApplied
+        Cut::Ready
+            | Cut::Unsent
+            | Cut::DisconnectedReady
+            | Cut::Received
+            | Cut::RetryApplied
+            | Cut::RetryChain
     );
     if copying {
         fs::write(work.join("local-copy-state.block"), b"hold").map_err(err)?;
@@ -236,6 +249,8 @@ pub(super) async fn exercise(
             | Cut::RetrySubmitted
             | Cut::RetryApplied
             | Cut::UnprovenPair
+            | Cut::RetryChain
+            | Cut::RetryFull
     ) {
         Box::pin(recover_removal(
             primary,
@@ -248,7 +263,7 @@ pub(super) async fn exercise(
         ))
         .await?;
         assert!(ledger.prepare_node_restart(lost).is_err());
-        if cut == Cut::UnprovenPair {
+        if cut.blocks_replacement() {
             assert!(primary.traffic.idle_removals.is_empty());
             assert_eq!(ledger.current_membership()?, survivors);
             return Ok(exited);
@@ -404,7 +419,11 @@ async fn recover_removal(
     assert_eq!(stable.replicas.0.len(), 2);
     if matches!(
         cut,
-        Cut::RetrySubmitted | Cut::RetryApplied | Cut::UnprovenPair
+        Cut::RetrySubmitted
+            | Cut::RetryApplied
+            | Cut::UnprovenPair
+            | Cut::RetryChain
+            | Cut::RetryFull
     ) {
         return Box::pin(interrupted_retry(
             primary, voter, cut, exited, stable, remove, expected,
@@ -567,26 +586,78 @@ async fn interrupted_retry(
             .owner
             .authorize_interrupted_removal_after_peer_exit(primary.fm_id, ids, *closed, old)?;
     }
-    let fm = primary.fm_id;
-    assert!(primary.owner.activate_fm(fm).is_err());
-    primary
-        .input(remove_replica_message(remove, &primary.launch.generation).map_err(err)?)
+    let mut held = pair;
+    loop {
+        let fm = primary.fm_id;
+        assert!(primary.owner.activate_fm(fm).is_err());
+        primary
+            .input(remove_replica_message(remove, &primary.launch.generation).map_err(err)?)
+            .await?;
+        let count = held.len() + 1;
+        let full = count == LogicalNode::MAX_INTERRUPTED_REMOVAL_ACTIONS + 1;
+        let interrupt = cut == Cut::RetryFull || (cut == Cut::RetryChain && !full);
+        // Alternate revocation before execution and after collection.
+        let early = interrupt && count % 2 == 1;
+        if early {
+            assert!(!primary.owner.inventory_ready());
+            primary.reconnect().await?;
+            voter.reconnect().await?;
+        }
+        pump(primary, voter, |p, v| {
+            p.owner.inventory_ready()
+                && v.owner.inventory_ready()
+                && p.owner.pending().actions.len() == count
+        })
         .await?;
-    pump(primary, voter, |p, _| {
-        p.owner.inventory_ready() && p.owner.pending().actions.len() == 3
-    })
-    .await?;
-    let all = primary.owner.pending().actions;
-    assert_eq!(&all[..2], pair);
-    assert!(all[2].operation > pair[1].operation);
-    assert!(primary.owner.control().offers().is_empty());
-    assert!(primary
-        .owner
-        .control()
-        .pending_fm_replies()
-        .all(|r| r.matches_remove_replica(expected)));
-    primary.owner.activate_fm(fm)?;
-    assert_eq!(primary.owner.control().offers(), all[2..]);
+        let all = primary.owner.pending().actions;
+        assert_eq!(&all[..held.len()], held);
+        assert!(all[held.len()].operation > held.last().unwrap().operation);
+        assert!(primary.owner.control().offers().is_empty());
+        assert!(primary
+            .owner
+            .control()
+            .pending_fm_replies()
+            .all(|r| r.matches_remove_replica(expected)));
+        if !interrupt {
+            primary.owner.activate_fm(fm)?;
+            assert_eq!(primary.owner.control().offers(), all[held.len()..]);
+            break;
+        }
+        if !early {
+            primary.reconnect().await?;
+            voter.reconnect().await?;
+        }
+        reconcile_survivors(primary, voter, stable).await?;
+        let ids: Vec<_> = all.iter().map(|action| action.id).collect();
+        let fm = primary.fm_id;
+        assert!(primary.owner.activate_fm(fm).is_err());
+        let mut reordered = ids.clone();
+        reordered.swap(1, 2);
+        for invalid in [&ids[1..], &ids[..held.len()], &reordered] {
+            assert!(primary
+                .owner
+                .authorize_interrupted_removal_after_peer_exit(fm, invalid, *closed, old)
+                .is_err());
+        }
+        let grant = primary
+            .owner
+            .authorize_interrupted_removal_after_peer_exit(fm, &ids, *closed, old);
+        assert_eq!(primary.owner.pending().actions, all);
+        assert!(primary.owner.control().offers().is_empty());
+        if full {
+            assert!(grant.is_err());
+            assert!(primary.owner.activate_fm(fm).is_err());
+            assert_eq!(
+                primary
+                    .owner
+                    .replace_peer_after_fencing(&old.node, replacement(old)),
+                Err(PeerReplacementError::NotActive)
+            );
+            return Ok(());
+        }
+        grant?;
+        held = all;
+    }
     assert_eq!(
         primary
             .owner
