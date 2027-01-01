@@ -1879,6 +1879,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R16. [Written removal reply without FM acceptance](ExternalRaDispatch.md#r16-written-removal-reply-without-fm-acceptance) | Retry a completed removal on a drained Primary and recover again if the regenerated reply is unsent. | `RemoteRemoval` keeps the successful RAP operation distinct from the FM retry ticket. |
 | R17. [Interrupted removal retry before activation](ExternalRaDispatch.md#r17-interrupted-removal-retry-before-activation) | Recover two unsent removal results across candidate revocation before or after retry execution. | Require the revoked candidate's applied command and a fresh exact retry. Matching reply bodies alone cannot authorize recovery. |
 | R18. [Repeated removal retries before activation](ExternalRaDispatch.md#r18-repeated-removal-retries-before-activation) | Recover repeated interruptions of the same removal while one reply slot remains. | Require the entire proven FIFO prefix. A full queue blocks further takeover without discarding any result. |
+| R19. [Failed RAP removal during FM takeover](ExternalRaDispatch.md#r19-failed-rap-removal-during-fm-takeover) | Explicitly retry the retained removal after a RAP error before or during negotiation. | A Dropped descriptor alone cannot release the inventory barrier. Require successful removal before R13 replay. |
 
 For each increment, port native state-machine cases with the same starting
 state, inputs, timers, committed state and outgoing actions. Use a scripted

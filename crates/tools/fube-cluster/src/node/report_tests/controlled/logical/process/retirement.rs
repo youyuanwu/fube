@@ -1,4 +1,4 @@
-//! R12-R18: replacements exit before admission. Keep the two
+//! R12-R19: replacements exit before admission. Keep the two
 //! voters through explicit removal and reassignment, with or without FM loss.
 use super::*;
 
@@ -19,6 +19,8 @@ pub(crate) enum Cut {
     UnprovenPair,
     RetryChain,
     RetryFull,
+    FailedRemoval,
+    LateRemovalError,
 }
 
 impl Cut {
@@ -82,6 +84,7 @@ pub(super) async fn exercise(
             | Cut::Received
             | Cut::RetryApplied
             | Cut::RetryChain
+            | Cut::LateRemovalError
     );
     if copying {
         fs::write(work.join("local-copy-state.block"), b"hold").map_err(err)?;
@@ -251,6 +254,8 @@ pub(super) async fn exercise(
             | Cut::UnprovenPair
             | Cut::RetryChain
             | Cut::RetryFull
+            | Cut::FailedRemoval
+            | Cut::LateRemovalError
     ) {
         Box::pin(recover_removal(
             primary,
@@ -286,10 +291,20 @@ pub(super) async fn exercise(
         .dropped(&expected.unit.id, &expected.replica.node)?;
     ledger.repair_history.push(ledger.repair.take().unwrap());
     assert_eq!(ledger.current_membership()?, survivors);
-    if cut == Cut::Removing {
-        for suffix in ["block", "held", "release"] {
-            fs::remove_file(work.join(format!("local-idle-removal.{suffix}"))).map_err(err)?;
-        }
+    let barriers: &[&str] = match cut {
+        Cut::Removing => &[".block", ".held", ".release"],
+        Cut::FailedRemoval | Cut::LateRemovalError => &[
+            ".held",
+            ".fail",
+            ".release",
+            "-retry.block",
+            "-retry.held",
+            "-retry.release",
+        ],
+        _ => &[],
+    };
+    for suffix in barriers {
+        fs::remove_file(work.join(format!("local-idle-removal{suffix}"))).map_err(err)?;
     }
     Ok(exited)
 }
@@ -305,7 +320,9 @@ async fn recover_removal(
 ) -> Result<()> {
     let (closed, old) = exited;
     let work = primary.work();
-    if cut == Cut::Removing {
+    let failing = matches!(cut, Cut::FailedRemoval | Cut::LateRemovalError);
+    let blocked = cut == Cut::Removing || failing;
+    if blocked {
         fs::write(work.join("local-idle-removal.block"), b"hold").map_err(err)?;
     }
     if cut != Cut::Cancelled {
@@ -313,7 +330,7 @@ async fn recover_removal(
             .input(remove_replica_message(remove, &primary.launch.generation).map_err(err)?)
             .await?;
         pump(primary, voter, |p, _| {
-            if cut == Cut::Removing {
+            if blocked {
                 fs::read_to_string(work.join("local-idle-removal.held"))
                     .is_ok_and(|id| id == old.replica.to_string())
             } else {
@@ -334,7 +351,7 @@ async fn recover_removal(
         .as_ref()
         .unwrap();
     assert_eq!(removal.fm_request.as_deref(), Some(remove));
-    let complete = !matches!(cut, Cut::Cancelled | Cut::Removing);
+    let complete = !blocked && cut != Cut::Cancelled;
     assert_eq!(removal.result, complete.then_some(0));
     assert_eq!(primary.owner.inventory_ready(), complete);
     assert!(primary.traffic.idle_removals.is_empty());
@@ -366,12 +383,22 @@ async fn recover_removal(
     }
     let prior = primary.launch.generation.clone();
     let previous_fm = primary.fm_id;
+    if cut == Cut::FailedRemoval {
+        fail_removal(primary, voter, old, remove).await?;
+    }
     primary.reconnect().await?;
     voter.reconnect().await?;
     assert_eq!(primary.launch.generation, voter.launch.generation);
-    if cut == Cut::Cancelled {
+    if cut == Cut::LateRemovalError {
+        fail_removal(primary, voter, old, remove).await?;
+    }
+    if cut == Cut::Cancelled || failing {
         let mut changed = remove.clone();
-        changed.replica.state = NativeReplicaState::Ready;
+        changed.replica.state = if remove.replica.state == NativeReplicaState::Ready {
+            NativeReplicaState::InBuild
+        } else {
+            NativeReplicaState::Ready
+        };
         for (fm, peer, request) in [
             (previous_fm, *closed, remove),
             (primary.fm_id, predecessor.0, remove),
@@ -386,6 +413,26 @@ async fn recover_removal(
         primary
             .owner
             .retry_pending_removal_after_peer_exit(primary.fm_id, *closed, old, remove)?;
+        if failing {
+            pump(primary, voter, |_, _| {
+                fs::read_to_string(work.join("local-idle-removal-retry.held"))
+                    .is_ok_and(|id| id == old.replica.to_string())
+            })
+            .await?;
+            let retry = primary.owner.control().snapshot().committed.unwrap();
+            let pending = retry.pending_repair_removal().unwrap();
+            assert_eq!(pending.fm_operation, removal.fm_operation);
+            assert_eq!(pending.fm_request.as_deref(), Some(remove));
+            assert_eq!(pending.result, None);
+            assert!(!primary.owner.inventory_ready());
+            assert!(primary
+                .owner
+                .control()
+                .pending_fm_replies()
+                .next()
+                .is_none());
+            fs::write(work.join("local-idle-removal-retry.release"), b"finish").map_err(err)?;
+        }
     } else if cut == Cut::Removing {
         assert!(!primary.owner.inventory_ready());
         fs::write(work.join("local-idle-removal.release"), b"finish").map_err(err)?;
@@ -472,6 +519,56 @@ async fn recover_removal(
         .next()
         .unwrap()
         .matches_remove_replica(expected));
+    Ok(())
+}
+
+async fn fail_removal(
+    primary: &mut Participant,
+    voter: &mut Participant,
+    old: &Placement,
+    remove: &RemoveReplica,
+) -> Result<()> {
+    let work = primary.work();
+    fs::write(work.join("local-idle-removal.fail"), b"fail before removal").map_err(err)?;
+    fs::write(work.join("local-idle-removal-retry.block"), b"hold retry").map_err(err)?;
+    fs::remove_file(work.join("local-idle-removal.block")).map_err(err)?;
+    fs::write(
+        work.join("local-idle-removal.release"),
+        b"finish first call",
+    )
+    .map_err(err)?;
+    pump(primary, voter, |p, _| {
+        !p.owner.pending().executing
+            && p.owner.control().snapshot().committed.is_some_and(|s| {
+                s.remote_idle(&old.node)
+                    .and_then(|r| r.removal.as_ref())
+                    .is_some_and(|m| m.result == Some(0x80004005u32 as i32 as i64))
+            })
+    })
+    .await?;
+    let state = primary.owner.control().snapshot().committed.unwrap();
+    let failed = state.pending_repair_removal().unwrap();
+    assert_eq!(failed.fm_request.as_deref(), Some(remove));
+    assert_eq!(failed.rap_operation, None);
+    assert!(state
+        .configuration
+        .as_ref()
+        .unwrap()
+        .replicas
+        .0
+        .contains(&failed.replica));
+    assert!(!primary.owner.inventory_ready());
+    assert!(primary
+        .owner
+        .control()
+        .pending_fm_replies()
+        .next()
+        .is_none());
+    assert!(!work.join("local-idle-removal-retry.held").exists());
+    assert!(primary
+        .owner
+        .replace_peer_after_fencing(&old.node, replacement(old))
+        .is_err());
     Ok(())
 }
 

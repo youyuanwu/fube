@@ -1454,6 +1454,27 @@ pub(super) fn start_removal(
     Ok(lifecycle::changed(state, vec![effect], false))
 }
 
+impl EntityState {
+    /// InDrop is not complete after a RAP error. The original FM removal
+    /// still owns the repair Idle until a successful completion arrives.
+    pub fn pending_repair_removal(&self) -> Option<&RemoteRemoval> {
+        if !repair_pair(self) {
+            return None;
+        }
+        self.remote_idles.iter().find_map(|idle| {
+            let removal = idle.removal.as_ref()?;
+            let request = removal.fm_request.as_ref()?;
+            (request.unit == self.body.unit
+                && idle.body.replica.0.unit == self.body.unit
+                && request.replica.node == idle.target
+                && idle.fm_request.as_deref() == Some(&idle.body.replica.0)
+                && removal.fm_operation.is_some()
+                && removal.result != Some(0))
+            .then_some(removal)
+        })
+    }
+}
+
 pub(super) fn retry_pending_removal(
     work: &Submission,
     current: Option<&EntityState>,
@@ -1462,22 +1483,14 @@ pub(super) fn retry_pending_removal(
 ) -> Result<Transition> {
     let body: RemoveReplica =
         from_slice(&work.bytes).map_err(|_| Failure::Admission("invalid removal retry"))?;
-    let Some(state) = current.filter(|s| repair_pair(s) && s.body.unit == body.unit) else {
-        return Ok(Transition::ignored(Disposition::IgnoredStale));
-    };
-    let pending = state.remote_idle(&body.replica.node).is_some_and(|idle| {
-        idle.fm_request.as_deref() == Some(&idle.body.replica.0)
-            && idle.removal.as_ref().is_some_and(|r| {
-                r.fm_request.as_deref() == Some(&body)
-                    && r.fm_operation.is_some()
-                    && r.result.is_none()
-            })
-    });
+    let pending = current
+        .and_then(EntityState::pending_repair_removal)
+        .and_then(|r| r.fm_request.as_deref());
     // A late RAP completion may have won after the host requested the retry.
-    if !pending || peer != Some(&body.replica.node) {
+    if pending != Some(&body) || peer != Some(&body.replica.node) {
         return Ok(Transition::ignored(Disposition::IgnoredStale));
     }
-    start_removal(Some(state), admission, peer)
+    start_removal(current, admission, peer)
 }
 
 pub(super) fn remove_from_fm(

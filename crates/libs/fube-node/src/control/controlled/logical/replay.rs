@@ -85,7 +85,7 @@ impl LogicalNode {
     }
 
     /// After confirming physical exit and committing the exact loss, the host
-    /// may retry the original RAP work if cancellation left no completion.
+    /// may retry the original RAP work after cancellation or a RAP error.
     /// This neither admits successor FM input nor authorizes result replay.
     pub fn retry_pending_removal_after_peer_exit(
         &mut self,
@@ -108,7 +108,7 @@ impl LogicalNode {
         if snapshot.fenced
             || !snapshot.committed.is_some_and(|state| {
                 self.repair_removal(&state, predecessor).is_some_and(|m| {
-                    m.result.is_none()
+                    state.pending_repair_removal() == Some(m)
                         && m.fm_request.as_deref() == Some(request)
                         && m.fm_operation == self.inner.node.applied_intent.map(|(_, op)| op)
                 })
@@ -258,7 +258,7 @@ impl LogicalNode {
         }
         // InDrop is still in the Primary's view until RAP succeeds. Compare
         // the other two members with the completed original loss, not A.2.
-        if removal.result.is_none() {
+        if removal.result != Some(0) {
             let index = stable
                 .replicas
                 .0

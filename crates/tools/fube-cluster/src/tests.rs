@@ -7272,6 +7272,16 @@ async fn logical_node_bounds_repeated_removal_retries_before_activation() {
     }
 }
 
+#[tokio::test]
+async fn logical_node_retries_failed_repair_removal_across_takeover() {
+    use logical::process::Cut;
+    for loss in [Loss::PrimaryExit, Loss::SecondaryExit] {
+        for cut in [Cut::FailedRemoval, Cut::LateRemovalError] {
+            logical_process_case(loss, &[cut]).await;
+        }
+    }
+}
+
 async fn logical_process_case(loss: Loss, cuts: &[logical::process::Cut]) {
     let fixture = Fixture::new("logical-process");
     let (mut cluster, launches) = logical_launches(&fixture);

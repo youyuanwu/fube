@@ -1301,6 +1301,29 @@ alternate interruption before execution and after collection, reject
 partial and reordered lists, and exercise both outcomes for both Primary
 histories.
 
+## R19. Failed RAP removal during FM takeover
+
+The Primary marks the repair Idle Dropped **before** calling RAP. A
+nonzero removal result leaves that descriptor in the Primary's inventory
+and emits no `RemoveReplicaReply`. Even when the command queues drain,
+`LogicalNode::inventory_ready()` remains false. Do not send either
+survivor a `GenerationUpdate`.
+
+After confirming physical exit and negotiating a fresh proposal, use
+`retry_pending_removal_after_peer_exit` with the exact original request
+and closed binding. The host explicitly retries the local RAP operation,
+not the FM command. Failure leaves the same removal pending. Only RAP
+success removes the descriptor and supplies the held result for
+[R13 reconciliation](#r13-fm-takeover-during-repair-idle-retirement).
+
+The [process cases](../../crates/tools/fube-cluster/src/node/report_tests/controlled/logical/process/retirement.rs)
+fail removal before FM loss for an InBuild request and after the successor
+proposal for a Ready request, under both Primary histories. They hold the
+retry to verify that inventory stays blocked and the original FM operation
+is unchanged. [Executor cases](../../crates/libs/fube-ra/tests/entity/repair_idle.rs)
+exercise repeated errors, a changed replica instance and a late retry
+after success.
+
 ## Downstream integration: Kuberic
 
 For R9, migrate typed operations on configured links before opting fresh

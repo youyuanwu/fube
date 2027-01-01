@@ -798,6 +798,10 @@ pub(crate) async fn run(
                 b"cleanup",
             );
             let _ = fs::write(
+                primary.work().join("local-idle-removal-retry.release"),
+                b"cleanup",
+            );
+            let _ = fs::write(
                 primary.work().join("local-current-configuration.release"),
                 b"cleanup",
             );

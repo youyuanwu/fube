@@ -132,6 +132,57 @@ async fn local_removal_retry_requires_the_exact_pending_fm_intent() {
 }
 
 #[tokio::test]
+async fn repeated_rap_errors_preserve_the_original_repair_removal() {
+    let (store, executor, hooks) = setup(WAIT).await;
+    let old = repair(&executor, &hooks, false).await;
+    let mut completion = open(&executor, &old).await;
+    completion.remote.state = NativeReplicaState::Dropped;
+    run(&executor, fm_remove_idle(old.clone())).await;
+    let original = effects(&executor);
+    assert!(matches!(original.as_slice(), [Effect::RemoveIdle { .. }]));
+    let intent = state(&executor)
+        .pending_repair_removal()
+        .unwrap()
+        .fm_operation;
+    for error in [-991, -992] {
+        completion.error = error;
+        run(
+            &executor,
+            Command::CompleteRemoval(Box::new(completion.clone())),
+        )
+        .await;
+        assert!(effects(&executor).is_empty());
+        let failed = state(&executor);
+        let removal = failed.pending_repair_removal().unwrap();
+        assert_eq!(removal.result, Some(error));
+        assert_eq!(removal.fm_operation, intent);
+        assert_eq!(removal.rap_operation, None);
+        let mut changed = old.clone();
+        changed.replica.instance += 1;
+        reject(&executor, Command::RetryPendingRemoval(Box::new(changed))).await;
+        run(
+            &executor,
+            Command::RetryPendingRemoval(Box::new(old.clone())),
+        )
+        .await;
+        assert_eq!(effects(&executor), original);
+        assert_eq!(
+            state(&executor).pending_repair_removal().unwrap().result,
+            None
+        );
+    }
+    completion.error = 0;
+    run(&executor, Command::CompleteRemoval(Box::new(completion))).await;
+    assert!(matches!(
+        effects(&executor).as_slice(),
+        [Effect::RemoveReplicaReply(_)]
+    ));
+    assert!(state(&executor).pending_repair_removal().is_none());
+    reject(&executor, Command::RetryPendingRemoval(Box::new(old))).await;
+    finish(&store, &executor).await;
+}
+
+#[tokio::test]
 async fn retired_repair_idle_is_replaced_only_by_a_fresh_fm_add() {
     for promoted in [true, false] {
         let (store, executor, hooks) = setup(WAIT).await;
