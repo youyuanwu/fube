@@ -1206,6 +1206,27 @@ through both removals. Only a separate admission of A.4 advances to E+1.
 Transfer the Primary to A.4, read the acknowledged state and commit another
 write. This qualifies two successive failures, not an automatic retry policy.
 
+## R15. Repair Idle link loss without exit proof
+
+Closing both peer links does not establish NodeDown. The
+[process cases](../../crates/tools/fube-cluster/src/node/report_tests/controlled/logical/process/retirement.rs)
+join the links during held copy and after Ready, with both Primary histories.
+They confirm the original Node and application are still live. Even a
+matching receipt claiming both groups drained fails the supervisor's
+physical check. The Primary retains the Idle, and the FM cannot assign a
+replacement. Only after separately terminating the original owners and
+confirming exit does the fixture proceed with R12 removal and reassignment.
+
+The [cluster ledger](../../crates/tools/fube-cluster/src/fm/node_lifecycle.rs)
+checks each new receipt against the deployment, session, Node incarnation,
+application profile and both drain flags before recording loss. A recovered
+application authorized to launch but not yet admitted requires its original
+live-observed owner. The ledger cannot observe process exit: the
+[supervisor](../../crates/tools/fube-cluster/src/restart.rs) must still
+match the owned child PID and verify both process groups. `LogicalNode`
+continues to rely on host attestation; a closed `BindingId` alone is not
+permission to invoke the after-exit APIs.
+
 ## Downstream integration: Kuberic
 
 For R9, migrate typed operations on configured links before opting fresh

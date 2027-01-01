@@ -7232,6 +7232,16 @@ async fn logical_node_retires_two_failed_repair_idles_across_fm_takeovers() {
     }
 }
 
+#[tokio::test]
+async fn logical_node_waits_for_physical_repair_idle_exit_after_link_loss() {
+    use logical::process::Cut;
+    for loss in [Loss::PrimaryExit, Loss::SecondaryExit] {
+        for cut in [Cut::DisconnectedCopy, Cut::DisconnectedReady] {
+            logical_process_case(loss, &[cut]).await;
+        }
+    }
+}
+
 async fn logical_process_case(loss: Loss, cuts: &[logical::process::Cut]) {
     let fixture = Fixture::new("logical-process");
     let (mut cluster, launches) = logical_launches(&fixture);

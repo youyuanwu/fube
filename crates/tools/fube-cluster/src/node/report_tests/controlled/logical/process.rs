@@ -64,24 +64,29 @@ impl Original {
         host.bind_extra(link)
     }
 
-    async fn kill(&mut self) -> Result<NodeDownReceipt> {
-        self.process.check_alive().map_err(err)?;
-        self.process.cleanup().map_err(err)?;
-        let status = self.process.status();
-        let proof = NodeDownReceipt {
+    fn receipt(&self, node_group_drained: bool) -> Result<NodeDownReceipt> {
+        let receipt = NodeDownReceipt {
             deployment: self.launch.deployment.clone(),
             session: self.launch.session.clone(),
             node: self.launch.node.clone(),
             node_pid: self.process.pid(),
             profile: self.metadata.profile.clone(),
-            node_group_drained: status.reaped && status.group_drained && status.exit_observed,
+            node_group_drained,
             app_group_drained: true,
         };
-        proof.validate(
+        receipt.validate(
             &self.launch,
             self.metadata.pid,
             self.metadata.profile.as_ref(),
         )?;
+        Ok(receipt)
+    }
+
+    async fn kill(&mut self) -> Result<NodeDownReceipt> {
+        self.process.check_alive().map_err(err)?;
+        self.process.cleanup().map_err(err)?;
+        let status = self.process.status();
+        let proof = self.receipt(status.reaped && status.group_drained && status.exit_observed)?;
         let until = wire::deadline();
         while !crate::restart::group_stopped(
             proof

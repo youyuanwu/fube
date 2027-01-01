@@ -424,12 +424,25 @@ impl NodeDownReceipt {
         pid: u32,
         profile: Option<&ActualProfile>,
     ) -> Result<()> {
+        if self.node_pid != pid {
+            return Err("NodeDown does not identify the owned child PID".into());
+        }
+        self.validate_placement(launch, profile)
+    }
+
+    // The ledger owns the placement and app identity. The supervisor must
+    // additionally match its child PID and observe both process groups exit.
+    pub(crate) fn validate_placement(
+        &self,
+        launch: &Launch,
+        profile: Option<&ActualProfile>,
+    ) -> Result<()> {
         if self.deployment != launch.deployment
             || self.session != launch.session
             || self.node != launch.node
-            || self.node_pid != pid
-            || pid == 0
+            || self.node_pid == 0
             || self.profile.as_ref() != profile
+            || profile.is_some_and(|app| app.app_pid == self.node_pid)
             || !self.node_group_drained
             || !self.app_group_drained
         {

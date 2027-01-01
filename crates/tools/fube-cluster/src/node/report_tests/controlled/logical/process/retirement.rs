@@ -1,4 +1,4 @@
-//! R12-R14: replacements exit before admission. Keep the two
+//! R12-R15: replacements exit before admission. Keep the two
 //! voters through explicit removal and reassignment, with or without FM loss.
 use super::*;
 
@@ -10,6 +10,8 @@ pub(crate) enum Cut {
     Cancelled,
     Removing,
     Unsent,
+    DisconnectedCopy,
+    DisconnectedReady,
 }
 
 pub(super) async fn exercise(
@@ -58,8 +60,8 @@ pub(super) async fn exercise(
         assert!(ledger.start_repair_configuration(Instant::now())?.is_none());
     }
     let work = primary.work();
-    let copying = matches!(cut, Cut::Copy | Cut::Cancelled);
-    let accepted = matches!(cut, Cut::Ready | Cut::Unsent);
+    let copying = matches!(cut, Cut::Copy | Cut::Cancelled | Cut::DisconnectedCopy);
+    let accepted = matches!(cut, Cut::Ready | Cut::Unsent | Cut::DisconnectedReady);
     if copying {
         fs::write(work.join("local-copy-state.block"), b"hold").map_err(err)?;
     }
@@ -134,18 +136,59 @@ pub(super) async fn exercise(
     assert!(ledger.start_repair_configuration(Instant::now())?.is_none());
     assert_eq!(ledger.current_membership()?, survivors);
 
-    let proof = idle.kill().await?;
-    let closed = primary.close_extra().await?;
-    voter.close_extra().await?;
+    let placement = Placement {
+        node: launch.node.clone(),
+        replica: launch.replica,
+        incarnation: launch.incarnation,
+    };
+    let (proof, closed) = if matches!(cut, Cut::DisconnectedCopy | Cut::DisconnectedReady) {
+        let closed = primary.close_extra().await?;
+        voter.close_extra().await?;
+        // The links have joined, but the Idle and its app are still running.
+        // Even a structurally correct claim of exit fails physical verification.
+        idle.process.check_alive().map_err(err)?;
+        let claimed = idle.receipt(true)?;
+        claimed
+            .profile
+            .as_ref()
+            .unwrap()
+            .observe_live(claimed.node_pid)?;
+        assert!(crate::restart::verify_fencing(&claimed).is_err());
+        assert!(ledger.placements[lost].node_down.is_none());
+        assert!(ledger.prepare_node_restart(lost).is_err());
+        assert!(primary
+            .owner
+            .replace_peer_after_fencing(&launch.node, replacement(&placement))
+            .is_err());
+        assert_eq!(
+            primary.owner.control().snapshot().committed.as_ref(),
+            Some(&state)
+        );
+        assert!(primary.traffic.idle_removals.is_empty());
+        let proof = idle.kill().await?;
+        for change in [
+            |r: &mut NodeDownReceipt| r.node_group_drained = false,
+            |r: &mut NodeDownReceipt| r.app_group_drained = false,
+            |r: &mut NodeDownReceipt| r.profile = None,
+            |r: &mut NodeDownReceipt| r.profile.as_mut().unwrap().app_pid += 1,
+            |r: &mut NodeDownReceipt| r.session.clear(),
+        ] {
+            let mut incomplete = proof.clone();
+            change(&mut incomplete);
+            assert!(ledger.record_node_down(lost, incomplete).is_err());
+            assert!(ledger.placements[lost].node_down.is_none());
+            assert!(ledger.prepare_node_restart(lost).is_err());
+            assert_eq!(ledger.current_membership()?, survivors);
+        }
+        (proof, closed)
+    } else {
+        let proof = idle.kill().await?;
+        let closed = primary.close_extra().await?;
+        voter.close_extra().await?;
+        (proof, closed)
+    };
     ledger.record_node_down(lost, proof)?;
-    let exited = (
-        closed,
-        Placement {
-            node: launch.node.clone(),
-            replica: launch.replica,
-            incarnation: launch.incarnation,
-        },
-    );
+    let exited = (closed, placement);
     assert!(primary
         .owner
         .replace_peer_after_fencing(&launch.node, replacement(&exited.1))
