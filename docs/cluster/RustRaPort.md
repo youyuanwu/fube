@@ -1871,6 +1871,8 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R8. Live persisted execution | [R8a](#r8a-fresh-local-persisted-primary) through [R8e](#r8e-live-secondary-admission) open, restart, promote and build a live persisted pair. [R8f](#r8f-singleton-app-host-crash) through [R8k](#r8k-live-candidate-redirect) recover singleton and pair app hosts under explicit FM control. [R8l](#r8l-interrupted-live-progress) through [R8s](#r8s-repeated-and-redirected-interruptions) recover interrupted rounds through activation and End. | [Complete for bounded app-host recovery](#r8t-live-qualification). Independent Node process loss is outside this scope. |
 | R9. [Logical FM transport](ExternalRaDispatch.md#r9-logical-fm-transport) | [R9a-b](ExternalRaDispatch.md#r9a-b-typed-operations-on-configured-links) complete the configured FM, bootstrap and peer contract and native fixture checks. [R9c-d](ExternalRaDispatch.md#r9c-d-independent-progress-and-route-authority) cover bounded receipt scheduling and opt-in ordinary FM route recovery. | [R9e](ExternalRaDispatch.md#r9e-completed-copy-with-an-unsent-result) and [R9f-g](ExternalRaDispatch.md#r9f-g-later-recovery-cases) complete the live volatile scope: exact replacement build and late End replay, coordinated transfer and 3/2 failover with peer links intact. No implicit resend, FM discovery or Node restart. |
 | R10. [Replay after peer exit](#r10-replay-after-peer-exit) | R10a-c implement fenced replay, peer replacement and attach-before-start for the logical profile. | [R10d](ExternalRaDispatch.md#r10d-qualify-physical-loss) covers abrupt Primary or Secondary Node process loss, two embedded logical survivors, fresh Idle rebuild, admission and transfer to the replacement. |
+| R11. Persisted Node restart | [R11a-b](#r11a-b-persisted-singleton-node-loss) recover a stable 1/1 Primary. [R11c](#r11c-persisted-secondary-node-loss) rejoins a configured 2/1 Secondary. [R11d](#r11d-persisted-primary-node-loss) promotes the surviving Secondary and rebuilds the former Primary. | [R11e](#r11e-interrupted-persisted-startup) covers abandoned startup and a second singleton process loss. [R11f](#r11f-interrupted-secondary-rejoin) covers a second Secondary loss during Partial or Full copy and before Activate delivery. The supervisor and FM must survive. |
+| R12. [Failed repair Idle retirement](#r12-failed-repair-idle-retirement) | **Planned.** In volatile 3/2, a promoted Primary counts a retired repair Idle alongside its replacement. | Supersede only the retired Idle on a fenced FM Add. [Qualify both Primary histories](ExternalRaDispatch.md#r12-failed-repair-idle-retirement) without changing the two voters or their epoch before admission. |
 
 For each increment, port native state-machine cases with the same starting
 state, inputs, timers, committed state and outgoing actions. Use a scripted
@@ -3632,6 +3634,280 @@ prove the exception for one held `DoReconfigurationReply`, expose fenced
 peer replacement and attach-before-start, then qualify process loss,
 survivor fencing, data continuity and cleanup. This does not recover the
 lost Node's state or extend persisted, configured-link or multi-loss recovery.
+
+#### R11a-b. Persisted singleton Node loss
+
+R8f cannot run after abrupt Node exit: there is no surviving executor to
+commit Down StandBy, drain Hosting or hand over its snapshot. For a stable
+persisted 1/1 Primary the original supervisor instead captures a
+[live watch](HostingLocalActivation.md#persisted-singleton-node-loss).
+The FM must survive and retire the exact old incarnation and route.
+
+**R11a.** After physical fencing, `RestartBinding::open_crashed_singleton`
+requires the saved Node incarnation and the one canonical Ready FT to match
+the observed Node and complete Primary description **before** reservation.
+Reject stale evidence, other memberships and unfinished operations. Follow
+[UpdateStateOnLFUMLoad][native-fixup]: reserve a fresh Node, commit Down
+StandBy with the old replica instance and epoch, and clear endpoints and
+progress. [SQLite tests](../../crates/libs/fube-ra/tests/entity/storage_load/restart.rs)
+check rejection before mutation, fixup and refusal to reuse the old proof.
+Do not retry a partially committed reservation with that proof.
+
+**R11b.** The [process case](../../crates/samples/rust-txn-app/tests/persisted_singleton/process.rs)
+launches the Node in a child test process with its own transactional
+ExeHost. Kill the Node after a TStore commit. The surviving supervisor
+hosts the fresh Node and drives the [R8f](#r8f-singleton-app-host-crash)
+activation, committed replica increment and Existing-mode reopen. Reads
+and writes fail until a new FM `DoReconfiguration`; then verify the
+original version, a later commit and exact reply replay.
+
+This does not recover a lost supervisor or FM or adopt an old app. See
+[R11e](#r11e-interrupted-persisted-startup) for another crash during startup.
+It is not power-loss or deployed NodeUp/ReplicaUp qualification.
+
+#### R11c. Persisted Secondary Node loss
+
+Keep the 2/1 Primary, its application and the original CC alive. The
+Secondary returns **before any change to membership**. This is OpenSF
+`ra/Test.StateMachine.cpp:6487-6507` (`BuildSecondary_EndToEnd`), not the
+[R8h](#r8h-live-pair-progress) election between two StandBy owners.
+Follow `fm/PendingTask.cpp:131-172`, `ra/ReconfigurationAgent.cpp:1848-2010`
+and `ra/FailoverUnit.cpp:400-511`. No new epoch, history, replica ID or
+data-loss decision is needed.
+
+1. The [live watch](HostingLocalActivation.md#persisted-secondary-node-loss)
+   pins the original work directory. After fencing, compare the exact
+   stable format-5 record, including the saved Primary and deactivation
+   history, before reserving a Node incarnation. Reopen as StandBy.
+2. [Match the two inventories](../../crates/libs/fube-ra/src/standby_recovery.rs)
+   from the same ordinary-FM generation. The Primary must still have the
+   original Secondary bound. Only the Secondary advances its Node and
+   replica instances. Neither binding grants a vote or starts copying.
+3. [Explicit FM AddReplica](../../crates/libs/fube-ra/src/live_rejoin.rs)
+   names the new InBuild Secondary. Commit that replacement before
+   sending the Primary RAP configuration update and `CreateReplica`.
+   The destination retains its previous Secondary role while opening
+   Idle. Wait for **both** the exact update and creation replies before
+   Build. A retired remote may need a cleanup-only Build attempt; retry
+   the identical FM request, not a new allocation.
+4. Copy success sends `Activate`, not `AddReplicaReply`. Only the
+   committed Secondary role reply permits the Primary to commit Ready,
+   reply to FM and refresh its current replication configuration. The FM
+   result is not proof of the RAP refresh. Exact retries replay outstanding
+   work or the completed result without another Open or role change.
+
+The [process case](../../crates/samples/rust-txn-app/tests/persisted_singleton/rejoin.rs)
+kills the Secondary Node after a replicated TStore write, verifies the
+original version on Existing reopen and retains the same KTL stream ID.
+A write submitted without quorum stays pending through a lost activation
+reply, then replicates along with a subsequent write. This demonstrates
+retained-log rejoin, not a missing **committed** suffix: the unchanged
+two-voter membership cannot commit while the Secondary is absent.
+[Lagging-history Partial copy](../../crates/libs/fube-store/tests/support/persistence.rs)
+is separate lower-layer evidence. [Executor tests](../../crates/libs/fube-ra/tests/entity/persisted_build.rs)
+cover rejected and unknown commits, the opposite reply order and stale
+configuration. See [R11f](#r11f-interrupted-secondary-rejoin) for a second
+loss while rebuilding this same configured Secondary.
+
+#### R11d. Persisted Primary Node loss
+
+The [surviving Secondary](../../crates/libs/fube-ra/src/persisted_failover.rs)
+can promote **before the lost Primary's storage is available**. Require a
+stable persisted 2/1 pair, matching committed membership and deactivation
+history, and [physical loss evidence](HostingLocalActivation.md#persisted-primary-node-loss)
+from the original supervisor. The old write quorum was two. Its one-member
+read quorum intersects every acknowledged write. This does not authorize
+promotion of a lone survivor of a larger configuration. See OpenSF
+`fm/FailoverUnitConfiguration.h:67-68` and `fm/ReconfigurationTask.cpp:176-351`.
+
+1. Retire the old peer route. Require explicit FM `DoReconfiguration`
+   with the original CC as PC, one Primary epoch increment, unchanged data
+   loss version, Ready S/P and Down P/N. Do not convert Down to Dropped.
+2. Commit the proposed configuration before `ReplicatorUpdateEpochAndGetStatus`.
+   Require real initialized progress at or above the last catch-up LSN.
+   Keep both PC descriptions through `CATCH_UP` and `END_RECONFIGURATION`.
+   The new CC contains only the survivor, satisfying minimum one. Commit
+   its new deactivation history and stable membership before releasing the
+   final FM reply. [Executor cases](../../crates/libs/fube-ra/tests/entity/persisted_build.rs)
+   cover a stale vector, insufficient progress, rejected End and uncertain
+   completion. A retry cannot substitute for the outstanding commit.
+3. Only now does the fixture reopen the lost Node's SQLite and KTL stores.
+   Its StandBy reports the old CC; the new Primary reports its completed
+   one-member CC. Match both at the same generation. Only the returning
+   Node and replica instances advance, not the replica ID. Never elect the
+   former writer from its saved role. FM `AddReplica` builds a nonvoting
+   Idle. A **separate** admission advances the configuration version and
+   activates the Secondary through the existing R8e path.
+
+The [process cases](../../crates/samples/rust-txn-app/tests/persisted_singleton/failover.rs)
+kill the Primary Node after a replicated TStore commit, read it on the
+survivor and commit a new write before opening the old store. Verify
+Existing reopen, lost creation and Ready replies, one Idle Open and Build,
+the missing commit and a subsequent replicated write. The original KTL
+stream contains a `CopyFinished` boundary between the missing and live
+writes. A second case injects a locally flushed, unreplicated barrier with
+the offline V2 writer after fencing. It requires exactly one `TruncateTail`
+at the shared LSN before copying the new suffix. This is a constructed
+divergent log, not a live partition or an application transaction undo.
+FM loss, repeated loss of the former Primary during Build and data-loss
+epochs remain gated.
+
+#### R11e. Interrupted persisted startup
+
+Distinguish a retained startup that never released Hosting from a replacement
+that already launched an application. Both require a strictly newer
+generation from the same FM and a fresh Node incarnation. Neither reuses
+an earlier `NodeUpAck`, runtime, endpoint, progress sample or FM result.
+
+**Before launch.** `PersistedReopen::restart_before_launch` consumes the
+original owner, joins an already submitted replica update and compares the
+exclusive store's Node counter and exact FT with the last committed state.
+Before activation or while an increment is only proposed, keep the replica
+instance. After a committed singleton increment, retain it as the new Down
+instance; the next activation increments again. A stable pair can retry
+only before the increment commits: the surviving peer must still see the
+exact next replica instance. Never recover from an unknown write by
+resubmitting it or by manufacturing a successful result.
+
+**After launch.** The [replacement watch](HostingLocalActivation.md#interrupted-persisted-startup)
+must be captured while the new singleton Node and application are alive.
+`open_interrupted_singleton` validates the new physical fence's inventory
+before any mutation. The original Ready proof cannot authorize this load.
+Follow the [R7b promotion commits](#r7b-persisted-standby-primary-promotion)
+and [native load fixup][native-fixup]:
+
+| Observation before the second loss | Accepted durable state |
+|---|---|
+| Committed Opening, before Existing Open | Exact Opening row or its completed StandBy, not a promotion. |
+| Open StandBy | Exact StandBy, including its replication address. |
+| StandBy plus tracked explicit FM promotion | Unchanged StandBy or the matching Status, Catchup, End or completed promotion. Require the exact next epoch, roles, instance, service and phase-specific progress and endpoint fields. |
+
+Preserve the committed epoch even for an unfinished promotion. Fix up to
+Down StandBy and require fresh activation, Existing reopen and explicit
+promotion before serving. [Process cases](../../crates/samples/rust-txn-app/tests/persisted_singleton/process.rs)
+kill two successive Node owners at all six live boundaries, verify the
+acknowledged TStore version and commit a later write. The pre-launch
+case also abandons an increment observer. [SQLite cases](../../crates/libs/fube-ra/tests/entity/storage_load/restart.rs)
+reject stale generations, changed rows, untracked promotion, FM-supplied
+progress and failed increment submission. The R11c and R11d process cases
+exercise abandoned pair startup before launching the replacement.
+
+This is not recovery of an unobserved replacement, a failed supervisor
+or an incomplete initial store reservation.
+
+#### R11f. Interrupted Secondary rejoin
+
+Keep the [R11c](#r11c-persisted-secondary-node-loss) Primary and CC alive.
+The returning Secondary has opened Idle (S/I with PC equal to CC) and the
+Primary has reached Build or is waiting for Activate. Unlike R12 this is
+still the **same configured replica**, not a fresh allocation. Follow the
+removal and retry ordering in OpenSF `ra/Test.StateMachine.cpp:6409-6440`;
+those cases use `DoReconfiguration` during catch-up, whereas this stable
+CC uses `AddReplica`.
+
+1. [Observe the opened Idle](HostingLocalActivation.md#persisted-secondary-node-loss)
+   before delivering Activate. Fence both processes again. Match the exact
+   Node counter, format-5 record, Primary and history before clearing the
+   temporary S/I and P/P roles. Reopen the same replica as Secondary
+   StandBy. Require a newer FM generation, not a new configuration epoch.
+2. Exchange fresh acknowledged inventories. The Secondary checks the
+   Primary's InBuild description against its observed predecessor, including
+   the old replication endpoint. The Primary checks its prior rejoin round,
+   binding and the exact next replica instance. No old completion can drive
+   the new round.
+3. The first [FM Add](../../crates/libs/fube-ra/src/live_rejoin.rs) requests
+   RAP removal of the **old** Idle only. Cancellation, failure or a stale
+   reply is not success. After exact completion, wait for the same FM Add
+   again. Commit the new incarnation before configuration update and peer
+   creation. Resume the R11c Build, Activate and refresh barriers.
+
+The [process cases](../../crates/samples/rust-txn-app/tests/persisted_singleton/interrupted_rejoin.rs)
+kill the replacement at first Build dispatch (which can be cleanup only),
+during Partial or Full copy Apply, and after successful copy before
+Activate delivery. Verify refused writes until activation and refresh,
+then a replicated write. [Executor cases](../../crates/libs/fube-ra/tests/entity/persisted_build.rs)
+cover late Build, failed and mismatched removal, replay and an uncertain
+replacement commit.
+
+**Constructing lag.** The unchanged pair cannot commit a suffix with one
+voter absent. Write and verify the entire dictionary while both voters are
+live. Only the original Secondary uses `--retain-prefix` to keep the
+suffix out of its checkpoints. After fencing it, verify that its last
+checkpoint predates key 9, then cut the KTL logical stream at the end of
+that commit frame. This is an offline fixture operation, not a live
+rollback. Neither the provider files nor SQLite change.
+
+On Existing reopen verify the suffix is missing. Enable secondary commit
+Apply acknowledgment for this attempt only and hold the
+[dictionary notification](../../crates/samples/rust-txn-app/src/store.rs)
+for key 12. Kill the Node while the Primary is still in Build. Inspect
+only sparse copies of the fenced logs: `OverlayLog::resume` reconciles
+shared and dedicated writes, and the catalog uses absolute paths. Set
+the originals aside under the directory lock and restore them before the
+next Existing Open. After rejoin, compare all Secondary rows with the
+Primary and check the original commit versions, including keys 7, 8 and 9.
+
+**Partial copy.** The interrupted log must contain key 12's commit but
+not key 13's, and no new `CopyFinished`. The next owner replays the first,
+copies the remainder and records exactly one `CopyFinished` before live
+writes, without tail rollback or stream replacement.
+
+**Full copy.** Before writing keys 12 and 13, drive two checkpoint
+intervals on the Primary and wait for each new `StateManager.cpt` to be
+published. This moves the log head past the retained prefix and keeps
+the held commit in the log suffix, not the provider snapshot. The
+first replacement receives checkpoint state and starts applying the log
+suffix. Interrupt it
+before [KTL alias publication](../runtime/FubeTxn.md#durable-full-copy-log-replacement).
+The staged `_Copy` log contains the held commit, but the base alias still
+names the original log. The next owner opens Existing as StandBy and
+recovers only the original prefix. The same-CC FM retry removes the old Idle
+and builds again; it discards the abandoned `_Copy`, publishes a different
+stream with the original as `_Backup`, and records one `CopyFinished`
+before live writes. Verify both copied checkpoint rows and the suffix at
+their acknowledged TStore versions.
+
+RA process coverage does not cut between the alias moves or between log
+and provider publication. A changed activation record, a failed survivor
+and a second former-Primary loss remain unqualified.
+
+#### R12. Failed repair Idle retirement
+
+**Planned for volatile 3/2 `LogicalNode`, not persisted restart.** After
+[R10](#r10-replay-after-peer-exit) removes A.1 or promotes B, voters B and C
+remain at epoch E. The replacement A.2 opens as an Idle but dies before
+admission. B retains its `RemoteIdle` to replay `RemoveReplicaReply`.
+An Add for A.3 on the same Node ID misses the exact Node instance lookup.
+Appending A.3 leaves two records for E: the unchanged Primary selects only
+the Ready, unremoved Idle, but the promoted Primary counts both at
+[admission](../../crates/libs/fube-ra/src/reconfiguration.rs).
+
+**R12a. Fix the [FM Add path](../../crates/libs/fube-ra/src/peer.rs).**
+Preserve exact-instance retries. On a miss after completed Secondary
+removal or Primary failover, look for a repair Idle with the same Node ID
+and current unit. Use normal creation if absent and reject ambiguity.
+For a match require:
+
+- The same service, unit and two-voter membership, the exact new peer
+  binding and strictly higher Node instance, replica ID and replica instance.
+- An FM-owned Add, successful peer Open, successful FM-requested removal
+  with a Dropped descriptor and no remaining entry for that Node in the
+  current configuration. An unopened cleanup echo is not sufficient.
+
+Remove only A.2 in tentative state, run normal `create_remote` validation
+and publish A.3's FM request and operation with the replacement. A rejected
+or deferred Add must preserve A.2's replayable result. Leave older units,
+unrelated peers, exact stale-message checks and the one-fresh-Idle
+admission rule intact.
+
+**R12b. Qualify retirement.** Exercise both Primary histories in the
+[RA executor](../../crates/libs/fube-ra/tests/entity.rs). Reject premature
+Add during Build, while Ready but unremoved, and after pending or failed
+removal. Reject wrong bindings, non-increasing identities and a second
+live Idle without mutation. After replacement, late A.2 Open, Build,
+removal and FM results must neither change A.3 nor satisfy its admission.
+Check catch-up and the final reply, then run the
+[six process cases](ExternalRaDispatch.md#r12-failed-repair-idle-retirement).
 
 #### Action inventory and ownership
 

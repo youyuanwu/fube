@@ -1,6 +1,7 @@
 //! Explicitly supported XML, not a partial deserializer of the full SF schema.
 use crate::{require, HostError, Result};
 use roxmltree::{Document, Node};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, BTreeSet},
     fs,
@@ -12,7 +13,7 @@ const XML_LIMIT: u64 = 1024 * 1024;
 type Parameters = BTreeMap<String, String>;
 
 /// Exact package admission, not permission to open a service or replica.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Profile {
     #[default]
     Stateless,
@@ -37,13 +38,13 @@ impl Profile {
     }
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Endpoint {
     pub name: String,
     pub port: u16,
 }
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Package {
     pub profile: Profile,
     pub application_type: String,

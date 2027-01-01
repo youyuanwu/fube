@@ -21,6 +21,9 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod restart;
+pub use restart::{PersistedHostReport, PersistedHostWatch};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocalError {
     InvalidOptions,

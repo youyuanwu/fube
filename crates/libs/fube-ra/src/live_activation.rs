@@ -36,6 +36,16 @@ impl EntityState {
 
     pub fn accepts_recovery_activation(&self, request: &Activate) -> bool {
         match self.pair_recovery.as_ref().map(|r| &r.work) {
+            Some(Round::Idle(build)) if self.body.unit.previous == self.body.unit.current => {
+                let Some(config) = self.configuration.as_ref() else {
+                    return false;
+                };
+                let mut expected = reconfiguration::stable(config);
+                expected.replicas.0[1].current_role = Secondary;
+                expected.replicas.0[1].state = Ready;
+                request.configuration == expected
+                    && request.deactivation == build.request.deactivation
+            }
             Some(Round::Confirmed(old)) => {
                 Self::matches_new_history(old, &request.configuration, &request.deactivation)
             }
@@ -81,6 +91,7 @@ impl EntityState {
                 member.history = request.deactivation.clone();
                 member.remote = request.configuration.replicas.0[0].clone();
                 member.intermediate = Epoch::default();
+                body.unit = request.configuration.unit.clone();
                 body.replica = request.configuration.replicas.0[1].clone();
                 Round::Activating(Box::new(request))
             }

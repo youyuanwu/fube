@@ -39,6 +39,214 @@ async fn saved_node(store: &Store) -> Record {
 }
 
 #[tokio::test]
+async fn crashed_singleton_requires_exact_ready_row_before_reserving_or_fixing_up() {
+    let dir = private_directory();
+    let path = dir.0.join("ra.sqlite");
+    let binding = binding();
+    let store = binding.create_new(&path, Default::default()).await.unwrap();
+    let mut saved = persisted(1);
+    saved.body.replica.version = saved.body.service.version.clone();
+    saved.body.replica.up = true;
+    let ready = saved.body.clone();
+    insert(&store, record(saved)).await;
+    store.close().await.unwrap();
+    let settings = || Settings {
+        persisted_local_primary: true,
+        max_entities: 1,
+        ..Default::default()
+    };
+    let mut stale = ready.clone();
+    stale.replica.service_endpoint = "another-service".into();
+    assert!(matches!(
+        binding
+            .open_crashed_singleton(&path, &stale, 99, Default::default(), settings())
+            .await,
+        Err(Failure::Admission("persisted predecessor mismatch"))
+    ));
+    let (store, mut startup) = binding
+        .open_crashed_singleton(&path, &ready, 21, Default::default(), settings())
+        .await
+        .unwrap();
+    assert_eq!(startup.local_node().instance, 21);
+    assert!(startup.commit_reopen().await.is_err());
+    let fixed = rows(&store).await.pop().unwrap().body.replica;
+    assert_eq!(fixed.node, *startup.local_node());
+    assert_eq!(fixed.instance, ready.replica.instance);
+    assert!(!fixed.up);
+    assert_eq!(fixed.state, NativeReplicaState::StandBy);
+    assert_eq!((fixed.first_lsn, fixed.last_lsn), (-1, -1));
+    assert!(fixed.service_endpoint.is_empty() && fixed.replication_endpoint.is_empty());
+    store.close().await.unwrap();
+    assert!(binding
+        .open_crashed_singleton(&path, &ready, 22, Default::default(), settings())
+        .await
+        .is_err());
+}
+
+#[tokio::test]
+async fn interrupted_startup_cannot_launch_after_rejected_increment_or_foreign_fixup() {
+    for changed in [false, true] {
+        let dir = private_directory();
+        let path = dir.0.join("ra.sqlite");
+        let binding = binding();
+        let store = binding.create_new(&path, Default::default()).await.unwrap();
+        let mut saved = persisted(1);
+        saved.body.replica.version = saved.body.service.version.clone();
+        let ready = saved.body.clone();
+        insert(&store, record(saved)).await;
+        store.close().await.unwrap();
+        let (store, mut startup) = binding
+            .open_crashed_singleton(
+                &path,
+                &ready,
+                21,
+                Default::default(),
+                Settings {
+                    persisted_local_primary: true,
+                    max_entities: 1,
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+        startup
+            .accept_node_up_ack(
+                &binding.fm.source,
+                &generation_header(7),
+                &NodeUpAck {
+                    activated: true,
+                    activation_sequence: 1,
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        if changed {
+            let mut fixed = rows(&store).await.pop().unwrap();
+            fixed.body.replica.instance += 1;
+            store
+                .submit(Request::Update(record(fixed)))
+                .unwrap()
+                .wait()
+                .await
+                .unwrap();
+            drop(store);
+            let mut next = binding.fm.clone();
+            next.generation.generation += 1;
+            assert!(matches!(
+                startup
+                    .restart_before_launch(next, 99, Default::default())
+                    .await,
+                Err(Failure::Admission("persisted predecessor mismatch"))
+            ));
+        } else {
+            store.close().await.unwrap();
+            assert!(matches!(
+                startup.commit_reopen().await,
+                Err(Failure::Store(_))
+            ));
+            assert!(startup.into_executor().is_err());
+        }
+    }
+}
+
+#[tokio::test]
+async fn interrupted_singleton_needs_fresh_fm_and_exact_issued_promotion_before_fixup() {
+    let dir = private_directory();
+    let path = dir.0.join("ra.sqlite");
+    let mut binding = binding();
+    let store = binding.create_new(&path, Default::default()).await.unwrap();
+    let mut saved = persisted(1);
+    saved.open_token = binding.local.instance;
+    saved.body.replica.version = saved.body.service.version.clone();
+    saved.body.replica.service_endpoint.clear();
+    saved.body.replica.state = NativeReplicaState::StandBy;
+    saved.body.replica.first_lsn = -1;
+    saved.body.replica.last_lsn = -1;
+    let observed = saved.body.clone();
+    saved.body.unit.previous = observed.unit.current;
+    saved.body.unit.current.configuration += 0x1_0000_0001;
+    saved.body.replica.previous_role = NativeReplicaRole::Primary;
+    saved.body.replica.state = NativeReplicaState::InBuild;
+    let mut request = DoReconfiguration::default();
+    request.configuration.unit = saved.body.unit.clone();
+    request.configuration.service = saved.body.service.clone();
+    let mut member = saved.body.replica.clone();
+    member.replication_endpoint.clear();
+    request.configuration.replicas.0.push(member);
+    saved.body.replica.first_lsn = 3;
+    saved.body.replica.last_lsn = 50;
+    insert(&store, record(saved)).await;
+    store.close().await.unwrap();
+    let settings = || Settings {
+        persisted_local_primary: true,
+        max_entities: 1,
+        ..Default::default()
+    };
+    assert!(binding
+        .open_interrupted_singleton(
+            &path,
+            &observed,
+            Some(&request),
+            99,
+            Default::default(),
+            settings()
+        )
+        .await
+        .is_err());
+    binding.fm.generation.generation += 1;
+    assert!(binding
+        .open_interrupted_singleton(&path, &observed, None, 99, Default::default(), settings())
+        .await
+        .is_err());
+    let mut wrong = observed.clone();
+    wrong.replica.replication_endpoint = "replacement".into();
+    assert!(binding
+        .open_interrupted_singleton(
+            &path,
+            &wrong,
+            Some(&request),
+            99,
+            Default::default(),
+            settings()
+        )
+        .await
+        .is_err());
+    let mut guessed = request.clone();
+    guessed.configuration.replicas.0[0].last_lsn = 50;
+    assert!(binding
+        .open_interrupted_singleton(
+            &path,
+            &observed,
+            Some(&guessed),
+            99,
+            Default::default(),
+            settings()
+        )
+        .await
+        .is_err());
+    let (store, startup) = binding
+        .open_interrupted_singleton(
+            &path,
+            &observed,
+            Some(&request),
+            1,
+            Default::default(),
+            settings(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(startup.local_node().instance, 21);
+    let fixed = rows(&store).await.pop().unwrap().body;
+    assert_eq!(fixed.unit.current, request.configuration.unit.current);
+    assert_eq!(fixed.replica.instance, observed.replica.instance);
+    assert_eq!(fixed.replica.previous_role, NativeReplicaRole::None);
+    assert_eq!(fixed.replica.state, NativeReplicaState::StandBy);
+    assert!(!fixed.replica.up && fixed.replica.replication_endpoint.is_empty());
+    assert_eq!((fixed.replica.first_lsn, fixed.replica.last_lsn), (-1, -1));
+    store.close().await.unwrap();
+}
+
+#[tokio::test]
 async fn stateless_handoff_is_single_use_and_binds_the_exact_fixed_slot() {
     let dir = private_directory();
     let path = dir.0.join("ra.sqlite");

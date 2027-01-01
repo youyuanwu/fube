@@ -415,6 +415,7 @@ version = "0.1.0"
 dependencies = [
  "libc",
  "roxmltree",
+ "serde",
  "serde_json",
  "uuid",
 ]
@@ -1244,6 +1245,8 @@ version = "0.1.0"
 dependencies = [
  "fube-data",
  "fube-hosting",
+ "fube-local-host",
+ "fube-log",
  "fube-node",
  "fube-ra",
  "fube-ra-store",
@@ -1251,6 +1254,7 @@ dependencies = [
  "fube-runtime",
  "fube-store",
  "fube-txn",
+ "fubst",
  "serde_json",
  "tokio",
  "uuid",

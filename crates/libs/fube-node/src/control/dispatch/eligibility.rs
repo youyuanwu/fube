@@ -6,7 +6,15 @@ use fube_ra::{
 };
 
 pub(super) fn peer_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
-    if node.activation().is_persisted_successor()
+    if ((node.activation().is_persisted_successor()
+        && !node
+            .snapshot(reply.entity)
+            .committed
+            .is_some_and(|s| s.peer_creation.is_some()))
+        || node
+            .snapshot(reply.entity)
+            .committed
+            .is_some_and(|state| state.rejoining_secondary()))
         && matches!(
             reply.effect,
             ra::Effect::PeerGetLsn { .. }
@@ -308,6 +316,14 @@ pub(super) fn fm_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
     {
         let removing = matches!(reply.effect, ra::Effect::RemoveReplicaReply(_));
         let snapshot = node.snapshot(reply.entity);
+        if !removing
+            && snapshot
+                .committed
+                .as_ref()
+                .is_some_and(|state| state.rejoining_secondary())
+        {
+            return recovery_obsolete(node, reply);
+        }
         if snapshot.fenced
             || snapshot.committed.as_ref().is_none_or(|state| {
                 state.phase != ra::Phase::Ready

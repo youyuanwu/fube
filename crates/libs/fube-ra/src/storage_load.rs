@@ -5,6 +5,15 @@ use fubst::serde::{from_slice_with_budget, Inline, ObjectArray};
 
 #[path = "restart.rs"]
 mod restart;
+use restart::SingletonRecovery;
+
+enum Predecessor<'a> {
+    Retired(&'a Record),
+    CrashedPrimary(&'a AddInstance),
+    Reserved(&'a Record, u64),
+    InterruptedSecondary(&'a Record, u64),
+    Interrupted(&'a SingletonRecovery),
+}
 
 enum Fixed {
     Closed { deleted: bool },
@@ -261,6 +270,7 @@ fn fixup(
     local: &NodeInstance,
     previous: u64,
     budget: &mut usize,
+    observed: Option<&Predecessor<'_>>,
 ) -> Result<(AddInstance, Fixed)> {
     #[derive(Deserialize)]
     struct Header {
@@ -340,6 +350,19 @@ fn fixup(
     };
     if canonical.map_err(|_| Failure::Capacity)? != record.value {
         return Err(Failure::Admission("noncanonical stored FT"));
+    }
+    // Compare before LFUM load rewrites the incarnation, roles and endpoints.
+    let matches = match observed {
+        Some(Predecessor::CrashedPrimary(ready)) => {
+            saved.format == ENTITY_FORMAT
+                && saved.phase == Phase::Ready as i64
+                && saved.body == **ready
+        }
+        Some(Predecessor::Interrupted(recovery)) => recovery.matches(&saved),
+        _ => true,
+    };
+    if !matches {
+        return Err(Failure::Admission("persisted predecessor mismatch"));
     }
     let mut body = saved.body;
     let id = body.unit.id.guid.0;
@@ -462,6 +485,14 @@ fn fixup(
     replica.service_endpoint.clear();
     replica.replication_endpoint.clear();
     if let Some(mut member) = membership {
+        if matches!(observed, Some(Predecessor::InterruptedSecondary(..))) {
+            // S/I with PC == CC is a temporary build role, not a new
+            // configuration. Reopen the original voter without a vote.
+            body.unit.previous = Epoch::default();
+            replica.previous_role = NativeReplicaRole::None;
+            replica.current_role = NativeReplicaRole::Secondary;
+            member.remote.previous_role = NativeReplicaRole::None;
+        }
         member.clear_remote_runtime();
         replica.state = NativeReplicaState::StandBy;
         return Ok((body, Fixed::Member(member)));
@@ -529,7 +560,7 @@ impl StandbyDiscovery {
         store: &mut store::Store,
         settings: Settings,
         now_ticks: Option<u64>,
-        expected: Option<Record>,
+        expected: Option<Predecessor<'_>>,
     ) -> Result<Self> {
         settings.validate()?;
         let stats = store.stats();
@@ -541,14 +572,34 @@ impl StandbyDiscovery {
                 "LFUM load requires an exclusive, quiescent open store",
             ));
         }
+        let interrupted = matches!(
+            expected,
+            Some(Predecessor::Interrupted(_) | Predecessor::InterruptedSecondary(..))
+        );
         let (local, previous, reservation) =
-            restart::prepare(store, local, &owner, now_ticks).await?;
+            restart::prepare(store, local, &owner, now_ticks, interrupted).await?;
         let snapshot = execute(store, Request::Enumerate(ENTITY_RECORD_TYPE.into())).await?;
         let Output::Snapshot(records) = &*snapshot else {
             return Err(Failure::Admission("expected LFUM snapshot"));
         };
-        if expected.is_some_and(|row| records.as_slice() != [row]) {
-            return Err(Failure::Admission("persisted predecessor mismatch"));
+        if let Some(check) = &expected {
+            let [record] = records.as_slice() else {
+                return Err(Failure::Admission("persisted predecessor mismatch"));
+            };
+            let matches = match check {
+                Predecessor::Retired(row) => record == *row,
+                Predecessor::Reserved(row, instance)
+                | Predecessor::InterruptedSecondary(row, instance) => {
+                    previous == *instance && record == *row
+                }
+                Predecessor::CrashedPrimary(ready) => previous == ready.replica.node.instance,
+                Predecessor::Interrupted(recovery) => {
+                    previous == recovery.observed.replica.node.instance
+                }
+            };
+            if !matches {
+                return Err(Failure::Admission("persisted predecessor mismatch"));
+            }
         }
         if records.len() > settings.max_entities {
             return Err(Failure::Capacity);
@@ -567,7 +618,7 @@ impl StandbyDiscovery {
             bytes = bytes
                 .checked_sub(overhead + record.value.len())
                 .ok_or(Failure::Capacity)?;
-            let (body, load) = fixup(record, &local, previous, &mut budget)?;
+            let (body, load) = fixup(record, &local, previous, &mut budget, expected.as_ref())?;
             let id = body.unit.id.guid.0;
             if !seen.insert(id) {
                 return Err(Failure::Admission("duplicate stored FT"));

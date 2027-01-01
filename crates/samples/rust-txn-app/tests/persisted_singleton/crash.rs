@@ -3,6 +3,10 @@ use fube_node::control::ingress::{Ingress, Placement};
 
 #[path = "activation.rs"]
 mod activation;
+#[path = "process.rs"]
+mod process;
+#[path = "rejoin.rs"]
+pub(super) mod rejoin;
 
 fn kill_host(node: &Node) {
     let pid = node.activation().process_status().unwrap().pid;
@@ -13,7 +17,7 @@ fn kill_host(node: &Node) {
         .success());
 }
 
-async fn retire(node: &mut Node, store: &Store) {
+pub(super) async fn retire(node: &mut Node, store: &Store) {
     let root = node.activation().root().unwrap().to_owned();
     assert!(!node.terminate().unwrap());
     drive_until(node, Node::quiescent).await;
@@ -25,13 +29,8 @@ async fn retire(node: &mut Node, store: &Store) {
     assert!(store.close().await.unwrap().is_clean());
 }
 
-#[tokio::test]
-async fn killed_primary_reopens_existing_data_only_after_fenced_handoff() {
-    let fixture = Fixture::new(1);
-    let db = fixture.0.join("ra.sqlite");
-    let work = fixture.0.join("data");
-    let package = fixture.0.join("pkg");
-    let mut binding = ra::RestartBinding {
+fn singleton_binding() -> ra::RestartBinding {
+    ra::RestartBinding {
         deployment: "local".into(),
         local: NodeInstance {
             id: [4; 16],
@@ -47,27 +46,42 @@ async fn killed_primary_reopens_existing_data_only_after_fenced_handoff() {
                 generation: 7,
             },
         },
-    };
-    let store = Arc::new(binding.create_new(&db, Default::default()).await.unwrap());
-    let mut options = Options::new(fixture.0.clone());
+    }
+}
+
+fn singleton_options(root: &std::path::Path) -> Options {
+    let mut options = Options::new(root.to_owned());
     options.profile = Profile::PersistedStatefulPrimaryLifecycle;
     options.node = Some(fube_hosting::local::NodeContext {
         id: "04".repeat(16),
-        instance: binding.local.instance,
+        instance: singleton_binding().local.instance,
         name: "node1".into(),
         ip: std::net::Ipv4Addr::LOCALHOST.into(),
     });
-    options.persisted_work_directory = Some(work.clone());
+    options.persisted_work_directory = Some(root.join("data"));
+    options
+}
+
+async fn start_singleton(
+    root: &std::path::Path,
+    partition: Uuid,
+) -> (Node, Arc<Store>, AddInstance) {
+    let binding = singleton_binding();
+    let store = Arc::new(
+        binding
+            .create_new(root.join("ra.sqlite"), Default::default())
+            .await
+            .unwrap(),
+    );
     let mut old = Node::new(
-        Activation::new(options).unwrap(),
+        Activation::new(singleton_options(root)).unwrap(),
         store.clone(),
         binding.initial_admission(),
         Default::default(),
     )
     .unwrap();
-    old.start(&package, "fabric:/Local", &[]).unwrap();
+    old.start(&root.join("pkg"), "fabric:/Local", &[]).unwrap();
     drive_until(&mut old, |n| n.package_registration().registered).await;
-    let partition = Uuid::new_v4();
     let body = primary(&old, partition, binding.local.clone());
     let id = body.unit.id.guid.0;
     old.open_stateful_primary(body.clone()).unwrap();
@@ -77,6 +91,18 @@ async fn killed_primary_reopens_existing_data_only_after_fenced_handoff() {
             .is_some_and(|s| s.phase == ra::Phase::Ready)
     })
     .await;
+    (old, store, body)
+}
+
+#[tokio::test]
+async fn killed_primary_reopens_existing_data_only_after_fenced_handoff() {
+    let fixture = Fixture::new(1);
+    let db = fixture.0.join("ra.sqlite");
+    let work = fixture.0.join("data");
+    let mut binding = singleton_binding();
+    let partition = Uuid::new_v4();
+    let (mut old, store, body) = start_singleton(&fixture.0, partition).await;
+    let id = body.unit.id.guid.0;
     let ready = old.snapshot(id).committed.unwrap();
     let endpoint = &ready.body.replica.service_endpoint;
     request(endpoint, "POST", "register").await;
@@ -121,7 +147,7 @@ async fn killed_primary_reopens_existing_data_only_after_fenced_handoff() {
         Err(ra::Failure::Admission("persisted predecessor mismatch"))
     ));
     binding.fm.generation.generation += 1;
-    let (mut startup, store) = old
+    let (startup, store) = old
         .prepare_persisted_restart(&binding, &db, 21, Default::default(), Default::default())
         .await
         .unwrap();
@@ -132,6 +158,30 @@ async fn killed_primary_reopens_existing_data_only_after_fenced_handoff() {
         body.service.version
     );
     assert!(old.activation().check_persisted_retirement().is_err());
+    verify_singleton_reopen(
+        &fixture,
+        binding,
+        startup,
+        store,
+        body,
+        commit,
+        &ready.runtime.as_ref().unwrap().host,
+    )
+    .await;
+}
+
+async fn verify_singleton_reopen(
+    fixture: &Fixture,
+    binding: ra::RestartBinding,
+    mut startup: fube_node::local::PersistedStartup,
+    store: Store,
+    body: AddInstance,
+    commit: i64,
+    old_host: &str,
+) {
+    let id = body.unit.id.guid.0;
+    let partition = Uuid::from_bytes_le(id);
+    let package = fixture.0.join("pkg");
     let header = GenerationHeader {
         number: binding.fm.generation.clone(),
         for_fm_replica: false,
@@ -167,8 +217,11 @@ async fn killed_primary_reopens_existing_data_only_after_fenced_handoff() {
     let opening = node.snapshot(id).committed.unwrap();
     assert_eq!(opening.phase, ra::Phase::Opening);
     assert!(opening.runtime.is_none() && opening.usage.is_none());
-    assert_eq!(opening.body.replica.node.instance, 21);
-    assert_eq!(opening.body.replica.instance, 51);
+    assert_eq!(
+        opening.body.replica.node.instance,
+        binding.local.instance + 1
+    );
+    assert_eq!(opening.body.replica.instance, body.replica.instance + 1);
     assert!(node.retry(body.unit.id.clone()).is_err());
     assert!(node.start(&package, "fabric:/Different", &[]).is_err());
     assert!(node.activation().process_status().is_none());
@@ -185,10 +238,7 @@ async fn killed_primary_reopens_existing_data_only_after_fenced_handoff() {
     })
     .await;
     let reopened = node.snapshot(id).committed.unwrap();
-    assert_ne!(
-        reopened.runtime.as_ref().unwrap().host,
-        ready.runtime.as_ref().unwrap().host
-    );
+    assert_ne!(reopened.runtime.as_ref().unwrap().host, old_host);
     assert_eq!(reopened.body.replica.state, NativeReplicaState::StandBy);
     assert!(reopened.body.replica.service_endpoint.is_empty());
     assert_eq!(reopened.body.unit, body.unit);
@@ -348,7 +398,7 @@ async fn standby(node: &mut Node, id: ra::EntityId, commit: i64) -> String {
     address
 }
 
-async fn upload_pair_inventory(
+async fn pair_inventory(
     node: &mut Node,
     id: ra::EntityId,
     header: &GenerationHeader,
@@ -365,6 +415,19 @@ async fn upload_pair_inventory(
     })
     .await;
     let inventory = node.take_lfum_inventory().unwrap().unwrap();
+    assert!(node
+        .complete_lfum_upload(inventory.upload, &fm, header)
+        .unwrap());
+    assert_eq!(inventory.units.0[0].unit.id.guid.0, id);
+    inventory
+}
+
+async fn upload_pair_inventory(
+    node: &mut Node,
+    id: ra::EntityId,
+    header: &GenerationHeader,
+) -> ra::LfumInventory {
+    let inventory = pair_inventory(node, id, header).await;
     let [unit] = inventory.units.0.as_slice() else {
         panic!("missing pair inventory")
     };
@@ -387,9 +450,6 @@ async fn upload_pair_inventory(
                 .contains(replica));
         }
     }
-    assert!(node
-        .complete_lfum_upload(inventory.upload, &fm, header)
-        .unwrap());
     inventory
 }
 

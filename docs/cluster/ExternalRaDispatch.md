@@ -1116,6 +1116,37 @@ also exercise reported loss, partial startup and link rebinding. This is
 not three independent logical Node processes, an FM process restart or
 Kubernetes qualification.
 
+## R12. Failed repair Idle retirement
+
+**Planned.** Extend the [R10d process cases](#r10d-qualify-physical-loss)
+for [RA retirement on Add](RustRaPort.md#r12-failed-repair-idle-retirement).
+Keep one FM generation and both survivors alive. Run each cut with B as
+the original Primary after Secondary loss and as the promoted Primary
+after Primary loss. Launch A.2 explicitly as an Idle in both histories.
+
+| A.2 process exit | Required removal behavior on B |
+|---|---|
+| Provider copy held after successful Open | Cancel the outstanding build without a success reply. Retry the same `RemoveReplica` to complete removal. |
+| Successful `AddReplicaReply` received but not applied by FM | Use the original InBuild descriptor. A late Add result cannot revive A.2. |
+| Ready Idle accepted by FM before admission | Use the accepted Ready descriptor and endpoint. Do not remove a voter. |
+
+1. Fence A.2's assignment against admission. If admission already won or
+   its outcome is uncertain, stop: a missing final reply does not restore
+   the two-voter view. Verify Node and application exit independently of
+   EOF, join the links and reject premature rebinding.
+2. Keep A.2 bound while the FM requests removal at E. Lose the successful
+   reply and replay the exact request. Require FM acceptance of B's matching
+   Dropped result before reassignment. Neither local completion nor a
+   successful rebind proves acceptance.
+3. Assign fresh A.3 separately and [replace the peer](#r10b-replace-the-fenced-peer)
+   on both survivors. Require one successful copy and one repair Idle for
+   E. Keep B and C at E until a separate FM `DoReconfiguration` admits
+   A.3 as Secondary at E+1. Verify one Secondary role transition, the
+   acknowledged data and a subsequent committed write.
+
+No new Node API, wire action, RAP operation or durable store is planned.
+FM loss, partitions and further replacement failures are outside this scope.
+
 ## Downstream integration: Kuberic
 
 For R9, migrate typed operations on configured links before opting fresh
@@ -1157,8 +1188,11 @@ outside Fube.
 
 Qualify delayed, duplicate and stale readiness signals and real pair loss
 on fresh disposable pairs in isolated KinD. Keep configured links as the
-default. Loss of a replacement before admission still requires a separate
-retirement and allocation decision.
+default. [youyuanwu/kuberic#244](https://github.com/youyuanwu/kuberic/pull/244)
+calls the [Fube R12](#r12-failed-repair-idle-retirement) scenario R11.
+Kuberic owns physical exit proof, serialization of retirement against
+admission, FM acceptance and a separate conditional allocation of A.3.
+Fube's RA change alone does not enable downstream recovery.
 
 ### Configured links
 

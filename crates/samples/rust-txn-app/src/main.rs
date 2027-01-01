@@ -121,6 +121,31 @@ impl IStatefulServiceReplica for Replica {
                 work_folder: self.work.clone(),
                 ..Default::default()
             };
+            let local_restart = self.persisted
+                && self.rpc.ip().is_loopback()
+                && std::env::args().nth(1).as_deref() == Some("--local-restart");
+            if local_restart
+                && mode == OpenMode::New
+                && std::env::args().nth(2).as_deref() == Some("--retain-prefix")
+            {
+                // Keep the initial Secondary's suffix entirely in the log for
+                // the fixture's offline cut, even as the Primary truncates.
+                upper.log.checkpoint_mb = 16;
+                upper.log.min_log_mb = 16;
+            }
+            let hold = self.work.join("hold-copy-apply");
+            let hold_lsn = if local_restart && mode == OpenMode::Existing && hold.is_file() {
+                Some(
+                    std::fs::read_to_string(hold)?
+                        .parse::<i64>()
+                        .map_err(|_| Error::InvalidInput("copy Apply LSN"))?,
+                )
+            } else {
+                None
+            };
+            if hold_lsn.is_some() {
+                upper.log.enable_secondary_commit_apply_acknowledgement = true;
+            }
             if self.persisted {
                 mode.validate()?;
                 upper.storage = RuntimeStorage::Ktl(mode);
@@ -140,7 +165,7 @@ impl IStatefulServiceReplica for Replica {
                 }
                 RuntimeStorage::Ktl(mode) => {
                     settings["storage"] = json!("ktl");
-                    Providers::Store(Arc::new(store::Factory::new(mode)))
+                    Providers::Store(Arc::new(store::Factory::new(mode, hold_lsn)))
                 }
             };
             let replicator = TransactionalReplicator::create(
@@ -160,9 +185,6 @@ impl IStatefulServiceReplica for Replica {
                 upper,
             )?;
             let control = replicator.into_service_replicator();
-            let local_restart = self.persisted
-                && self.rpc.ip().is_loopback()
-                && std::env::args().nth(1).as_deref() == Some("--local-restart");
             let route = Arc::new(Route {
                 native: self.native.clone(),
                 local_restart,

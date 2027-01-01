@@ -15,7 +15,10 @@ tokio.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+fubst.workspace = true
+fube-log.workspace = true
 fube-hosting.workspace = true
+fube-local-host.workspace = true
 fube-node.workspace = true
 fube-ra.workspace = true
 fube-ra-store.workspace = true

@@ -26,6 +26,7 @@ pub struct Factory {
 #[derive(Default)]
 struct Recovery {
     finished: bool,
+    hold_lsn: Option<i64>,
     rebuilds: usize,
     rebuilt: Rows,
     added: Rows,
@@ -71,12 +72,21 @@ impl IDictionaryChangeHandler<i32, Vec<u8>> for Changes {
         key: i32,
         bytes: Vec<u8>,
         version: i64,
-        _: bool,
+        primary: bool,
     ) -> ApiFuture<'a, ()> {
         Box::pin(async move {
-            let mut recovery = self.0.lock().unwrap();
-            if !recovery.finished {
-                record(&mut recovery.added, key, version, &bytes)?;
+            let hold = {
+                let mut recovery = self.0.lock().unwrap();
+                if !recovery.finished {
+                    record(&mut recovery.added, key, version, &bytes)?;
+                }
+                !primary && recovery.hold_lsn == Some(version)
+            };
+            if hold {
+                // The fixture kills this owner before the copied commit can ACK.
+                println!("LOCAL_TXN_APPLY_HELD {key} {version}");
+                tokio::time::sleep(TIMEOUT * 2).await;
+                return Err(Error::Timeout);
             }
             Ok(())
         })
@@ -124,11 +134,14 @@ impl IStateProvider2Factory for Factory {
 }
 
 impl Factory {
-    pub fn new(mode: OpenMode) -> Self {
+    pub fn new(mode: OpenMode, hold_lsn: Option<i64>) -> Self {
         Self {
             mode,
             id: OnceLock::new(),
-            changes: Arc::default(),
+            changes: Arc::new(Changes(Mutex::new(Recovery {
+                hold_lsn,
+                ..Default::default()
+            }))),
         }
     }
 

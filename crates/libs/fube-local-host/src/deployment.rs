@@ -36,13 +36,47 @@ pub struct PersistedWork {
     directory: fs::File,
 }
 
+/// An independent descriptor pinned while the original launcher holds the lock.
+pub struct WatchedWork(Option<PersistedWork>);
+
+impl WatchedWork {
+    pub fn observe(path: &Path, identity: (u64, u64)) -> Result<Self> {
+        let work = PersistedWork {
+            path: path.to_owned(),
+            directory: fs::File::open(path)?,
+        };
+        work.path()?;
+        require(work.identity()? == identity, "foreign persisted work")?;
+        match work.directory.try_lock() {
+            Err(fs::TryLockError::WouldBlock) => Ok(Self(Some(work))),
+            Err(fs::TryLockError::Error(error)) => Err(error.into()),
+            Ok(()) => Err(HostError("expected live persisted work owner".into())),
+        }
+    }
+
+    pub fn claim(&mut self) -> Result<PersistedWork> {
+        let work = self
+            .0
+            .as_ref()
+            .ok_or_else(|| HostError("work already claimed".into()))?;
+        work.directory.try_lock().map_err(std::io::Error::from)?;
+        work.path()?;
+        Ok(self.0.take().expect("checked above"))
+    }
+}
+
 impl PersistedWork {
-    pub fn path(&self) -> Result<&Path> {
+    pub fn identity(&self) -> Result<(u64, u64)> {
         use std::os::unix::fs::MetadataExt;
         let owned = self.directory.metadata()?;
+        Ok((owned.dev(), owned.ino()))
+    }
+
+    pub fn path(&self) -> Result<&Path> {
+        use std::os::unix::fs::MetadataExt;
         let current = self.path.symlink_metadata()?;
         require(
-            current.is_dir() && (current.dev(), current.ino()) == (owned.dev(), owned.ino()),
+            current.is_dir() && (current.dev(), current.ino()) == self.identity()?,
             "persisted work directory changed",
         )?;
         Ok(&self.path)

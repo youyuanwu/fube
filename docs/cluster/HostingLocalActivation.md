@@ -293,6 +293,48 @@ after cancellation). Only then call `into_node` and `start` with the same
 package. The package version stays fixed; the host, IPC session, registration
 and usage acquisition are new. Successful reopen grants no client access.
 
+### Persisted singleton Node loss
+
+For [R11a-b](RustRaPort.md#r11a-b-persisted-singleton-node-loss), the
+original supervisor must receive `Node::persisted_singleton_report` over
+its trusted launch channel **while the Node is alive**. Call
+`PersistedSingletonWatch::observe` with the original options, owned Node
+process status and FM binding. Check `ready()` against the intended
+placement. The watch pins the locked work directory by device and inode,
+and retains the exact package, version and two process group identities.
+A report file alone cannot reconstruct the watch after exit.
+
+After the surviving FM records NodeDown, call `prepare_after_node_down`
+with the original Node's cleanup receipt and current binding. Both groups
+must have no live members and the owned Node must be reaped. Hosting takes
+the exclusive lock on the pinned directory and rechecks its path before
+SQLite restart and again at launch. The watch transfers ownership once.
+Use the same `PersistedStartup` sequence as above. The supervisor remains
+responsible for the dead Node's temporary deployment; never remove the
+persisted work directory as part of that cleanup.
+
+### Interrupted persisted startup
+
+For [R11e](RustRaPort.md#r11e-interrupted-persisted-startup), retain the
+startup owner and the pinned directory until launch. If the FM retires an
+unlaunched attempt, drop the caller's `Store` handle **without closing**
+the store and consume `PersistedStartup::restart_before_launch` with a
+newer generation from the same FM. Use the returned startup and store.
+This requires exclusive ownership and an explicit Node context. A pair
+cannot skip an already committed replica increment.
+
+After `into_node` and `start`, obtain `Node::interrupted_singleton_report`
+before driving Existing Open or once StandBy is open. Create a new
+`PersistedNodeWatch` on the replacement's own launch channel. An Opening
+watch cannot authorize promotion. Before sending `DoReconfiguration`,
+use a StandBy watch and call `track_promotion` with the exact FM session
+and intent. This records evidence only; it does not send the command.
+
+On a second crash, retire that replacement's route, reap its process,
+verify both groups and call `prepare_after_node_down` on **its** watch
+with the newer FM generation. The original watch and old activation
+receipt are not transferable. Reopen and promote as a new lifetime.
+
 ### Persisted pair build
 
 `Profile::PersistedStatefulPair` requires explicit `HasPersistedState="true"`,
@@ -310,6 +352,49 @@ same owned runtime changes role to ActiveSecondary without another Open or
 copy. The fixture checks the replicated value through local diagnostics;
 the Secondary publishes no service endpoint and cannot accept writes.
 This profile does not enable live removal or automatic recovery.
+
+### Persisted Secondary Node loss
+
+For [R11c](RustRaPort.md#r11c-persisted-secondary-node-loss), use
+`Node::persisted_node_report` and `PersistedNodeWatch::observe` with
+the original `PersistedStatefulPair` options and explicit Node context.
+Only the admitted Ready Secondary is eligible. Keep the Primary alive
+and follow the [physical fencing and startup sequence](#persisted-singleton-node-loss)
+on the failed side. Do not attach a peer from disk.
+
+After Existing reopen, upload and acknowledge both LFUM inventories.
+Call `Node::bind_persisted_rejoin` on each side with the same fenced
+Secondary predecessor, the authenticated opposite Node and its inventory.
+Drive both owners and dispatch FM `AddReplica` for the returned Secondary,
+not a fresh Idle allocation. The Primary receives one configuration update
+to exclude the old incarnation and a separate refresh after activation.
+
+For [R11f](RustRaPort.md#r11f-interrupted-secondary-rejoin), capture a new
+`Node::interrupted_secondary_report` after Idle Open and before delivering
+Activate. Observe it with the replacement's actual process, Node context
+and FM generation. On another loss, repeat physical fencing with that
+watch and a strictly newer generation. An earlier watch or a changed
+on-disk role cannot stand in for this evidence. Reconcile the new StandBy
+against the same Primary's old InBuild member. The first FM `AddReplica`
+retires the previous Idle session; retry that exact Add after successful
+RAP removal to start the replacement. Do not remove the configured voter.
+
+### Persisted Primary Node loss
+
+For [R11d](RustRaPort.md#r11d-persisted-primary-node-loss), capture the
+same live watch on the admitted Primary. After FM records NodeDown and
+the supervisor reaps the Node, call `bind_persisted_primary_loss` on
+the surviving Secondary with that watch, process status and current
+binding. Hosting verifies both process groups have stopped without
+claiming the old work directory. Binding retires the peer but does not
+start promotion. Drive the exact FM reconfiguration to completion.
+
+Use `prepare_after_node_down` separately for the former Primary. It must
+still claim the pinned work directory and match the complete SQLite
+record before NodeUp. Reopen as StandBy, reconcile both acknowledged
+inventories with `bind_persisted_return` on each side, then build and
+admit the Idle under explicit FM control. Unlike R11c, the returning
+replica no longer belongs to the current configuration.
 
 ### Persisted pair host replacement
 

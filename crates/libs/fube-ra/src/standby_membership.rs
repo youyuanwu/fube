@@ -21,7 +21,38 @@ impl Membership {
         let remote = &self.remote;
         let unit = &body.unit;
         let stable = unit.previous == Epoch::default();
+        // The former Primary remains Down in PC until End, not Dropped.
+        let failing_over = !stable
+            && recovery_round(unit.previous, unit.current) == 1
+            && local.previous_role == Secondary
+            && local.current_role == Primary
+            && matches!(local.state, Ready | StandBy)
+            && remote.previous_role == Primary
+            && remote.current_role == NativeReplicaRole::None
+            && !remote.up
+            && remote.state == Ready
+            && self.intermediate == Epoch::default()
+            && (self.history.epoch == unit.current
+                || !unit.previous.older_than(self.history.epoch));
+        // Outside a reconfiguration the returning voter opens S/I with
+        // PC == CC. The surviving Primary still has no PC.
+        let reopening = unit.previous == unit.current
+            && !stable
+            && local.previous_role == Secondary
+            && local.current_role == Idle
+            && matches!(local.state, InBuild | StandBy)
+            && remote.current_role == Primary
+            && remote.previous_role == Primary
+            && remote.state == Ready
+            && self.intermediate == Epoch::default();
+        let refreshing = stable
+            && local.current_role == Primary
+            && matches!(local.state, Ready | StandBy)
+            && remote.current_role == Secondary
+            && remote.state == InBuild;
         let recovery = !stable
+            && !reopening
+            && !failing_over
             && matches!(
                 (local.previous_role, remote.previous_role),
                 (Primary, Secondary) | (Secondary, Primary)
@@ -44,7 +75,9 @@ impl Membership {
                 return Err(Failure::Admission("invalid unconfirmed peer history"));
             }
         }
-        let roles = if recovery {
+        let roles = if reopening || failing_over {
+            true
+        } else if recovery {
             let intermediate = self.intermediate == unit.current;
             let promoted = self.history.epoch == unit.current;
             // A local restart replaces any of these states with StandBy,
@@ -116,7 +149,10 @@ impl Membership {
             }
         };
         if !roles
-            || (!recovery && (!matches!(local.state, StandBy | Ready) || remote.state != Ready))
+            || (!recovery
+                && !reopening
+                && !refreshing
+                && (!matches!(local.state, StandBy | Ready) || remote.state != Ready))
             || unit.target != 2
             || unit.minimum != 1
             || body.service.target != 2
@@ -126,7 +162,7 @@ impl Membership {
             || remote.id < 0
             || remote.id == local.id
             || remote.instance < 0
-            || !remote.up
+            || (!remote.up && !failing_over)
             || [local, remote]
                 .iter()
                 .any(|r| r.current_role != Primary && !r.service_endpoint.is_empty())

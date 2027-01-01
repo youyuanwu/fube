@@ -9,8 +9,12 @@ use StandbyPrimaryAction as Action;
 mod live_activation;
 #[path = "live_rebuild.rs"]
 mod live_rebuild;
+#[path = "live_rejoin.rs"]
+mod live_rejoin;
+use live_rejoin::Rejoin;
 
 pub(in crate::entity) struct PairBinding {
+    pub(super) rejoin: bool,
     pub(super) local_instance: i64,
     pub(super) peer: Replica,
     pub(super) generation: GenerationNumber,
@@ -35,6 +39,7 @@ pub(in crate::entity) struct PairRecovery {
 
 #[derive(Debug, Clone, PartialEq)]
 enum Round {
+    Rejoin(Box<Rejoin>),
     Selecting(Box<DoReconfiguration>, NativeReplicaRole, Stage),
     Candidate(Box<DoReconfiguration>, Stage),
     Destination(Option<Box<GetLsnReply>>, LiveHistory),
@@ -89,6 +94,9 @@ impl PairBinding {
         state: &EntityState,
         request: &DoReconfiguration,
     ) -> Result<(AddInstance, Membership, NativeReplicaRole)> {
+        if self.rejoin {
+            return Err(Failure::Admission("Secondary rejoin requires AddReplica"));
+        }
         let echo = match state.pair_recovery.as_ref().map(|r| &r.work) {
             None if self.candidate => None,
             Some(Round::Destination(Some(answer), history))
@@ -116,6 +124,9 @@ impl PairBinding {
         state: &EntityState,
         request: &GetLsn,
     ) -> Result<Option<(AddInstance, Membership)>> {
+        if self.rejoin {
+            return Err(Failure::Admission("not a recovery election"));
+        }
         match state.pair_recovery.as_ref().map(|r| &r.work) {
             None if !self.candidate => {}
             Some(Round::Candidate(_, Stage::Redirect { .. })) => {}
@@ -193,8 +204,14 @@ impl EntityState {
         // fresh reports together can establish the next candidate and PC.
         let member = storage_load::live_membership(self).ok()?;
         member.validate(&self.body).ok()?;
+        if !member.remote.up {
+            return None;
+        }
         if self.body.unit.previous == Epoch::default() {
-            return Some(member);
+            return (member.remote.state == NativeReplicaState::Ready).then_some(member);
+        }
+        if self.body.unit.previous == self.body.unit.current {
+            return None;
         }
         if member.remote.previous_role == NativeReplicaRole::Idle {
             // Interrupted admission is recoverable only with the candidate's
@@ -228,6 +245,9 @@ impl EntityState {
         let member = storage_load::live_membership(self).ok()?;
         let config = self.configuration.as_ref()?;
         let effect = match &round.work {
+            Round::Rejoin(rejoin) => {
+                return Some(self.rejoin_effects(rejoin, &member, registration))
+            }
             Round::Destination(None, _) | Round::Selecting(_, _, Stage::Status) => {
                 Effect::QueryReplicaStatus {
                     body: self.body.clone(),
@@ -295,6 +315,7 @@ impl EntityState {
 
     pub fn pair_recovery_stage(&self) -> Option<PairRecoveryStage> {
         match &self.pair_recovery.as_ref()?.work {
+            Round::Rejoin(rejoin) => rejoin.stage(),
             Round::Destination(None, _) | Round::Selecting(_, _, Stage::Status) => {
                 Some(PairRecoveryStage::Status)
             }
@@ -331,6 +352,7 @@ impl EntityState {
     ) -> Result<Transition> {
         member.validate(&body)?;
         let mut state = self.clone();
+        state.reconfiguration = None;
         state.body = Arc::new(body);
         state.install_pair_membership(member);
         state.pair_recovery = Some(Box::new(PairRecovery {
@@ -350,24 +372,26 @@ impl EntityState {
         view: &View,
     ) -> Option<Result<Transition>> {
         let binding = view.recovery_peer.as_ref()?;
-        if !matches!(
-            work.kind,
-            Kind::DoReconfiguration { .. }
-                | Kind::GetLsn { .. }
-                | Kind::GetLsnReply { .. }
-                | Kind::CreateReplica { .. }
-                | Kind::CreateReplicaReply { .. }
-                | Kind::Complete
-                | Kind::CompleteBuild
-                | Kind::Deactivate { .. }
-                | Kind::DeactivateReply { .. }
-                | Kind::Activate { .. }
-                | Kind::ActivateReply { .. }
-                | Kind::CompleteStandbyStatus
-                | Kind::CompleteConfiguration(_)
-                | Kind::RetryConfiguration
-                | Kind::ProxyEndpoint
-        ) {
+        if !(binding.rejoin && matches!(work.kind, Kind::AddReplica { .. } | Kind::CompleteRemoval))
+            && !matches!(
+                work.kind,
+                Kind::DoReconfiguration { .. }
+                    | Kind::GetLsn { .. }
+                    | Kind::GetLsnReply { .. }
+                    | Kind::CreateReplica { .. }
+                    | Kind::CreateReplicaReply { .. }
+                    | Kind::Complete
+                    | Kind::CompleteBuild
+                    | Kind::Deactivate { .. }
+                    | Kind::DeactivateReply { .. }
+                    | Kind::Activate { .. }
+                    | Kind::ActivateReply { .. }
+                    | Kind::CompleteStandbyStatus
+                    | Kind::CompleteConfiguration(_)
+                    | Kind::RetryConfiguration
+                    | Kind::ProxyEndpoint
+            )
+        {
             return None;
         }
         if !binding.active(self, &admission.generation)
@@ -377,6 +401,9 @@ impl EntityState {
             || admission.fabric_upgrading
         {
             return Some(Ok(Transition::ignored(Disposition::IgnoredNotReady)));
+        }
+        if binding.rejoin {
+            return Some(self.rejoin_step(work, admission, binding));
         }
         Some(self.pair_step(work, admission, binding))
     }

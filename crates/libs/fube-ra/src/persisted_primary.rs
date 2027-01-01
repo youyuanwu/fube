@@ -81,6 +81,10 @@ impl EntityState {
                 && c.replicas.0.len() == 2
                 && c.replicas.0.iter().all(|r| {
                     r.current_role.is_active()
+                        || (self.persisted_failover_pending()
+                            && r.previous_role == NativeReplicaRole::Primary
+                            && r.current_role == NativeReplicaRole::None
+                            && !r.up)
                         || (r.node == self.body.replica.node
                             && c.unit.previous != Epoch::default()
                             && r.previous_role.is_active()
@@ -124,13 +128,17 @@ impl EntityState {
     }
 }
 
-fn commit(mut state: EntityState) -> Transition {
+pub(super) fn commit(mut state: EntityState) -> Transition {
     let mut configuration = Configuration {
         unit: state.body.unit.clone(),
         service: state.body.service.clone(),
         ..Default::default()
     };
     configuration.replicas.0.push(state.body.replica.clone());
+    if state.persisted_failover_pending() {
+        let request = &state.reconfiguration.as_ref().unwrap().request;
+        configuration.replicas.0.push(request.replicas.0[1].clone());
+    }
     state.configuration = Some(configuration);
     let effects = reconfiguration::pending_effects(&state);
     lifecycle::changed(state, effects, true)
@@ -282,10 +290,19 @@ pub(super) fn transition(
     {
         return stale();
     }
-    let exact = reply.replicas.0.as_slice() == std::slice::from_ref(local);
+    let failover = current.persisted_failover_pending();
+    let exact = current
+        .configuration
+        .as_ref()
+        .is_some_and(|c| c.replicas == reply.replicas);
     let next = match (&work.kind, active.stage) {
+        (Kind::CompleteStatus, Status)
+            if failover && reply.flags.is_empty() && reply.replicas.0.is_empty() =>
+        {
+            Catchup
+        }
         (Kind::CompleteStandbyStatus, Status)
-            if reply.flags.is_empty() && reply.replicas.0.is_empty() =>
+            if !failover && reply.flags.is_empty() && reply.replicas.0.is_empty() =>
         {
             Catchup
         }
@@ -308,7 +325,20 @@ pub(super) fn transition(
         return Ok(lifecycle::changed(state, vec![], false));
     }
     config.stage = next;
+    if failover
+        && next == Catchup
+        && state
+            .primary_deactivation
+            .is_none_or(|(_, floor)| r.last_lsn < floor)
+    {
+        return Err(Failure::Admission(
+            "persisted survivor is below the catch-up floor",
+        ));
+    }
     apply_result(Arc::make_mut(&mut state.body), r, next)?;
+    if failover && next == Catchup {
+        Arc::make_mut(&mut state.body).replica.state = NativeReplicaState::Ready;
+    }
     if next == End {
         state.primary_deactivation = Some((body.unit.current, r.last_lsn));
     }

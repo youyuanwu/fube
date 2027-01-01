@@ -36,7 +36,11 @@ mod rap_intake;
 mod restart;
 use rap_client::RapClient;
 use rap_intake::Incoming;
-pub use restart::{PersistedStartup, VolatileStartup, VolatileStartup as StatelessStartup};
+pub use restart::{
+    PersistedNodeReport, PersistedNodeReport as PersistedSingletonReport, PersistedNodeWatch,
+    PersistedNodeWatch as PersistedSingletonWatch, PersistedStartup, VolatileStartup,
+    VolatileStartup as StatelessStartup,
+};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Error {
@@ -1188,8 +1192,20 @@ impl Node {
     ) -> Result<u64> {
         let base = &body.replica.0;
         if self.activation.is_persisted_successor() {
+            if self.live.load(Ordering::SeqCst)
+                && self.ra.consumer_lifetime().is_accepting()
+                && self.ra.accepts_return_create(&body, source)
+                && !generation.for_fm_replica
+                && generation.number == self.generation_state().receive
+            {
+                return self.enqueue(Work::PeerCreate(
+                    Arc::new(body),
+                    source.clone(),
+                    generation.clone(),
+                ));
+            }
             let state = self.recovery_peer_state(&base.unit.id, source, generation)?;
-            if !state.accepts_recovery_create(&body) {
+            if !state.accepts_recovery_create(&body) && !self.ra.accepts_rejoin_create(&body) {
                 return Err(Error::Unsupported);
             }
             return self.enqueue(Work::PeerCreate(
@@ -1353,6 +1369,7 @@ impl Node {
                     .committed
                     .is_some_and(|s| {
                         s.persisted_build_primary()
+                            || s.rejoining_secondary()
                             || s.fm_primary
                                 && s.body.replica.current_role == NativeReplicaRole::Primary
                                 && ra::completed_primary_change(&s)
@@ -1957,7 +1974,9 @@ impl Node {
                 || generation.number != self.ra.generation_state().receive
                 || snapshot.fenced
                 || snapshot.committed.is_none_or(|s| {
-                    !s.accepts_persisted_promotion(&body) && !self.ra.accepts_pair_recovery(&body)
+                    !s.accepts_persisted_promotion(&body)
+                        && !self.ra.accepts_pair_recovery(&body)
+                        && !self.ra.accepts_persisted_failover(&body)
                 })
                 || to_vec(&body).map_err(|_| Error::Protocol)?.len() > ADD_BODY
             {
@@ -2019,7 +2038,12 @@ impl Node {
         source: &NodeInstance,
         generation: &GenerationHeader,
     ) -> Result<u64> {
-        if self.activation.is_persisted_successor() {
+        if self.activation.is_persisted_successor()
+            && !self
+                .snapshot(body.configuration.unit.id.guid.0)
+                .committed
+                .is_some_and(|s| s.peer_creation.is_some())
+        {
             let state =
                 self.recovery_peer_state(&body.configuration.unit.id, source, generation)?;
             if !state.accepts_recovery_activation(&body)
@@ -2033,6 +2057,7 @@ impl Node {
             if generation.for_fm_replica
                 || generation.number != self.generation_state().receive
                 || !self.ra.is_peer(source)
+                || !self.ra.accepts_return_activation(&body)
                 || snapshot.fenced
                 || snapshot.committed.is_none_or(|s| {
                     s.peer_creation
@@ -2241,10 +2266,11 @@ impl Node {
             if !self.live.load(Ordering::SeqCst)
                 || snapshot.fenced
                 || !self.ra.is_peer(&body.replica.node)
+                || !self.ra.accepts_return_target(body)
                 || generation.number != self.generation_state().receive
-                || snapshot
-                    .committed
-                    .is_none_or(|s| !s.accepts_persisted_build(body))
+                || snapshot.committed.is_none_or(|s| {
+                    !s.accepts_persisted_build(body) && !self.ra.accepts_secondary_rejoin(body)
+                })
                 || to_vec(body).map_err(|_| Error::Protocol)?.len() > ADD_BODY
             {
                 return Err(Error::Unsupported);

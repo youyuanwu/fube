@@ -1,6 +1,150 @@
 use super::*;
 use crate::control::wire::Targets;
 use fube_ra_store::Store;
+use fubst::serde::Trailing;
+use h::local::{Options, PersistedHostReport, PersistedHostWatch, ProcessStatus};
+
+/// Private supervisor-channel evidence from a live persisted Node.
+#[derive(Serialize, Deserialize)]
+pub struct PersistedNodeReport {
+    inventory: Vec<u8>,
+    host: PersistedHostReport,
+}
+
+#[derive(Serialize, Deserialize)]
+struct NodeInventory {
+    ready: AddInstance,
+    fm: NodeInstance,
+    generation: GenerationNumber,
+    peer: Trailing<ra::PersistedPeer>,
+}
+
+pub struct PersistedNodeWatch {
+    ready: AddInstance,
+    promotion: Option<Box<DoReconfiguration>>,
+    peer: Option<ra::PersistedPeer>,
+    binding: ra::RestartBinding,
+    host: PersistedHostWatch,
+}
+
+impl PersistedNodeWatch {
+    /// Capture before loss on the original launch session. The supervisor
+    /// supplies its own placement and checks the child's published membership.
+    pub fn observe(
+        options: Options,
+        process: ProcessStatus,
+        binding: ra::RestartBinding,
+        report: PersistedNodeReport,
+    ) -> Result<Self> {
+        let inventory: NodeInventory = decode(&report.inventory)?;
+        let supported = match options.profile {
+            h::local::Profile::PersistedStatefulPrimaryLifecycle => {
+                inventory.peer.0.is_none()
+                    && (ra::ready_persisted_singleton(&inventory.ready)
+                        || ra::reopening_singleton(&inventory.ready))
+            }
+            h::local::Profile::PersistedStatefulPair => {
+                inventory.peer.0.is_some()
+                    && (ra::ready_persisted_pair(&inventory.ready)
+                        || ra::interrupted_secondary(&inventory.ready))
+            }
+            _ => false,
+        };
+        let local = &binding.local;
+        let high = u64::from_le_bytes(local.id[..8].try_into().unwrap());
+        let low = u64::from_le_bytes(local.id[8..].try_into().unwrap());
+        if options.node.as_ref().is_none_or(|context| {
+            context.instance != local.instance || context.id != format!("{high:016x}{low:016x}")
+        }) || !supported
+            || inventory.ready.replica.node != *local
+            || inventory.fm != binding.fm.source
+            || inventory.generation != binding.fm.generation
+        {
+            return Err(Error::Unsupported);
+        }
+        Ok(Self {
+            ready: inventory.ready,
+            promotion: None,
+            peer: inventory.peer.0,
+            binding,
+            host: PersistedHostWatch::observe(options, process, report.host)?,
+        })
+    }
+
+    /// The original Ready, reopening StandBy or rejoining Idle observation.
+    /// This description is never access proof.
+    pub fn ready(&self) -> &AddInstance {
+        &self.ready
+    }
+
+    /// Retain the exact FM intent before dispatch. This never sends the
+    /// command or authorizes a retry on the successor.
+    pub fn track_promotion(
+        &mut self,
+        fm: &ra::FmSession,
+        request: &DoReconfiguration,
+    ) -> Result<()> {
+        if *fm != self.binding.fm || self.promotion.as_deref().is_some_and(|old| old != request) {
+            return Err(Error::Unsupported);
+        }
+        ra::validate_reopen_promotion(&self.ready, request)?;
+        self.promotion = Some(Box::new(request.clone()));
+        Ok(())
+    }
+
+    fn check_down(&self, down: &ra::RestartBinding) -> Result<()> {
+        if down.local != self.binding.local
+            || down.deployment != self.binding.deployment
+            || down.fm.source != self.binding.fm.source
+            || down.fm.generation.older_than(&self.binding.fm.generation)
+            || ((ra::reopening_singleton(&self.ready) || ra::interrupted_secondary(&self.ready))
+                && down.fm.generation == self.binding.fm.generation)
+        {
+            return Err(Error::Unsupported);
+        }
+        Ok(())
+    }
+
+    /// The surviving FM must have retired this exact Node and its route.
+    /// A reaped Node alone is insufficient: fence the app and storage too.
+    pub async fn prepare_after_node_down(
+        &mut self,
+        process: ProcessStatus,
+        down: &ra::RestartBinding,
+        path: &Path,
+        now_ticks: u64,
+        description: NodeDescription,
+        mut settings: ra::Settings,
+    ) -> Result<(PersistedStartup, Store)> {
+        self.check_down(down)?;
+        self.host.fence(process)?;
+        let (store, reopen) = if let Some(peer) = &self.peer {
+            Node::limit_settings(&mut settings, h::local::Profile::PersistedStatefulPair);
+            down.open_crashed_member(path, &self.ready, peer, now_ticks, description, settings)
+                .await?
+        } else {
+            Node::limit_settings(
+                &mut settings,
+                h::local::Profile::PersistedStatefulPrimaryLifecycle,
+            );
+            if ra::reopening_singleton(&self.ready) {
+                down.open_interrupted_singleton(
+                    path,
+                    &self.ready,
+                    self.promotion.as_deref(),
+                    now_ticks,
+                    description,
+                    settings,
+                )
+                .await?
+            } else {
+                down.open_crashed_singleton(path, &self.ready, now_ticks, description, settings)
+                    .await?
+            }
+        };
+        PersistedStartup::attach(store, reopen, |instance| self.host.take_successor(instance)).await
+    }
+}
 
 /// A fenced app-host handoff. Neither the original launch nor a directory
 /// supplied through fresh Options can be used to start the replacement.
@@ -10,6 +154,142 @@ pub struct PersistedStartup {
 }
 
 impl Node {
+    /// Retire the exact dead peer. The surviving FM still has to supply
+    /// DoReconfiguration; this call grants neither a role nor a vote.
+    pub fn bind_persisted_primary_loss(
+        &mut self,
+        watch: &PersistedNodeWatch,
+        process: ProcessStatus,
+        down: &ra::RestartBinding,
+    ) -> Result<()> {
+        self.check_pair_owner()?;
+        watch.check_down(down)?;
+        watch.host.verify_exit(process)?;
+        let peer = watch.peer.as_ref().ok_or(Error::Unsupported)?;
+        self.ra
+            .bind_persisted_primary_loss(&watch.ready, peer, &down.fm)?;
+        Ok(())
+    }
+
+    pub fn bind_persisted_return(
+        &mut self,
+        source: &NodeInstance,
+        inventory: &ra::LfumInventory,
+    ) -> Result<()> {
+        self.check_pair_owner()?;
+        self.ra.bind_persisted_return(source, inventory)?;
+        Ok(())
+    }
+
+    /// Bind only after fencing the old Secondary. Neither inventory nor
+    /// binding starts a Build; the surviving FM must send AddReplica.
+    pub fn bind_persisted_rejoin(
+        &mut self,
+        previous: &NodeInstance,
+        source: &NodeInstance,
+        inventory: &ra::LfumInventory,
+    ) -> Result<()> {
+        self.check_pair_owner()?;
+        self.ra.bind_persisted_rejoin(previous, source, inventory)?;
+        Ok(())
+    }
+
+    fn check_pair_owner(&mut self) -> Result<()> {
+        if !self.persisted_pair()
+            || self.failure_fenced
+            || !self.live.load(Ordering::SeqCst)
+            || !self.execution_quiescent()
+            || self.last_error.is_some()
+            || !self.activation.poll_registration()?
+        {
+            return Err(Error::Busy);
+        }
+        Ok(())
+    }
+
+    pub fn persisted_singleton_report(&self) -> Result<PersistedNodeReport> {
+        if self.persisted_pair() {
+            return Err(Error::Unsupported);
+        }
+        self.persisted_node_report()
+    }
+
+    pub fn persisted_node_report(&self) -> Result<PersistedNodeReport> {
+        self.report_persisted(false)
+    }
+
+    /// Observe an already launched replacement before Existing Open or
+    /// on StandBy. Promotion must not yet have been dispatched.
+    pub fn interrupted_singleton_report(&self) -> Result<PersistedNodeReport> {
+        if self.persisted_pair() {
+            return Err(Error::Unsupported);
+        }
+        self.report_persisted(true)
+    }
+
+    /// Pin an opened S/I owner before dispatching Activate. A changed
+    /// membership on disk invalidates this observation.
+    pub fn interrupted_secondary_report(&self) -> Result<PersistedNodeReport> {
+        if !self.persisted_pair() {
+            return Err(Error::Unsupported);
+        }
+        self.report_persisted(true)
+    }
+
+    fn report_persisted(&self, reopening: bool) -> Result<PersistedNodeReport> {
+        let selected = self.selected.as_ref().ok_or(Error::Unsupported)?;
+        let snapshot = self.snapshot(selected.unit.id.guid.0);
+        let state = snapshot.committed.ok_or(Error::Busy)?;
+        if self.failure_fenced || snapshot.fenced {
+            return Err(Error::Busy);
+        }
+        let live =
+            state.phase == ra::Phase::Ready && state.runtime.is_some() && state.usage.is_some();
+        let host = if reopening && self.persisted_pair() {
+            if !live || !self.activation.is_persisted_successor() {
+                return Err(Error::Busy);
+            }
+            self.activation.persisted_host_report()?
+        } else if reopening {
+            if !ra::reopening_singleton(&state.body)
+                || state.reconfiguration.is_some()
+                || !(live || state.phase == ra::Phase::Opening)
+            {
+                return Err(Error::Busy);
+            }
+            self.activation.reopening_host_report()?
+        } else {
+            if !live
+                || !(ra::ready_persisted_singleton(&state.body)
+                    || (ra::ready_persisted_pair(&state.body)
+                        && state.persisted_membership().is_some()))
+            {
+                return Err(Error::Busy);
+            }
+            self.activation.persisted_host_report()?
+        };
+        let inventory = NodeInventory {
+            ready: (*state.body).clone(),
+            fm: self.fm_session().source,
+            generation: self.generation_state().receive,
+            peer: Trailing(
+                self.persisted_pair()
+                    .then(|| {
+                        if reopening {
+                            state.interrupted_secondary_peer()
+                        } else {
+                            state.persisted_pair_peer()
+                        }
+                    })
+                    .transpose()?,
+            ),
+        };
+        Ok(PersistedNodeReport {
+            inventory: to_vec(&inventory).map_err(|_| Error::Protocol)?,
+            host,
+        })
+    }
+
     /// The caller authenticates the peer and its fresh inventory independently.
     /// Binding does not promote, rebuild, or change the persisted CC.
     pub fn bind_persisted_recovery_peer(
@@ -72,21 +352,48 @@ impl Node {
         let (store, reopen) = binding
             .open_persisted_replica(path, &down, now_ticks, description, settings)
             .await?;
-        let activation = match self
-            .activation
-            .take_persisted_successor(reopen.local_node().instance)
-        {
+        PersistedStartup::attach(store, reopen, |instance| {
+            self.activation.take_persisted_successor(instance)
+        })
+        .await
+    }
+}
+
+impl PersistedStartup {
+    /// Consume an unlaunched attempt. Drop the returned Store handle (do
+    /// not close it) first. A pair cannot skip a committed replica instance.
+    pub async fn restart_before_launch(
+        self,
+        fm: ra::FmSession,
+        now_ticks: u64,
+        description: NodeDescription,
+    ) -> Result<(Self, Store)> {
+        self.activation.check_before_launch()?;
+        let (store, reopen) = self
+            .reopen
+            .restart_before_launch(fm, now_ticks, description)
+            .await?;
+        Self::attach(store, reopen, |instance| {
+            self.activation.advance_before_launch(instance)
+        })
+        .await
+    }
+
+    async fn attach(
+        store: Store,
+        reopen: ra::PersistedReopen,
+        successor: impl FnOnce(u64) -> std::result::Result<Activation, h::local::LocalError>,
+    ) -> Result<(Self, Store)> {
+        let activation = match successor(reopen.local_node().instance) {
             Ok(activation) => activation,
             Err(error) => {
                 store.close().await.map_err(ra::Failure::Store)?;
                 return Err(error.into());
             }
         };
-        Ok((PersistedStartup { reopen, activation }, store))
+        Ok((Self { reopen, activation }, store))
     }
-}
 
-impl PersistedStartup {
     pub fn local_node(&self) -> &NodeInstance {
         self.reopen.local_node()
     }
