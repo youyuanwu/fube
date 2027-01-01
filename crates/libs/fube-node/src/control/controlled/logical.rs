@@ -47,6 +47,8 @@ pub struct LogicalNode {
     active_generation: GenerationNumber,
     recovery_peers: Vec<(BindingId, bool)>,
     replay: Option<replay::Replay>,
+    // A submitted removal may commit after its FM route has been revoked.
+    pending_drop: Option<(ActionId, u64)>,
     interrupted_removal: Option<replay::InterruptedRemoval>,
 }
 
@@ -63,6 +65,7 @@ impl LogicalNode {
                 active_generation: inner.fm_session().generation,
                 recovery_peers: vec![],
                 replay: None,
+                pending_drop: None,
                 interrupted_removal: None,
                 inner,
                 phase: RoutePhase::Active,
@@ -391,6 +394,14 @@ impl LogicalNode {
     pub fn drive(&mut self, now: Instant) -> Result<()> {
         self.inner.drive()?;
         self.inner.collect(now)?;
+        if let Some((held, command)) = self.pending_drop {
+            if self.inner.node.execution_quiescent() {
+                self.inner
+                    .core
+                    .retire_removed_add(&self.inner.node, held, command)?;
+                self.pending_drop = None;
+            }
+        }
         if let Err(error) = self.check_route() {
             return self.fence_error(error);
         }

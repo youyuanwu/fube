@@ -6,8 +6,10 @@ The contract follows the [Fube RA port design](RustRaPort.md#native-reliability-
 and [native message catalog](NativeRaProtocol.md). The Rust sketches
 describe the target API, not a complete available implementation.
 [R9 logical FM transport](#r9-logical-fm-transport) is opt-in through
-`LogicalNode`. Only an explicit exact retry can supersede a qualified
-unsent build, repair Idle removal or final configuration result. [R10](#r10-replay-after-peer-exit)
+`LogicalNode`. An explicit exact retry can supersede a qualified
+unsent build, repair Idle removal or final configuration result. For a
+fenced repair Idle, [R24](#r24-fm-removal-instead-of-add-replay) instead
+retires the obsolete Add on committed removal intent. [R10](#r10-replay-after-peer-exit)
 adds a bounded exception for one fenced peer after volatile 3/2 failover
 or removal.
 
@@ -896,7 +898,7 @@ Discovery and the `FmAuthority` grant remain host responsibilities.
 | Connecting | After confirmed closure, dial the authorized candidate. Recheck the grant after waits. Reject late completions, frames and revocations for another lifetime, even at the same address. |
 | Negotiating | A proposal does not switch authority. Defer an update during unresolved local execution. An accepted update changes receive authority without draining held logical results. |
 | Uploading | Require the matching LFUM exchange, not just equal generations or a cleared flag. After loss only the same exact session can retry an outstanding frozen inventory. |
-| Reconciling | No ordinary control or sends to FM. After the host probe, `authorize_replay(binding, action)` permits one matching retry. |
+| Reconciling | No ordinary control or sends to FM. After the host probe, permit one matching retry or the [R24](#r24-fm-removal-instead-of-add-replay) removal for a fenced repair Idle. |
 | Active | Enable ordinary control only for the revalidated binding. The FM still decides whether to accept a result. |
 
 Loss at any stage fences that binding without rolling back an accepted
@@ -1360,26 +1362,14 @@ As in [R20](#r20-fm-takeover-before-the-first-repair-idle-removal), A.2
 exits before admission or cancellation. This time B still holds the sole
 successful `AddReplicaReply`. After verified Node and application exit,
 retain the closed binding and reconcile the Ready Idle separately from
-the two voters. Neither activation nor `RemoveReplica` can retire the Add.
+the two voters. The [Node](../../crates/libs/fube-node/src/control/controlled/logical/replay/evidence.rs)
+checks the original FM request, successful RAP build and exact Ready
+descriptor. Excluding only that descriptor must recover the completed
+two-voter configuration from the earlier loss of A.1.
 
-1. Call `authorize_replay_after_peer_exit` with the held action and A.2's
-   exact placement and binding. The [Node](../../crates/libs/fube-node/src/control/controlled/logical/replay/evidence.rs)
-   checks the original FM request, successful RAP build and exact Ready
-   descriptor. Excluding only that descriptor must recover the completed
-   two-voter configuration from the earlier loss of A.1.
-2. Replay the original InBuild `AddReplica` under the successor generation.
-   This is a request for the cached result, not an ordinary build retry:
-   NodeDown still blocks `idle_retry`. Activate only after the applied
-   retry produces an identical reply on a fresh ticket. Send only that
-   new action. No new peer Open or RAP build is needed.
-3. The FM cannot accept the reply for the fenced destination. Explicitly
-   cancel and remove A.2 using the original InBuild descriptor. Require
-   the matching Dropped result before reassignment.
-
-The [process cases](../../crates/tools/fube-cluster/src/node/report_tests/controlled/logical/process/retirement/takeover.rs)
-first try a premature removal, then recover the preserved action on a
-fresh route under both Primary histories. This does not cover unfinished
-copy or multiple held Add replies.
+[R24](#r24-fm-removal-instead-of-add-replay) supersedes the original R21
+Add retry. A down destination is no longer eligible for `AddReplica`.
+The [live-copy replay](#r9e-completed-copy-with-an-unsent-result) is unchanged.
 
 ## R22. FM takeover during unfinished repair copy
 
@@ -1431,6 +1421,33 @@ The [process cases](../../crates/tools/fube-cluster/src/node/report_tests/contro
 start with R22, lose the next FM after cancellation and another after a
 failed removal, then finish with a fresh FM retry. Both Primary histories
 retain the same two voters through these interruptions.
+
+## R24. FM removal instead of Add replay
+
+OpenSF `fm/PendingTask.cpp` sends `AddReplica` only for an up InBuild
+replica. Once A.2 is down and pending removal, the successor sends
+`RemoveReplica` to B instead. `AddReplicaReplyProcessor` ignores a delayed
+success for a replica no longer up and InBuild.
+
+1. After the [R21](#r21-unsent-add-reply-after-repair-idle-exit) inventory
+   check, call `authorize_replay_after_peer_exit` with the sole held Add
+   action, closed binding and exact placement. During reconciliation this
+   permits only the successor's Dropped/down `RemoveReplica` with cleared
+   roles for that lifetime. An Add retry, the old InBuild body or a changed
+   incarnation fences the candidate without consuming the result.
+2. Submission is not completion. The [dispatch core](../../crates/libs/fube-node/src/control/dispatch/core.rs)
+   retires the unsent Add only when the matching Node command and RA removal
+   operation have committed and the old result is obsolete. No Add is
+   regenerated or sent. Revocation cancels the permission, not an already
+   submitted command; the next candidate reconciles the committed state.
+3. Activation can observe [InDrop](#r23-fm-retry-of-a-pending-idle-removal)
+   or the matching successful RAP removal reply. Neither activation nor
+   a delayed Add clears pending removal. Require FM acceptance of the
+   matching `RemoveReplicaReply` before reassignment.
+
+The [process cases](../../crates/tools/fube-cluster/src/node/report_tests/controlled/logical/process/retirement/takeover.rs)
+exercise activation during and after RAP removal and route loss immediately
+after submission under both Primary histories.
 
 ## Downstream integration: Kuberic
 

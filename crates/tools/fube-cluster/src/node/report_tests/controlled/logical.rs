@@ -662,16 +662,7 @@ async fn replay(
         let result = primary
             .owner
             .replace_peer_after_fencing(&old.node, replacement(old));
-        let blocked = if held.kind == ActionKind::AddReplicaReply {
-            // The Ready Idle still occupies the placement until explicit removal.
-            matches!(
-                result,
-                Err(PeerReplacementError::Rejected(ra::Failure::Unsupported(_)))
-            )
-        } else {
-            result == Err(PeerReplacementError::Busy)
-        };
-        if !blocked || primary.owner.control().offers() != offers {
+        if result != Err(PeerReplacementError::Busy) || primary.owner.control().offers() != offers {
             return Err(format!(
                 "replacement did not preserve the unsent replay: {result:?}"
             ));

@@ -7,6 +7,39 @@ enum LostPeer {
 }
 
 impl LogicalNode {
+    pub(super) fn applied_repair_drop(&self, request: &RemoveReplica, command: u64) -> bool {
+        let Some(state) = self.inner.snapshot().committed else {
+            return false;
+        };
+        let Some(old) = self
+            .inner
+            .ingress
+            .peers
+            .iter()
+            .find(|p| p.matches(&request.replica))
+        else {
+            return false;
+        };
+        let Some(removal) = self.repair_removal(&state, old) else {
+            return false;
+        };
+        if removal.fm_request.as_deref() != Some(request)
+            || self.inner.node.applied_intent != removal.fm_operation.map(|op| (command, op))
+        {
+            return false;
+        }
+        let mut replies = self.inner.core.fm_replies();
+        match replies.next() {
+            None => removal.result != Some(0),
+            Some((_, result)) => {
+                replies.next().is_none()
+                    && removal.rap_operation == Some(result.operation)
+                    && matches!(result.effect, ra::Effect::RemoveReplicaReply(_))
+                    && self.completed_result(&state, result, Some(old))
+            }
+        }
+    }
+
     // LFUM reports committed InBuild or InDrop. Neither is a completion.
     pub(in super::super) fn reportable_repair_idle(
         &self,

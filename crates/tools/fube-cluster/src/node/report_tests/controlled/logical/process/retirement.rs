@@ -1,4 +1,4 @@
-//! R12-R23: replacements exit before admission. Keep the two
+//! R12-R24: replacements exit before admission. Keep the two
 //! voters through explicit removal and reassignment, with or without FM loss.
 use super::*;
 
@@ -19,7 +19,15 @@ enum Interruption {
     Disconnected,
     BeforeRemoval,
     BeforeAndDuringRemoval,
+    HeldAdd(HeldAdd),
     DuringRemoval(Removal),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HeldAdd {
+    InDrop,
+    Removed,
+    Revoked,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -71,6 +79,8 @@ pub(crate) enum Cut {
     BeforeRemovalUnaccepted,
     BeforeRemovalReady,
     BeforeRemovalUnsent,
+    UnsentAddInDrop,
+    InterruptedUnsentAdd,
     BeforeRemovalCopy,
     CopyThenInDrop,
 }
@@ -87,7 +97,9 @@ impl Cut {
             Self::DisconnectedReady => (Accepted, Disconnected),
             Self::BeforeRemovalUnaccepted => (Unaccepted, BeforeRemoval),
             Self::BeforeRemovalReady => (Accepted, BeforeRemoval),
-            Self::BeforeRemovalUnsent => (Build::Unsent, BeforeRemoval),
+            Self::BeforeRemovalUnsent => (Build::Unsent, Interruption::HeldAdd(HeldAdd::Removed)),
+            Self::UnsentAddInDrop => (Build::Unsent, Interruption::HeldAdd(HeldAdd::InDrop)),
+            Self::InterruptedUnsentAdd => (Build::Unsent, Interruption::HeldAdd(HeldAdd::Revoked)),
             Self::BeforeRemovalCopy => (Copying, BeforeRemoval),
             Self::CopyThenInDrop => (Copying, Interruption::BeforeAndDuringRemoval),
             Self::Cancelled => (Copying, DuringRemoval(Removal::Cancelled)),
@@ -128,7 +140,7 @@ pub(super) async fn exercise(
     let build::Attempt {
         mut idle,
         request,
-        mut reply,
+        reply,
         expected,
     } = build::start(ledger, lost, primary, voter, executable, stage, predecessor).await?;
     if stage == Build::Accepted {
@@ -138,7 +150,9 @@ pub(super) async fn exercise(
     assert!(!repair.unknown && !repair.build.cancelled && repair.configuration.is_none());
     let before_removal = matches!(
         interruption,
-        Interruption::BeforeRemoval | Interruption::BeforeAndDuringRemoval
+        Interruption::BeforeRemoval
+            | Interruption::BeforeAndDuringRemoval
+            | Interruption::HeldAdd(_)
     );
     if !before_removal {
         cancel_build(ledger)?;
@@ -165,24 +179,33 @@ pub(super) async fn exercise(
             primary, voter, &exited, &survivors, &request, stage,
         ))
         .await?;
-        if stage == Build::Unsent {
-            assert!(reply.is_none());
-            reply = primary.traffic.idle_adds.pop();
-            assert!(primary.traffic.idle_adds.is_empty());
-        }
         assert!(ledger.prepare_node_restart(lost).is_err());
     }
     let mut remove = removal_request(ledger, leader, stage, &request, reply)?;
-    if before_removal {
+    if before_removal && stage != Build::Unsent {
         cancel_build(ledger)?;
     }
+    if before_removal && matches!(stage, Build::Copying | Build::Unsent) {
+        remove.replica = pending_drop(ledger, &request)?;
+    }
     if stage == Build::Copying {
-        if before_removal {
-            remove.replica = pending_drop(ledger, &request)?;
-        }
         build::cancel_copy(primary, voter, &remove).await?;
     }
-    if interruption == Interruption::BeforeAndDuringRemoval {
+    if let Interruption::HeldAdd(point) = interruption {
+        let late = Box::pin(takeover::remove_exited_add(
+            primary, voter, &exited, &survivors, &request, &remove, point,
+        ))
+        .await?;
+        // Model a delayed copy of the old success. NodeDown alone must
+        // prevent admission, independently of the fixture's cancellation.
+        assert!(!ledger.repair.as_ref().unwrap().build.cancelled);
+        ledger.idle_reply(leader, late)?;
+        assert!(ledger.repair.as_ref().unwrap().build.reply.is_none());
+        assert!(ledger.start_repair_configuration(Instant::now())?.is_none());
+        assert_eq!(pending_drop(ledger, &request)?, remove.replica);
+        assert_eq!(ledger.current_membership()?, survivors);
+        cancel_build(ledger)?;
+    } else if interruption == Interruption::BeforeAndDuringRemoval {
         Box::pin(takeover::retry_in_drop(
             primary, voter, &survivors, &exited, &remove,
         ))
@@ -219,6 +242,8 @@ pub(super) async fn exercise(
     assert_eq!(ledger.current_membership()?, survivors);
     if let Interruption::DuringRemoval(point) = interruption {
         clear_barriers(&primary.work(), point)?;
+    } else if interruption == Interruption::HeldAdd(HeldAdd::InDrop) {
+        clear_barriers(&primary.work(), Removal::Removing)?;
     } else if interruption == Interruption::BeforeAndDuringRemoval {
         clear_barriers(&primary.work(), Removal::ErrorBeforeProposal)?;
     }
@@ -256,7 +281,11 @@ fn removal_request(
 ) -> Result<RemoveReplica> {
     let accepted = match stage {
         Build::Copying => None,
-        Build::Unsent | Build::Unaccepted => {
+        Build::Unsent => {
+            assert!(reply.is_none());
+            None
+        }
+        Build::Unaccepted => {
             ledger.idle_reply(leader, reply.unwrap())?;
             assert!(ledger.repair.as_ref().unwrap().build.reply.is_none());
             None

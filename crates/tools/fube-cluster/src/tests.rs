@@ -7293,10 +7293,12 @@ async fn logical_node_recovers_before_first_repair_idle_removal() {
 }
 
 #[tokio::test]
-async fn logical_node_recovers_unsent_add_after_repair_idle_exit() {
+async fn logical_node_removes_exited_repair_idle_without_retrying_held_add() {
     use logical::process::Cut;
     for loss in [Loss::PrimaryExit, Loss::SecondaryExit] {
-        logical_process_case(loss, &[Cut::BeforeRemovalUnsent]).await;
+        for cut in [Cut::BeforeRemovalUnsent, Cut::UnsentAddInDrop, Cut::InterruptedUnsentAdd] {
+            logical_process_case(loss, &[cut]).await;
+        }
     }
 }
 

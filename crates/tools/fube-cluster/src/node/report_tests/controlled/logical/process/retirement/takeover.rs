@@ -52,17 +52,8 @@ pub(super) async fn recover_before_removal(
         .is_err());
     reconcile_inventories(primary, voter, survivors, Some(reported)).await?;
     if stage == Build::Unsent {
-        let ready = idle.add_reply().unwrap();
-        Box::pin(replay_exited_add(
-            primary,
-            voter,
-            exited,
-            survivors,
-            build,
-            &ready,
-            &before.actions,
-        ))
-        .await?;
+        assert_eq!(primary.owner.pending().actions, before.actions);
+        assert!(primary.owner.activate_fm(primary.fm_id).is_err());
     } else {
         primary.owner.activate_fm(primary.fm_id)?;
     }
@@ -156,60 +147,159 @@ async fn recover_in_drop(
     Ok(())
 }
 
-async fn replay_exited_add(
+async fn authorize_add_removal(
     primary: &mut Participant,
     voter: &mut Participant,
     exited: &(BindingId, Placement),
     survivors: &Configuration,
     build: &AddReplica,
-    ready: &AddReplicaReply,
-    before: &[PendingAction],
-) -> Result<()> {
-    let [held] = before else {
-        return Err("expected one unsent repair Add".into());
-    };
+    remove: &RemoveReplica,
+) -> Result<(PendingAction, AddReplicaReply)> {
+    let state = primary.owner.control().snapshot().committed.unwrap();
+    let ready = state
+        .remote_idle(&exited.1.node)
+        .unwrap()
+        .add_reply()
+        .unwrap();
+    let [held] = primary
+        .owner
+        .pending()
+        .actions
+        .try_into()
+        .map_err(|_| "expected one unsent repair Add")?;
     assert_eq!(held.kind, ActionKind::AddReplicaReply);
-    assert_eq!(primary.owner.pending().actions, before);
     assert!(primary.owner.control().offers().is_empty());
-    assert!(primary.owner.activate_fm(primary.fm_id).is_err());
-    let builds = primary.calls("build_replica");
-    // Even the correct first removal cannot consume a held Add result.
+    let mut stale = exited.1.clone();
+    stale.incarnation += 1;
+    assert!(primary
+        .owner
+        .authorize_replay(primary.fm_id, held.id)
+        .is_err());
+    assert!(primary
+        .owner
+        .authorize_replay_after_peer_exit(primary.fm_id, held.id, exited.0, &stale)
+        .is_err());
+    assert!(primary
+        .owner
+        .authorize_replay_after_peer_exit(primary.fm_id, held.id, primary.peer_id, &exited.1)
+        .is_err());
+    let mut changed = remove.clone();
+    changed.replica.instance += 1;
+    for (message, body) in [
+        (
+            add_replica_message as fn(&AddReplica, &GenerationHeader) -> _,
+            build,
+        ),
+        (remove_replica_message, build),
+        (remove_replica_message, &changed),
+    ] {
+        primary.owner.authorize_replay_after_peer_exit(
+            primary.fm_id,
+            held.id,
+            exited.0,
+            &exited.1,
+        )?;
+        let invalid = message(body, &primary.launch.generation).map_err(err)?;
+        reject_replay(primary, voter, invalid, std::slice::from_ref(&held)).await?;
+        reconcile_inventories(primary, voter, survivors, Some(ready.replica.clone())).await?;
+        assert_eq!(
+            primary.owner.control().snapshot().committed.as_ref(),
+            Some(&state)
+        );
+    }
     primary
         .owner
         .authorize_replay_after_peer_exit(primary.fm_id, held.id, exited.0, &exited.1)?;
-    let premature = remove_replica_message(build, &primary.launch.generation).map_err(err)?;
-    reject_replay(primary, voter, premature, before).await?;
-    reconcile_inventories(primary, voter, survivors, Some(ready.replica.clone())).await?;
-    replay(
-        primary,
-        voter,
-        Loss::Unsent,
-        Some(exited),
-        before,
-        |header, _| add_replica_message(build, header).map_err(err),
-    )
+    assert!(primary.owner.activate_fm(primary.fm_id).is_err());
+    Ok((held, ready))
+}
+
+pub(super) async fn remove_exited_add(
+    primary: &mut Participant,
+    voter: &mut Participant,
+    exited: &(BindingId, Placement),
+    survivors: &Configuration,
+    build: &AddReplica,
+    remove: &RemoveReplica,
+    point: HeldAdd,
+) -> Result<AddReplicaReply> {
+    let builds = primary.calls("build_replica");
+    let (held, ready) =
+        authorize_add_removal(primary, voter, exited, survivors, build, remove).await?;
+    let work = primary.work();
+    if point == HeldAdd::InDrop {
+        fs::write(work.join("local-idle-removal.block"), b"hold").map_err(err)?;
+    }
+    primary
+        .input(remove_replica_message(remove, &primary.launch.generation).map_err(err)?)
+        .await?;
+    assert_eq!(primary.owner.pending().actions, std::slice::from_ref(&held));
+    assert!(primary.owner.activate_fm(primary.fm_id).is_err());
+    if point == HeldAdd::Revoked {
+        primary.reconnect().await?;
+        voter.reconnect().await?;
+    }
+    pump(primary, voter, |p, v| {
+        p.owner.inventory_ready()
+            && v.owner.inventory_ready()
+            && if point == HeldAdd::InDrop {
+                fs::read_to_string(work.join("local-idle-removal.held"))
+                    .is_ok_and(|id| id == exited.1.replica.to_string())
+            } else {
+                p.owner
+                    .control()
+                    .pending_fm_replies()
+                    .next()
+                    .is_some_and(|r| r.action().kind == ActionKind::RemoveReplicaReply)
+            }
+    })
     .await?;
-    let action = primary.owner.control().offers().remove(0);
-    assert!(action.operation > held.operation);
+    assert!(primary.owner.control().offers().is_empty());
+    let removed = primary.owner.pending().actions;
+    if point == HeldAdd::InDrop {
+        assert!(removed.is_empty());
+        let pending = primary.owner.control().snapshot().committed.unwrap();
+        assert_eq!(
+            pending
+                .pending_repair_removal()
+                .unwrap()
+                .fm_request
+                .as_deref(),
+            Some(remove)
+        );
+        primary.owner.activate_fm(primary.fm_id)?;
+        assert!(primary.owner.control().offers().is_empty());
+        assert!(primary
+            .owner
+            .replace_peer_after_fencing(&exited.1.node, replacement(&exited.1))
+            .is_err());
+        fs::write(work.join("local-idle-removal.release"), b"finish").map_err(err)?;
+    } else {
+        assert_eq!(removed.len(), 1);
+        assert!(removed[0].operation > held.operation);
+        if point == HeldAdd::Revoked {
+            reconcile_survivors(primary, voter, survivors).await?;
+            replay(
+                primary,
+                voter,
+                Loss::Unsent,
+                Some(exited),
+                &removed,
+                |header, _| remove_replica_message(remove, header).map_err(err),
+            )
+            .await?;
+        } else {
+            primary.owner.activate_fm(primary.fm_id)?;
+            assert_eq!(primary.owner.control().offers(), removed);
+        }
+    }
     assert!(primary
         .owner
         .start_send(held.id, primary.fm_id, wire::deadline())
         .is_err());
-    assert!(primary
-        .owner
-        .control()
-        .pending_fm_replies()
-        .next()
-        .unwrap()
-        .matches_add_replica(ready));
-    primary.dispatch(None, action).await?;
-    assert_eq!(
-        primary.traffic.idle_adds.as_slice(),
-        std::slice::from_ref(ready)
-    );
+    assert!(primary.traffic.idle_adds.is_empty());
     assert_eq!(primary.calls("build_replica"), builds);
-    assert!(primary.owner.pending().drained);
-    Ok(())
+    Ok(ready)
 }
 
 pub(super) async fn recover_removal(

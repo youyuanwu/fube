@@ -9,6 +9,7 @@ pub(super) struct Replay {
     held: Arc<[ActionId]>,
     state: Arc<ra::EntityState>,
     exited: Option<BindingId>,
+    drop_request: Option<Box<RemoveReplica>>,
     command: Option<u64>,
 }
 
@@ -125,8 +126,8 @@ impl LogicalNode {
 
     /// The host must confirm physical exit and commit the loss of this exact
     /// placement. A closed link alone does not authorize replay or replacement.
-    /// Replaying a completed repair Add only regenerates the held result.
-    /// The exited Idle still requires explicit removal, not admission.
+    /// For an exited repair Idle with a held Add, only the FM's Dropped/down
+    /// RemoveReplica is valid. A down destination cannot be built again.
     pub fn authorize_replay_after_peer_exit(
         &mut self,
         binding: BindingId,
@@ -206,12 +207,26 @@ impl LogicalNode {
         if loss.is_some_and(|(id, old)| !self.closed_peer(id, old)) {
             return Err("expected the exact exited peer binding".into());
         }
+        let drop_request = match (&result.effect, exited) {
+            (ra::Effect::AddReplicaReply(reply), Some(_)) => {
+                let idle = state
+                    .remote_idle(&reply.replica.node)
+                    .ok_or("missing repair Idle")?;
+                let mut drop = idle.body.replica.0.clone();
+                drop.replica.up = false;
+                drop.replica.state = NativeReplicaState::Dropped;
+                drop.replica.current_role = NativeReplicaRole::None;
+                Some(Box::new(drop))
+            }
+            _ => None,
+        };
         self.replay = Some(Replay {
             binding,
             session: self.session(),
             held: Arc::from(held),
             state,
             exited,
+            drop_request,
             command: None,
         });
         Ok(())
@@ -233,15 +248,31 @@ impl LogicalNode {
         let replay = self.current_replay()?;
         let link = &self.inner.fm.link;
         let held = self.held_result(&replay.held, replay.exited, &replay.state)?;
-        if replay.command.is_some() || !self.inner.exact_replay(&frame, Some(&held.effect))? {
+        let drop = replay.drop_request.as_deref();
+        let exact = if let Some(expected) = drop {
+            let wire::OneWayCall::Fm(wire::FmIncoming::RemoveReplica(payload)) =
+                &frame.prepared_on(link)?.call
+            else {
+                return Err("expected removal of the fenced repair Idle".into());
+            };
+            let (body, header) = payload.clone().into_parts()?;
+            header == link.generation() && &body == expected
+        } else {
+            self.inner.exact_replay(&frame, Some(&held.effect))?
+        };
+        if replay.command.is_some() || !exact {
             return Err("expected the exact completed FM intent".into());
         }
+        let retiring = drop.map(|_| replay.held[0]);
         match self
             .inner
             .ingress
             .submit_fm(&mut self.inner.node, link, &frame, false)?
         {
-            Some((id, None)) => self.replay.as_mut().unwrap().command = Some(id),
+            Some((id, None)) => {
+                self.replay.as_mut().unwrap().command = Some(id);
+                self.pending_drop = retiring.map(|held| (held, id));
+            }
             Some((_, Some(_))) => unreachable!("recovery intent is not an ACK"),
             None => self.retained = Some(Box::new(frame)),
         }
@@ -249,12 +280,23 @@ impl LogicalNode {
     }
 
     pub(super) fn finish_replay(&mut self) -> Result<()> {
-        let replay = self.current_replay()?;
-        let held = replay.held.clone();
+        let replay = self.replay.as_ref().ok_or("no authorized recovery retry")?;
         let command = replay.command.ok_or("recovery retry not submitted")?;
-        self.inner
-            .core
-            .supersede(&self.inner.node, &held, command)?;
+        if let Some(request) = replay.drop_request.as_deref() {
+            if replay.binding != self.inner.fm.id
+                || replay.session != self.session()
+                || !self.recovery_ready(replay.exited)
+                || self.pending_drop.is_some()
+                || !self.applied_repair_drop(request, command)
+            {
+                return Err("repair removal has not superseded the held Add".into());
+            }
+        } else {
+            let held = self.current_replay()?.held.clone();
+            self.inner
+                .core
+                .supersede(&self.inner.node, &held, command)?;
+        }
         self.replay = None;
         self.interrupted_removal = None;
         Ok(())

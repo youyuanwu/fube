@@ -206,6 +206,38 @@ impl Core {
         Ok(())
     }
 
+    /// An exited Idle's Add becomes obsolete at committed InDrop, not at
+    /// submission and not when the later RAP removal reply is collected.
+    pub fn retire_removed_add(&mut self, node: &Node, held: ActionId, command: u64) -> Result<()> {
+        let Some((applied, operation)) = node.applied_intent else {
+            return Ok(());
+        };
+        if applied != command {
+            return Ok(());
+        }
+        let Some((id, add)) = self.replies.entries().next() else {
+            return Err("missing held Add result".into());
+        };
+        let ra::Effect::AddReplicaReply(reply) = &add.effect else {
+            return Err("expected held Add result".into());
+        };
+        let snapshot = node.snapshot(add.entity);
+        if id != held
+            || snapshot.fenced
+            || operation <= add.operation
+            || !snapshot.committed.is_some_and(|s| {
+                s.remote_idle(&reply.replica.node)
+                    .and_then(|idle| idle.removal.as_ref())
+                    .is_some_and(|m| m.fm_operation == Some(operation))
+            })
+            || !eligibility::fm_obsolete(node, add)
+        {
+            return Err("held Add does not belong to the applied removal".into());
+        }
+        self.replies.pop_front();
+        Ok(())
+    }
+
     pub fn discard_peer(&mut self, peer: &NodeInstance) {
         self.peer_replies
             .retain(|reply| peer_target(&reply.effect) != Some(peer));
