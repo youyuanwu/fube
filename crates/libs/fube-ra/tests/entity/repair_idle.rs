@@ -1,0 +1,223 @@
+use super::*;
+
+async fn repair(executor: &Executor, hooks: &Hooks, promoted: bool) -> AddReplica {
+    if promoted {
+        failover_update::promote_three(executor).await;
+    } else {
+        remove_third_secondary(executor, hooks).await;
+    }
+    let primary = state(executor);
+    let mut add = fm_idle_request(&primary);
+    add.replica.id += 100;
+    add.replica.instance += 100;
+    add.replica.node.instance += 1;
+    executor
+        .replace_peer_after_fencing(&peer_source(), add.replica.node.clone())
+        .unwrap();
+    run(executor, fm_add_idle(add.clone())).await;
+    assert!(matches!(
+        effects(executor).as_slice(),
+        [Effect::PeerCreateReplica { .. }]
+    ));
+    add
+}
+
+fn successor(old: &AddReplica) -> AddReplica {
+    let mut add = old.clone();
+    add.replica.node.instance += 1;
+    add.replica.id += 1;
+    add.replica.instance += 1;
+    add
+}
+
+fn opened(add: &AddReplica) -> Command {
+    let mut replica = add.replica.clone();
+    replica.replication_endpoint = format!("127.0.0.1:{}", 12300 + replica.node.instance);
+    Command::CreateReplicaReply {
+        source: replica.node.clone(),
+        generation: generation_header(admission().generation.generation),
+        body: Box::new(CreateReplicaReply {
+            unit: add.unit.clone(),
+            replica,
+            error: 0,
+        }),
+    }
+}
+
+async fn open(executor: &Executor, add: &AddReplica) -> BuildCompletion {
+    run(executor, opened(add)).await;
+    let actions = effects(executor);
+    let [Effect::BuildIdle { body, replica, .. }] = actions.as_slice() else {
+        panic!("missing repair Build: {actions:?}")
+    };
+    BuildCompletion {
+        unit: body.unit.clone(),
+        local: body.replica.clone(),
+        remote: (**replica).clone(),
+        error: 0,
+        detail: Default::default(),
+    }
+}
+
+async fn reject(executor: &Executor, command: Command) {
+    let before = state(executor);
+    let result = executor.submit(command).unwrap().wait(WAIT).await;
+    assert!(
+        matches!(
+            result,
+            Err(Failure::Unsupported(_) | Failure::Admission(_)) | Ok(Disposition::IgnoredStale)
+        ),
+        "{result:?}"
+    );
+    assert!(effects(executor).is_empty());
+    assert_eq!(state(executor), before);
+}
+
+#[tokio::test]
+async fn retired_repair_idle_is_replaced_only_by_a_fresh_fm_add() {
+    for promoted in [true, false] {
+        let (store, executor, hooks) = setup(WAIT).await;
+        let old = repair(&executor, &hooks, promoted).await;
+        let build = open(&executor, &old).await;
+        let next = successor(&old);
+        run(&executor, fm_remove_idle(old.clone())).await;
+        assert!(matches!(
+            effects(&executor).as_slice(),
+            [Effect::RemoveIdle { .. }]
+        ));
+        let mut removal = build.clone();
+        removal.remote.state = NativeReplicaState::Dropped;
+        run(
+            &executor,
+            Command::CompleteRemoval(Box::new(removal.clone())),
+        )
+        .await;
+        let reply = effects(&executor);
+        assert!(
+            matches!(reply.as_slice(), [Effect::RemoveReplicaReply(r)] if r.replica == removal.remote)
+        );
+        reject(&executor, fm_add_idle(next.clone())).await;
+        run(&executor, fm_remove_idle(old.clone())).await;
+        assert_eq!(effects(&executor), reply);
+        let before = state(&executor);
+        executor
+            .replace_peer_after_fencing(&old.replica.node, next.replica.node.clone())
+            .unwrap();
+        reject(
+            &executor,
+            Command::CreateRemoteIdle {
+                unit: next.unit.id.clone(),
+                replica: next.replica.clone(),
+            },
+        )
+        .await;
+        for case in 0..4 {
+            let mut bad = next.clone();
+            match case {
+                0 => bad.replica.id = old.replica.id,
+                1 => bad.replica.instance = old.replica.instance,
+                2 => bad.replica.state = NativeReplicaState::Ready,
+                _ => bad.service.instance += 1,
+            }
+            reject(&executor, fm_add_idle(bad)).await;
+        }
+        run(&executor, fm_add_idle(next.clone())).await;
+        let create = effects(&executor);
+        assert!(
+            matches!(create.as_slice(), [Effect::PeerCreateReplica { target, .. }] if target == &next.replica.node)
+        );
+        let pending = state(&executor);
+        assert!(pending.remote_idle(&old.replica.node).is_none());
+        let fresh = pending.remote_idle(&next.replica.node).unwrap();
+        assert_eq!(fresh.fm_request.as_deref(), Some(&next));
+        assert!(fresh.fm_operation.is_some());
+        assert_ne!(
+            fresh.fm_operation,
+            before.remote_idle(&old.replica.node).unwrap().fm_operation
+        );
+        assert_eq!(pending.remote_idles.len(), before.remote_idles.len());
+        run(&executor, fm_add_idle(next.clone())).await;
+        assert_eq!(effects(&executor), create);
+        let current = open(&executor, &next).await;
+        for late in [
+            opened(&old),
+            Command::CompleteBuild(Box::new(build.clone())),
+            Command::CompleteRemoval(Box::new(removal)),
+            fm_remove_idle(old.clone()),
+            fm_add_idle(old),
+        ] {
+            reject(&executor, late).await;
+        }
+        run(&executor, Command::CompleteBuild(Box::new(current))).await;
+        let replies = effects(&executor);
+        let [Effect::AddReplicaReply(reply)] = replies.as_slice() else {
+            panic!("missing Add reply")
+        };
+        let mut config = before.configuration.clone().unwrap();
+        config.unit.previous = config.unit.current;
+        config.unit.current.configuration += 1;
+        for r in &mut config.replicas.0 {
+            r.previous_role = r.current_role;
+        }
+        let mut ready = reply.replica.clone();
+        ready.previous_role = NativeReplicaRole::Idle;
+        ready.current_role = NativeReplicaRole::Secondary;
+        config.replicas.0.push(ready);
+        let mut stale = config.clone();
+        let old_member = stale.replicas.0.last_mut().unwrap();
+        old_member.node = build.remote.node;
+        old_member.id = build.remote.id;
+        old_member.instance = build.remote.instance;
+        old_member.replication_endpoint = build.remote.replication_endpoint;
+        reject(&executor, reconfigure(stale)).await;
+        complete_restoration(&executor, &hooks, config).await;
+        assert_eq!(
+            state(&executor)
+                .configuration
+                .as_ref()
+                .unwrap()
+                .replicas
+                .0
+                .len(),
+            3
+        );
+        finish(&store, &executor).await;
+    }
+}
+
+#[tokio::test]
+async fn rebinding_alone_cannot_supersede_a_repair_idle() {
+    for promoted in [true, false] {
+        for stage in ["building", "ready", "removing", "failed", "unopened"] {
+            let (store, executor, hooks) = setup(WAIT).await;
+            let old = repair(&executor, &hooks, promoted).await;
+            if stage == "unopened" {
+                run(&executor, fm_remove_idle(old.clone())).await;
+                assert!(
+                    matches!(effects(&executor).as_slice(), [Effect::RemoveReplicaReply(r)] if r.replica == old.replica)
+                );
+            } else {
+                let mut event = open(&executor, &old).await;
+                if stage == "ready" {
+                    run(&executor, Command::CompleteBuild(Box::new(event))).await;
+                    effects(&executor);
+                } else if stage != "building" {
+                    run(&executor, fm_remove_idle(old.clone())).await;
+                    effects(&executor);
+                    if stage == "failed" {
+                        event.remote.state = NativeReplicaState::Dropped;
+                        event.error = -991;
+                        run(&executor, Command::CompleteRemoval(Box::new(event))).await;
+                        assert!(effects(&executor).is_empty());
+                    }
+                }
+            }
+            let next = successor(&old);
+            executor
+                .replace_peer_after_fencing(&old.replica.node, next.replica.node.clone())
+                .unwrap();
+            reject(&executor, fm_add_idle(next)).await;
+            finish(&store, &executor).await;
+        }
+    }
+}

@@ -710,10 +710,15 @@ pub(super) fn start_remote(
     }
     let target: Replica = from_slice(&work.bytes)
         .map_err(|_| Failure::Admission("invalid remote Idle descriptor"))?;
-    if current
-        .and_then(|state| state.remote_idle(&target.node))
-        .is_some_and(|remote| remote.fm_request.is_some())
-    {
+    if current.is_some_and(|state| {
+        state.remote_idles.iter().any(|remote| {
+            remote.fm_request.is_some()
+                && (remote.target == target.node
+                    || (remote.target.id == target.node.id
+                        && remote.body.replica.0.unit == state.body.unit
+                        && repair_pair(state)))
+        })
+    }) {
         return Err(Failure::Unsupported("FM owns this remote Idle"));
     }
     create_remote(target, current, admission, peer)
@@ -908,6 +913,63 @@ fn create_remote(
     ))
 }
 
+fn repair_pair(current: &EntityState) -> bool {
+    let unit = &current.body.unit;
+    !current.body.service.persisted
+        && (unit.target, unit.minimum) == (3, 2)
+        && (completed_primary_failover(current)
+            || reconfiguration::completed_secondary_removal(current))
+}
+
+// A removed repair Idle stays replayable until a fresh FM Add for the same
+// Node succeeds. Never retire it just because the transport was rebound.
+fn supersede_repair_idle(current: &EntityState, target: &Replica) -> Result<Option<EntityState>> {
+    if !repair_pair(current) {
+        return Ok(None);
+    }
+    let unit = &current.body.unit;
+    let mut repairs =
+        current.remote_idles.iter().enumerate().filter(|(_, idle)| {
+            idle.target.id == target.node.id && idle.body.replica.0.unit == *unit
+        });
+    let Some((index, old)) = repairs.next() else {
+        return Ok(None);
+    };
+    let previous = &old.body.replica.0;
+    if repairs.next().is_some()
+        || old.target.instance >= target.node.instance
+        || previous.replica.id >= target.id
+        || previous.replica.instance >= target.instance
+        || previous.service != current.body.service
+        || old.fm_request.as_deref() != Some(previous)
+        || old.reply.as_ref().is_none_or(|reply| reply.error != 0)
+        || old.removal.as_ref().is_none_or(|removal| {
+            removal.fm_request.is_none()
+                || removal.result != Some(0)
+                || removal.replica.state != NativeReplicaState::Dropped
+        })
+        || current.configuration.as_ref().is_none_or(|c| {
+            c.unit != *unit
+                || c.service != current.body.service
+                || c.replicas.0.len() != 2
+                || c.replicas.0.iter().any(|r| {
+                    !r.current_role.is_active()
+                        || !r.up
+                        || r.state != NativeReplicaState::Ready
+                        || r.node.id == target.node.id
+                        || r.id == target.id
+                })
+        })
+    {
+        return Err(Failure::Unsupported(
+            "repair replacement requires one retired FM Idle and two surviving voters",
+        ));
+    }
+    let mut state = current.clone();
+    state.remote_idles.remove(index);
+    Ok(Some(state))
+}
+
 pub(super) fn add_from_fm(
     work: &Submission,
     current: Option<&EntityState>,
@@ -1020,6 +1082,8 @@ pub(super) fn add_from_fm(
             false,
         ));
     }
+    let replacement = supersede_repair_idle(current, &body.replica)?;
+    let current = replacement.as_ref().unwrap_or(current);
     let target = body.replica.node.clone();
     let mut transition = create_remote(body.replica.clone(), Some(current), admission, peer)?;
     if let Update::Memory(state) | Update::Durable(state) = &mut transition.update {

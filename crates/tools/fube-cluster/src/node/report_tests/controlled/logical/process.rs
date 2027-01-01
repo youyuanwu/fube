@@ -4,6 +4,9 @@ use super::*;
 use crate::manager::{Connection, Manager};
 use fube_local_host::process::OwnedApp;
 
+mod retirement;
+pub(crate) use retirement::Cut;
+
 struct Original {
     launch: Launch,
     process: OwnedApp,
@@ -110,6 +113,27 @@ impl Original {
         } else {
             primary.input(message).await?;
         }
+        self.drive_until(primary, voter, |traffic, host| {
+            done(if remote_primary {
+                traffic
+            } else {
+                &host.traffic
+            })
+        })
+        .await?;
+        Ok(if remote_primary {
+            &mut self.traffic
+        } else {
+            &mut primary.traffic
+        })
+    }
+
+    async fn drive_until(
+        &mut self,
+        primary: &mut Participant,
+        voter: &mut Participant,
+        done: impl Fn(&Traffic, &Participant) -> bool,
+    ) -> Result<()> {
         let until = Instant::now() + Duration::from_secs(12);
         loop {
             self.process.check_alive().map_err(err)?;
@@ -141,16 +165,8 @@ impl Original {
                 }
             }
             receive_report(&self.launch, &self.fm, &mut self.traffic, Instant::now()).await?;
-            if done(if remote_primary {
-                &self.traffic
-            } else {
-                &primary.traffic
-            }) {
-                return Ok(if remote_primary {
-                    &mut self.traffic
-                } else {
-                    &mut primary.traffic
-                });
+            if done(&self.traffic, primary) {
+                return Ok(());
             }
             if Instant::now() >= until {
                 return Err(format!(
@@ -170,6 +186,7 @@ async fn exercise(
     voter: &mut Participant,
     ledger: &mut Ledger,
     loss: Loss,
+    retirement: Option<(&Path, Cut)>,
 ) -> Result<()> {
     for host in [&mut *primary, &mut *voter] {
         old.connect(host).await?;
@@ -255,10 +272,12 @@ async fn exercise(
         .input(do_reconfiguration_message(&intent, &generation).map_err(err)?)
         .await?;
     let exited = (closed, placement);
-    recover(primary, voter, loss, Some(&exited), |header, _| {
-        do_reconfiguration_message(&intent, header).map_err(err)
-    })
-    .await?;
+    if retirement.is_none() {
+        recover(primary, voter, loss, Some(&exited), |header, _| {
+            do_reconfiguration_message(&intent, header).map_err(err)
+        })
+        .await?;
+    }
     if loss == Loss::SurvivorBeforeRetry {
         assert!(ledger.prepare_node_restart(lost).is_err());
         return Ok(());
@@ -284,10 +303,18 @@ async fn exercise(
     {
         return Err("lost committed state or repeated a survivor role change".into());
     }
-    let second = match loss {
-        Loss::PrimaryExit | Loss::SecondaryExit => RepairLoss::Activation(exited),
-        Loss::Promotion | Loss::Admission => RepairLoss::Build(exited),
-        _ => RepairLoss::None,
+    let second = if let Some((executable, cut)) = retirement {
+        Box::pin(retirement::exercise(
+            ledger, lost, primary, voter, executable, cut,
+        ))
+        .await?;
+        RepairLoss::None
+    } else {
+        match loss {
+            Loss::PrimaryExit | Loss::SecondaryExit => RepairLoss::Activation(exited),
+            Loss::Promotion | Loss::Admission => RepairLoss::Build(exited),
+            _ => RepairLoss::None,
+        }
     };
     Box::pin(replace(ledger, lost, primary, voter, second)).await
 }
@@ -298,13 +325,12 @@ enum RepairLoss {
     Activation((BindingId, Placement)),
 }
 
-async fn replace(
+fn assign(
     ledger: &mut Ledger,
     lost: usize,
     primary: &mut Participant,
     voter: &mut Participant,
-    second: RepairLoss,
-) -> Result<()> {
+) -> Result<(Launch, AddInstance)> {
     let predecessor = ledger.placements[lost].observed_body()?;
     let old = predecessor.replica.node.clone();
     let mut launch = ledger.prepare_node_restart(lost)?;
@@ -334,6 +360,17 @@ async fn replace(
         peer.replica = launch.replica;
         peer.incarnation = launch.incarnation;
     }
+    Ok((launch, predecessor))
+}
+
+async fn replace(
+    ledger: &mut Ledger,
+    lost: usize,
+    primary: &mut Participant,
+    voter: &mut Participant,
+    second: RepairLoss,
+) -> Result<()> {
+    let (launch, predecessor) = assign(ledger, lost, primary, voter)?;
     let (source, target) = peer_links(&primary.launch, &launch).await?;
     let (voter_link, extra) = peer_links(&voter.launch, &launch).await?;
     primary.bind_extra(source)?;
@@ -455,6 +492,27 @@ async fn rebuild(
     .map_err(|e| format!("build: {e}"))?;
     let ready = primary.traffic.idle_adds.remove(0);
     ledger.idle_reply(leader, ready)?;
+    let stable = primary
+        .owner
+        .control()
+        .snapshot()
+        .committed
+        .ok_or("missing Primary")?;
+    let mut repairs = stable
+        .remote_idles
+        .iter()
+        .filter(|r| r.body.replica.0.unit == build.unit);
+    let membership = ledger.current_membership()?;
+    if !repairs
+        .next()
+        .is_some_and(|r| r.target == launch.node && r.ready)
+        || repairs.next().is_some()
+        || stable.body.unit != build.unit
+        || membership.unit != build.unit
+        || membership.replicas.0.len() != 2
+    {
+        return Err("expected one fresh repair Idle at the survivor epoch".into());
+    }
     if fresh
         .owner
         .control()
@@ -463,8 +521,7 @@ async fn rebuild(
         .is_none_or(|s| s.body.replica.current_role != NativeReplicaRole::Idle)
         || fresh.calls("role ActiveSecondary") != 0
         || fresh.calls("role Primary") != 0
-        || ledger
-            .current_membership()?
+        || membership
             .replicas
             .0
             .iter()
@@ -475,6 +532,11 @@ async fn rebuild(
     let admission = ledger
         .start_repair_configuration(Instant::now())?
         .ok_or("FM refused repair admission")?;
+    assert_eq!(admission.configuration.unit.previous, build.unit.current);
+    assert_eq!(
+        admission.configuration.unit.current.configuration,
+        build.unit.current.configuration + 1
+    );
     primary
         .input(do_reconfiguration_message(&admission, &primary.launch.generation).map_err(err)?)
         .await?;
@@ -687,7 +749,12 @@ async fn reconcile_repair(
     Ok(before)
 }
 
-pub(crate) async fn run(launches: &[Launch; 3], executable: &Path, loss: Loss) -> Result<()> {
+pub(crate) async fn run(
+    launches: &[Launch; 3],
+    executable: &Path,
+    loss: Loss,
+    cut: Option<Cut>,
+) -> Result<()> {
     let (lost, leader, survivor) = if matches!(loss, Loss::SecondaryExit | Loss::Admission) {
         (2, 0, 1)
     } else {
@@ -704,9 +771,11 @@ pub(crate) async fn run(launches: &[Launch; 3], executable: &Path, loss: Loss) -
             &mut voter,
             &mut ledger,
             loss,
+            cut.map(|cut| (executable, cut)),
         ))
         .await;
         if result.is_err() {
+            let _ = fs::write(primary.work().join("local-copy-state.release"), b"cleanup");
             let _ = fs::write(
                 primary.work().join("local-current-configuration.release"),
                 b"cleanup",

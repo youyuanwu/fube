@@ -44,6 +44,8 @@ mod get_lsn;
 mod operations_tests;
 #[path = "entity/persisted_build.rs"]
 mod persisted_build;
+#[path = "entity/repair_idle.rs"]
+mod repair_idle;
 mod standby;
 #[path = "entity/storage_load.rs"]
 mod storage_load;
@@ -9216,10 +9218,9 @@ async fn fenced_admission_drop_during_deactivation_preserves_the_pending_survivo
     fenced_admission_drop(ConfigurationStage::Deactivate).await;
 }
 
-async fn ready_repair_admission() -> (Store, Executor, Arc<Hooks>, Configuration) {
-    let (store, executor, hooks) = setup(WAIT).await;
-    let mut removal = built_three_idles(&executor).await;
-    complete_primary_activation(&executor, &removal).await;
+async fn remove_third_secondary(executor: &Executor, hooks: &Hooks) {
+    let mut removal = built_three_idles(executor).await;
+    complete_primary_activation(executor, &removal).await;
     removal.unit.previous = removal.unit.current;
     removal.unit.current.configuration += 1;
     for r in &mut removal.replicas.0 {
@@ -9229,7 +9230,12 @@ async fn ready_repair_admission() -> (Store, Executor, Arc<Hooks>, Configuration
     lost.current_role = NativeReplicaRole::None;
     lost.up = false;
     lost.state = NativeReplicaState::Dropped;
-    finish_same_primary_restoration(&executor, &hooks, removal).await;
+    finish_same_primary_restoration(executor, hooks, removal).await;
+}
+
+async fn ready_repair_admission() -> (Store, Executor, Arc<Hooks>, Configuration) {
+    let (store, executor, hooks) = setup(WAIT).await;
+    remove_third_secondary(&executor, &hooks).await;
     let primary = state(&executor);
     let mut build = fm_idle_request(&primary);
     build.replica.id += 100;
@@ -9872,6 +9878,15 @@ async fn fenced_admission_drop_survivor_keeps_ic_until_activate_with_or_without_
 
 async fn finish_same_primary_restoration(executor: &Executor, hooks: &Hooks, body: Configuration) {
     let before = state(executor);
+    complete_restoration(executor, hooks, body).await;
+    assert_eq!(
+        state(executor).primary_deactivation,
+        before.primary_deactivation
+    );
+}
+
+async fn complete_restoration(executor: &Executor, hooks: &Hooks, body: Configuration) {
+    let before = state(executor);
     let (entered, release) = hooks.pause(false);
     let ticket = executor.submit(reconfigure(body.clone())).unwrap();
     entered.await.unwrap();
@@ -9880,6 +9895,7 @@ async fn finish_same_primary_restoration(executor: &Executor, hooks: &Hooks, bod
     release.send(()).unwrap();
     ticket.wait(WAIT).await.unwrap();
     let catchup = configured(&effects(executor));
+    assert_eq!(catchup.flags, NativeProxyFlags::CATCH_UP);
     run(executor, Command::CompleteConfiguration(Box::new(catchup))).await;
     effects(executor);
     for r in body
@@ -9950,10 +9966,6 @@ async fn finish_same_primary_restoration(executor: &Executor, hooks: &Hooks, bod
         effects(executor).as_slice(),
         [Effect::DoReconfigurationReply(_)]
     ));
-    assert_eq!(
-        state(executor).primary_deactivation,
-        before.primary_deactivation
-    );
     assert_eq!(state(executor).runtime, before.runtime);
     assert_eq!(state(executor).usage, before.usage);
 }
