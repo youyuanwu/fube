@@ -938,6 +938,8 @@ fn start_admission_removal(state: &mut EntityState, body: &Configuration) -> Res
         }),
         replica: target.clone(),
         fm_request: None,
+        fm_operation: None,
+        rap_operation: None,
         result: None,
         detail: ProxyErrorDetail::default(),
     });

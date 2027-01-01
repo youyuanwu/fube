@@ -171,6 +171,18 @@ impl ControlledNode {
             return Ok(false);
         };
         match call.clone() {
+            wire::FmIncoming::RemoveReplica(payload) => {
+                let Some(ra::Effect::RemoveReplicaReply(reply)) = held else {
+                    return Ok(false);
+                };
+                let (body, header) = payload.into_parts()?;
+                Ok(header == self.fm.link.generation()
+                    && body.unit == state.body.unit
+                    && state.remote_idle(&body.replica.node).is_some_and(|r| {
+                        r.removal.as_ref().and_then(|m| m.fm_request.as_deref()) == Some(&body)
+                            && r.remove_reply().as_ref() == Some(reply)
+                    }))
+            }
             wire::FmIncoming::AddReplica(payload) if self.handover.activation().is_none() => {
                 let (body, header) = payload.into_parts()?;
                 Ok(header == self.fm.link.generation()

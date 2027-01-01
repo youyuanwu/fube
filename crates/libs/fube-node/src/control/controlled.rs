@@ -90,6 +90,10 @@ impl FmReplyRef<'_> {
         matches!(&self.dispatch.effect, ra::Effect::AddReplicaReply(body) if body == expected)
     }
 
+    pub fn matches_remove_replica(&self, expected: &RemoveReplicaReply) -> bool {
+        matches!(&self.dispatch.effect, ra::Effect::RemoveReplicaReply(body) if body == expected)
+    }
+
     pub fn matches_reconfiguration(&self, expected: &ConfigurationReply) -> bool {
         matches!(&self.dispatch.effect, ra::Effect::DoReconfigurationReply(body) if body == expected)
     }

@@ -142,7 +142,7 @@ pub(crate) struct ReplicaRepair {
 impl ReplicaRepair {
     // The original AddReplica remains the retry owner. Once FM accepts its
     // reply the Ready Idle, including its endpoint, owns any later removal.
-    fn idle_description(&self) -> Option<&Replica> {
+    pub(crate) fn idle_description(&self) -> Option<&Replica> {
         match &self.build.reply {
             None if self.build.body.replica.state == NativeReplicaState::InBuild => {
                 Some(&self.build.body.replica)

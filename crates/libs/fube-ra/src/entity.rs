@@ -655,6 +655,8 @@ pub enum Command {
     CompleteBuild(Box<BuildCompletion>),
     /// Terminal Primary-side Idle removal, not destination DeleteReplica.
     RemoveRemoteIdle(PartitionId),
+    /// Reissue only the local RAP work of an already admitted repair removal.
+    RetryPendingRemoval(Box<RemoveReplica>),
     CompleteRemoval(Box<RemovalCompletion>),
     CreateReplicaReply {
         body: Box<CreateReplicaReply>,
@@ -803,6 +805,7 @@ enum Kind {
     BuildRemoteIdle,
     CompleteBuild,
     RemoveRemoteIdle,
+    RetryPendingRemoval,
     CompleteRemoval,
     CreateReplicaReply {
         source: NodeInstance,
@@ -1657,6 +1660,11 @@ impl Executor {
                 (body.unit.id.guid.0, Kind::CompleteBuild, to_vec(&body))
             }
             Command::RemoveRemoteIdle(unit) => (unit.guid.0, Kind::RemoveRemoteIdle, to_vec(&unit)),
+            Command::RetryPendingRemoval(body) => (
+                body.unit.id.guid.0,
+                Kind::RetryPendingRemoval,
+                to_vec(&body),
+            ),
             Command::CompleteRemoval(body) => {
                 (body.unit.id.guid.0, Kind::CompleteRemoval, to_vec(&body))
             }
@@ -1924,6 +1932,7 @@ impl Executor {
                 kind,
                 Kind::AddReplica { .. }
                     | Kind::RemoveReplica { .. }
+                    | Kind::RetryPendingRemoval
                     | Kind::DoReconfiguration { .. }
             )
         {
@@ -2565,6 +2574,7 @@ fn transition(
         Kind::BuildRemoteIdle => peer::start_build(state, admission, peer),
         Kind::CompleteBuild => peer::complete_build(work, state),
         Kind::RemoveRemoteIdle => peer::start_removal(state, admission, peer),
+        Kind::RetryPendingRemoval => peer::retry_pending_removal(work, state, admission, peer),
         Kind::CompleteRemoval => peer::complete_removal(work, state),
         Kind::CreateReplicaReply { source, generation } => {
             peer::complete_remote(work, state, source, generation, admission, peer)

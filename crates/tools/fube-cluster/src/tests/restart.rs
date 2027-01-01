@@ -3630,6 +3630,13 @@ async fn sqlite_ra_unobserved_app_after_launch_permission_stays_blocked() {
             .unwrap();
         assert!(matches!(inventory.app_launch, fm::AppLaunch::Issued));
         assert!(inventory.host.is_none());
+        let mut incomplete = proof(&cluster.manager.ledger, 0);
+        incomplete.node_pid = child.node_pid;
+        assert!(cluster
+            .manager
+            .ledger
+            .record_node_down(0, incomplete)
+            .is_err());
         assert!(cluster
             .refence_ra_restart(1, &failed)
             .await

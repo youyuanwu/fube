@@ -195,6 +195,7 @@ enum Work {
     BuildIdle(PartitionId),
     Built(ra::BuildCompletion),
     RemoveIdle(PartitionId),
+    RetryPendingRemoval(Box<RemoveReplica>),
     Removed(ra::RemovalCompletion),
     PeerIdle(PartitionId, Replica),
     PeerCreate(Arc<CreateReplica>, NodeInstance, GenerationHeader),
@@ -488,7 +489,7 @@ pub struct Node {
     // Session-local witnesses only. Neither a callback nor an enqueued command
     // proves which FM command produced an emitted operation.
     pub(crate) applied_intent: Option<(u64, u64)>,
-    pub(crate) completed_rap: Option<u64>,
+    completed_rap: Option<u64>,
     effects: VecDeque<ra::Dispatched>,
     receipts: VecDeque<EffectReceipt>,
     receipt_base: u128,
@@ -2254,6 +2255,10 @@ impl Node {
             generation.clone(),
         ))
     }
+    pub(crate) fn retry_pending_removal(&mut self, body: &RemoveReplica) -> Result<()> {
+        self.enqueue(Work::RetryPendingRemoval(Box::new(body.clone())))?;
+        Ok(())
+    }
     fn admit_remote_control(
         &self,
         body: &AddInstance,
@@ -2642,6 +2647,7 @@ impl Node {
                 generation: generation.clone(),
             },
             Work::RemoveIdle(unit) => ra::Command::RemoveRemoteIdle(unit.clone()),
+            Work::RetryPendingRemoval(body) => ra::Command::RetryPendingRemoval(body.clone()),
             Work::Removed(event) => ra::Command::CompleteRemoval(Box::new(event.clone())),
             Work::PeerIdle(unit, replica) => ra::Command::CreateRemoteIdle {
                 unit: unit.clone(),
@@ -2778,6 +2784,29 @@ impl Node {
             ),
         }
     }
+    /// A cached removal reply belongs to the retry's ticket, but must still
+    /// trace back to this Idle's successful RAP completion on the same Node.
+    pub(crate) fn matches_rap_result(&self, result: &ra::Dispatched) -> bool {
+        let Some(rap) = self.completed_rap else {
+            return false;
+        };
+        let ra::Effect::RemoveReplicaReply(reply) = &result.effect else {
+            return result.operation == rap;
+        };
+        let snapshot = self.snapshot(result.entity);
+        !snapshot.fenced
+            && result.operation >= rap
+            && snapshot.committed.is_some_and(|state| {
+                state.remote_idle(&reply.replica.node).is_some_and(|idle| {
+                    idle.remove_reply().as_ref() == Some(reply)
+                        && idle.removal.as_ref().is_some_and(|m| {
+                            m.rap_operation == Some(rap)
+                                && m.fm_operation.is_some_and(|op| op < rap)
+                        })
+                })
+            })
+    }
+
     // An exact retry during copy still belongs to the original FM admission.
     // After Ready the retry must instead prove its own reply's ticket.
     fn retries_pending_build(&self, request: &AddReplica) -> bool {
@@ -2940,10 +2969,11 @@ impl Node {
                     match &front.work {
                         Work::AddReplica(request, ..) if self.retries_pending_build(request) => {}
                         Work::AddReplica(..)
+                        | Work::RemoveReplica(..)
                         | Work::Reconfigure(_, _, _, ra::ReconfigurationOrigin::Fm) => {
                             self.applied_intent = Some((front.id, operation));
                         }
-                        Work::Built(event) if event.error == 0 => {
+                        Work::Built(event) | Work::Removed(event) if event.error == 0 => {
                             self.completed_rap = Some(operation);
                         }
                         Work::Configured(event, _)

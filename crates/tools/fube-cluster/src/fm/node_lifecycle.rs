@@ -567,8 +567,23 @@ impl Ledger {
             .placements
             .get_mut(index)
             .ok_or("unknown NodeDown placement")?;
-        if placement.launch.node != receipt.node {
-            return Err("NodeDown targets a stale or foreign incarnation".into());
+        // An interrupted Hosting release can have a witnessed app before
+        // its profile is admitted. It still needs independent exit evidence.
+        if let Some(inventory) = placement.restart_inventory.as_ref().filter(|inventory| {
+            placement.profile.is_none() && matches!(inventory.app_launch, AppLaunch::Issued)
+        }) {
+            let owner = &inventory
+                .host
+                .as_ref()
+                .ok_or("missing live-observed app owner")?
+                .metadata;
+            let profile = owner
+                .profile
+                .as_ref()
+                .ok_or("missing recovered app profile")?;
+            receipt.validate(&placement.launch, owner.pid, Some(profile))?;
+        } else {
+            receipt.validate_placement(&placement.launch, placement.profile.as_ref())?;
         }
         let failure = NodeFailure {
             index,

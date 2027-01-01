@@ -47,6 +47,7 @@ pub struct LogicalNode {
     active_generation: GenerationNumber,
     recovery_peers: Vec<(BindingId, bool)>,
     replay: Option<replay::Replay>,
+    interrupted_removal: Option<replay::InterruptedRemoval>,
 }
 
 impl LogicalNode {
@@ -62,6 +63,7 @@ impl LogicalNode {
                 active_generation: inner.fm_session().generation,
                 recovery_peers: vec![],
                 replay: None,
+                interrupted_removal: None,
                 inner,
                 phase: RoutePhase::Active,
                 dial: None,
@@ -188,7 +190,7 @@ impl LogicalNode {
         if self.phase == RoutePhase::Active {
             self.recovery_peers = self.inner.peers.iter().map(|p| (p.id, p.live())).collect();
         }
-        self.replay = None;
+        self.revoke_replay();
         self.inner.handover = Handover::LogicalPaused;
         self.phase = RoutePhase::Disconnected;
         self.until = None;
@@ -299,27 +301,32 @@ impl LogicalNode {
         Ok(())
     }
 
-    fn retired_secondary(&self) -> bool {
+    fn inventory_lifecycle_ready(&self) -> bool {
         let snapshot = self.inner.snapshot();
-        !snapshot.fenced
-            && snapshot.committed.is_some_and(|s| {
-                s.phase == ra::Phase::Closed
-                    && !s.fm_primary
-                    && !s.body.service.persisted
-                    && s.local_deleted
-                    && s.fm_stage == ra::FmStage::None
-                    && s.body.replica.current_role == NativeReplicaRole::None
-                    && s.body.replica.state == NativeReplicaState::Dropped
-                    && s.peer_creation
-                        .as_ref()
-                        .is_some_and(|p| p.close_completed && !p.host_down)
-                    && s.reconfiguration.as_ref().is_some_and(|c| {
-                        c.stage == ra::ConfigurationStage::Retiring
-                            && c.error == 0
-                            && c.request.unit.target == 1
-                            && c.request.unit == s.body.unit
-                    })
-            })
+        if snapshot.fenced {
+            return false;
+        }
+        let Some(s) = snapshot.committed else {
+            return true;
+        };
+        if s.phase == ra::Phase::Closed {
+            return !s.fm_primary
+                && !s.body.service.persisted
+                && s.local_deleted
+                && s.fm_stage == ra::FmStage::None
+                && s.body.replica.current_role == NativeReplicaRole::None
+                && s.body.replica.state == NativeReplicaState::Dropped
+                && s.peer_creation
+                    .as_ref()
+                    .is_some_and(|p| p.close_completed && !p.host_down)
+                && s.reconfiguration.as_ref().is_some_and(|c| {
+                    c.stage == ra::ConfigurationStage::Retiring
+                        && c.error == 0
+                        && c.request.unit.target == 1
+                        && c.request.unit == s.body.unit
+                });
+        }
+        s.pending_repair_removal().is_none() && matches!(self.inner.continuation(), Ok(None))
     }
 
     /// Check every participant before sending any GenerationUpdate. A local
@@ -333,7 +340,7 @@ impl LogicalNode {
             && self.inner.peer_command_error().is_none()
             && self.inner.delivery.is_none()
             && self.inner.bindings().all(|b| b.uncertain.is_none())
-            && (self.retired_secondary() || matches!(self.inner.continuation(), Ok(None)))
+            && self.inventory_lifecycle_ready()
     }
 
     pub fn activate_fm(&mut self, expected: BindingId) -> Result<()> {
@@ -471,7 +478,8 @@ impl LogicalNode {
     }
 
     /// The host must confirm predecessor termination, FM acceptance of the
-    /// completed configuration and a separate assignment. A write is not an ACK.
+    /// completed configuration or Idle removal and a separate assignment.
+    /// A write is not an ACK.
     pub fn replace_peer_after_fencing(
         &mut self,
         old: &NodeInstance,
@@ -494,7 +502,10 @@ impl LogicalNode {
                 .inner
                 .core
                 .fm_replies()
-                .any(|(_, reply)| matches!(reply.effect, ra::Effect::DoReconfigurationReply(_)))
+                .any(|(_, reply)| {
+                    matches!(reply.effect, ra::Effect::DoReconfigurationReply(_))
+                        || matches!(&reply.effect, ra::Effect::RemoveReplicaReply(body) if &body.replica.node == old)
+                })
         {
             return Err(PeerReplacementError::Busy);
         }
