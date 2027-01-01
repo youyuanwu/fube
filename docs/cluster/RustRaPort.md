@@ -1881,6 +1881,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R18. [Repeated removal retries before activation](ExternalRaDispatch.md#r18-repeated-removal-retries-before-activation) | Recover repeated interruptions of the same removal while one reply slot remains. | Require the entire proven FIFO prefix. A full queue blocks further takeover without discarding any result. |
 | R19. [Failed RAP removal during FM takeover](ExternalRaDispatch.md#r19-failed-rap-removal-during-fm-takeover) | Explicitly retry the retained removal after a RAP error before or during negotiation. | A Dropped descriptor alone cannot release the inventory barrier. Require successful removal before R13 replay. |
 | R20. [FM takeover before the first repair Idle removal](ExternalRaDispatch.md#r20-fm-takeover-before-the-first-repair-idle-removal) | Reconcile a drained Primary's Ready Idle with the two surviving voters after physical exit. | The successor uses the FM's Add acceptance record, not inventory readiness, to choose the first removal descriptor. |
+| R21. [Unsent Add reply after repair Idle exit](ExternalRaDispatch.md#r21-unsent-add-reply-after-repair-idle-exit) | Replay the completed Add for the exact fenced Idle before issuing the first removal. | The regenerated success cannot admit the exited Idle. Remove it using the unaccepted InBuild descriptor. |
 
 For each increment, port native state-machine cases with the same starting
 state, inputs, timers, committed state and outgoing actions. Use a scripted

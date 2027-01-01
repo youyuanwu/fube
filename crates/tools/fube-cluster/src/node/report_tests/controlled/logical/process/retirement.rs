@@ -1,4 +1,4 @@
-//! R12-R20: replacements exit before admission. Keep the two
+//! R12-R21: replacements exit before admission. Keep the two
 //! voters through explicit removal and reassignment, with or without FM loss.
 use super::*;
 
@@ -8,6 +8,7 @@ mod takeover;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Build {
     Copying,
+    Unsent,
     Unaccepted,
     Accepted,
 }
@@ -68,6 +69,7 @@ pub(crate) enum Cut {
     LateRemovalError,
     BeforeRemovalUnaccepted,
     BeforeRemovalReady,
+    BeforeRemovalUnsent,
 }
 
 impl Cut {
@@ -82,6 +84,7 @@ impl Cut {
             Self::DisconnectedReady => (Accepted, Disconnected),
             Self::BeforeRemovalUnaccepted => (Unaccepted, BeforeRemoval),
             Self::BeforeRemovalReady => (Accepted, BeforeRemoval),
+            Self::BeforeRemovalUnsent => (Build::Unsent, BeforeRemoval),
             Self::Cancelled => (Copying, DuringRemoval(Removal::Cancelled)),
             Self::Removing => (Unaccepted, DuringRemoval(Removal::Removing)),
             Self::Unsent => (Accepted, DuringRemoval(Removal::Unsent)),
@@ -120,7 +123,7 @@ pub(super) async fn exercise(
     let build::Attempt {
         mut idle,
         request,
-        reply,
+        mut reply,
         expected,
     } = build::start(ledger, lost, primary, voter, executable, stage, predecessor).await?;
     if stage == Build::Accepted {
@@ -147,10 +150,18 @@ pub(super) async fn exercise(
     if before_removal {
         assert!(!ledger.repair.as_ref().unwrap().build.cancelled);
         assert!(ledger.start_repair_configuration(Instant::now())?.is_none());
+        assert!(ledger
+            .idle_retry(leader, Instant::now() + Duration::from_secs(11))
+            .is_none());
         Box::pin(takeover::recover_before_removal(
-            primary, voter, &exited, &survivors, &request,
+            primary, voter, &exited, &survivors, &request, stage,
         ))
         .await?;
+        if stage == Build::Unsent {
+            assert!(reply.is_none());
+            reply = primary.traffic.idle_adds.pop();
+            assert!(primary.traffic.idle_adds.is_empty());
+        }
         assert!(ledger.prepare_node_restart(lost).is_err());
     }
     let remove = removal_request(ledger, leader, stage, &request, reply)?;
@@ -211,7 +222,7 @@ fn removal_request(
 ) -> Result<RemoveReplica> {
     let accepted = match stage {
         Build::Copying => None,
-        Build::Unaccepted => {
+        Build::Unsent | Build::Unaccepted => {
             ledger.idle_reply(leader, reply.unwrap())?;
             assert!(ledger.repair.as_ref().unwrap().build.reply.is_none());
             None

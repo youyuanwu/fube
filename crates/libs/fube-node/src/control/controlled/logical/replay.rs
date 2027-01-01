@@ -125,6 +125,8 @@ impl LogicalNode {
 
     /// The host must confirm physical exit and commit the loss of this exact
     /// placement. A closed link alone does not authorize replay or replacement.
+    /// Replaying a completed repair Add only regenerates the held result.
+    /// The exited Idle still requires explicit removal, not admission.
     pub fn authorize_replay_after_peer_exit(
         &mut self,
         binding: BindingId,

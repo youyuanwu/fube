@@ -118,7 +118,7 @@ impl Original {
         } else {
             primary.input(message).await?;
         }
-        self.drive_until(primary, voter, |traffic, host| {
+        self.drive_until(primary, voter, None, |traffic, host| {
             done(if remote_primary {
                 traffic
             } else {
@@ -137,6 +137,7 @@ impl Original {
         &mut self,
         primary: &mut Participant,
         voter: &mut Participant,
+        hold_primary: Option<ActionKind>,
         done: impl Fn(&Traffic, &Participant) -> bool,
     ) -> Result<()> {
         let until = Instant::now() + Duration::from_secs(12);
@@ -160,6 +161,9 @@ impl Original {
                 }
 
                 if let Some(action) = host.owner.control().offers().into_iter().next() {
+                    if !reverse && Some(action.kind) == hold_primary {
+                        continue;
+                    }
                     match &action.destination {
                         Destination::Peer(target) if target == &self.launch.node => {
                             host.write_action(&action).await?;

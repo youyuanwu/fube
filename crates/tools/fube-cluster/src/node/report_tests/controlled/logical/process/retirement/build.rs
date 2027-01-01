@@ -56,12 +56,16 @@ pub(super) async fn start(
     if copying {
         fs::write(work.join("local-copy-state.block"), b"hold").map_err(err)?;
     }
-    let reached = |p: &Participant| {
-        if copying {
-            work.join("local-copy-state.held").exists()
-        } else {
-            !p.traffic.idle_adds.is_empty()
-        }
+    let hold = (stage == Build::Unsent).then_some(ActionKind::AddReplicaReply);
+    let reached = |p: &Participant| match stage {
+        Build::Copying => work.join("local-copy-state.held").exists(),
+        Build::Unsent => p
+            .owner
+            .control()
+            .offers()
+            .iter()
+            .any(|a| Some(a.kind) == hold),
+        Build::Unaccepted | Build::Accepted => !p.traffic.idle_adds.is_empty(),
     };
     let mut tick = Instant::now();
     for attempt in 0..4 {
@@ -69,7 +73,7 @@ pub(super) async fn start(
             .input(add_replica_message(&build, &launch.generation).map_err(err)?)
             .await?;
         let retry_at = Instant::now() + Duration::from_millis(100);
-        idle.drive_until(primary, voter, |_, p| {
+        idle.drive_until(primary, voter, hold, |_, p| {
             reached(p)
                 || (leader == 0
                     && attempt < 3
@@ -110,7 +114,15 @@ pub(super) async fn start(
     assert_eq!(opened.error, 0);
     assert_eq!(remote.ready, !copying);
     let reply = primary.traffic.idle_adds.pop();
-    assert_eq!(reply, remote.add_reply());
+    if stage == Build::Unsent {
+        assert!(reply.is_none());
+        let ready = remote.add_reply().unwrap();
+        let mut held = primary.owner.control().pending_fm_replies();
+        assert!(held.next().unwrap().matches_add_replica(&ready));
+        assert!(held.next().is_none());
+    } else {
+        assert_eq!(reply, remote.add_reply());
+    }
     assert!(primary.traffic.idle_adds.is_empty());
     let mut dropped = opened.replica.clone();
     dropped.state = NativeReplicaState::Dropped;

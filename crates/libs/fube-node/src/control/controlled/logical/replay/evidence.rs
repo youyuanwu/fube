@@ -28,18 +28,13 @@ impl LogicalNode {
         let idle = state.remote_idle(&old.node)?;
         let removal = idle.removal.as_ref()?;
         let opened = idle.reply.as_ref()?;
-        let mut stable = state.configuration.clone()?;
-        if state.phase != ra::Phase::Ready
-            || !state.fm_primary
+        if !state.fm_primary
             || state.body.service.persisted
-            || !self.inner.ingress.local.matches(&state.body.replica)
             || state.body.replica.current_role != NativeReplicaRole::Primary
-            || stable.unit != state.body.unit
-            || stable.service != state.body.service
             || idle.ready
             || idle.fm_request.as_deref() != Some(&idle.body.replica.0)
-            || idle.body.replica.0.unit != stable.unit
-            || idle.body.replica.0.service != stable.service
+            || idle.body.replica.0.unit != state.body.unit
+            || idle.body.replica.0.service != state.body.service
             || opened.error != 0
             || !old.matches(&opened.replica)
             || removal.body != state.body
@@ -50,18 +45,36 @@ impl LogicalNode {
         {
             return None;
         }
-        // InDrop is still in the Primary's view until RAP succeeds. Compare
-        // the other two members with the completed original loss, not A.2.
-        if removal.result != Some(0) {
-            let index = stable
-                .replicas
-                .0
-                .iter()
-                .position(|r| r == &removal.replica)?;
+        let in_drop = (removal.result != Some(0)).then_some(&removal.replica);
+        self.repair_survivors(state, old, in_drop)
+            .then_some(removal)
+    }
+
+    fn repair_survivors(
+        &self,
+        state: &ra::EntityState,
+        old: &Placement,
+        extra: Option<&Replica>,
+    ) -> bool {
+        let Some(mut stable) = state.configuration.clone() else {
+            return false;
+        };
+        if state.phase != ra::Phase::Ready
+            || !self.inner.ingress.local.matches(&state.body.replica)
+            || stable.unit != state.body.unit
+            || stable.service != state.body.service
+        {
+            return false;
+        }
+        // Ready and InDrop Idles still appear in the Primary's configuration.
+        // Exclude only the exact descriptor when proving the two survivors.
+        if let Some(replica) = extra {
+            let Some(index) = stable.replicas.0.iter().position(|r| r == replica) else {
+                return false;
+            };
             stable.replicas.0.remove(index);
         }
         self.completed_peer_loss(state, old, &stable, LostPeer::RepairIdle)
-            .then_some(removal)
     }
 
     fn completed_peer_loss(
@@ -167,7 +180,7 @@ impl LogicalNode {
                         })
                 })
             }
-            ra::Effect::AddReplicaReply(reply) if reply.error == 0 && exited.is_none() => {
+            ra::Effect::AddReplicaReply(reply) if reply.error == 0 => {
                 state.remote_idle(&reply.replica.node).is_some_and(|r| {
                     r.fm_operation.is_some()
                         && r.fm_operation == applied
@@ -179,6 +192,14 @@ impl LogicalNode {
                             .as_ref()
                             .is_some_and(|b| b.result == Some(0) && b.body == state.body)
                         && r.add_reply().as_ref() == Some(reply)
+                        && exited.is_none_or(|old| {
+                            old.matches(&reply.replica)
+                                && old.matches(&r.body.replica.0.replica)
+                                && reply.replica.current_role == NativeReplicaRole::Idle
+                                && reply.replica.state == NativeReplicaState::Ready
+                                && r.fm_request.as_deref() == Some(&r.body.replica.0)
+                                && self.repair_survivors(state, old, Some(&reply.replica))
+                        })
                 })
             }
             ra::Effect::DoReconfigurationReply(reply) if reply.error == 0 => {

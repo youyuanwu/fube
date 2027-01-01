@@ -7292,6 +7292,14 @@ async fn logical_node_recovers_before_first_repair_idle_removal() {
     }
 }
 
+#[tokio::test]
+async fn logical_node_recovers_unsent_add_after_repair_idle_exit() {
+    use logical::process::Cut;
+    for loss in [Loss::PrimaryExit, Loss::SecondaryExit] {
+        logical_process_case(loss, &[Cut::BeforeRemovalUnsent]).await;
+    }
+}
+
 async fn logical_process_case(loss: Loss, cuts: &[logical::process::Cut]) {
     let fixture = Fixture::new("logical-process");
     let (mut cluster, launches) = logical_launches(&fixture);

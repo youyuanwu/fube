@@ -1038,11 +1038,12 @@ establish all of the following:
    before superseding anything. On revocation or changed evidence, discard
    the permission, retain the held result and refuse activation.
 
-R10 applies only to replay of the completed configuration. [R13](#r13-fm-takeover-during-repair-idle-retirement)
-separately qualifies removal of a later repair Idle.
-It never excuses a missing copy target, replacement awaiting admission or
-required survivor. It supplies no peer vote, report ACK, deletion proof or
-placement authority. Keep build replay and configured links unchanged.
+R10 applies only to replay of the completed configuration. For a later
+repair Idle, [R13](#r13-fm-takeover-during-repair-idle-retirement) covers
+removal and [R21](#r21-unsent-add-reply-after-repair-idle-exit) covers an
+already completed build. None of these exceptions excuses a missing
+target during copy or a missing required survivor. They supply no peer
+vote, report ACK, deletion proof or placement authority.
 
 ### R10b. Replace the fenced peer
 
@@ -1348,6 +1349,33 @@ and without prior FM acceptance of the Add reply.
 
 This case requires the earlier Add reply to have been written. It does
 not authorize discard of an unsent reply or an unfinished copy.
+
+## R21. Unsent Add reply after repair Idle exit
+
+As in [R20](#r20-fm-takeover-before-the-first-repair-idle-removal), A.2
+exits before admission or cancellation. This time B still holds the sole
+successful `AddReplicaReply`. After verified Node and application exit,
+retain the closed binding and reconcile the Ready Idle separately from
+the two voters. Neither activation nor `RemoveReplica` can retire the Add.
+
+1. Call `authorize_replay_after_peer_exit` with the held action and A.2's
+   exact placement and binding. The [Node](../../crates/libs/fube-node/src/control/controlled/logical/replay/evidence.rs)
+   checks the original FM request, successful RAP build and exact Ready
+   descriptor. Excluding only that descriptor must recover the completed
+   two-voter configuration from the earlier loss of A.1.
+2. Replay the original InBuild `AddReplica` under the successor generation.
+   This is a request for the cached result, not an ordinary build retry:
+   NodeDown still blocks `idle_retry`. Activate only after the applied
+   retry produces an identical reply on a fresh ticket. Send only that
+   new action. No new peer Open or RAP build is needed.
+3. The FM cannot accept the reply for the fenced destination. Explicitly
+   cancel and remove A.2 using the original InBuild descriptor. Require
+   the matching Dropped result before reassignment.
+
+The [process cases](../../crates/tools/fube-cluster/src/node/report_tests/controlled/logical/process/retirement/takeover.rs)
+first try a premature removal, then recover the preserved action on a
+fresh route under both Primary histories. This does not cover unfinished
+copy or multiple held Add replies.
 
 ## Downstream integration: Kuberic
 
