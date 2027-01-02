@@ -2,7 +2,8 @@ use super::*;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Redirect {
-    Drained,
+    RecommenderFirst,
+    SelectedFirst,
     Held,
     Reserved,
     Rebound,
@@ -37,6 +38,57 @@ async fn recommendation(b: &mut Participant, c: &mut Participant) -> Result<Conf
     Ok(change)
 }
 
+async fn cross_retry(b: &mut Participant, c: &mut Participant) -> Result<()> {
+    // The local Node uses a wall-clock 15-second retry, not Tokio's test clock.
+    tokio::time::sleep(Duration::from_secs(15)).await;
+    pump(b, c, |p, v| {
+        !p.owner.pending().executing && !v.owner.pending().executing
+    })
+    .await?;
+    assert!(b.owner.pending().actions.is_empty());
+    assert!(c.owner.pending().actions.is_empty());
+    Ok(())
+}
+
+async fn inventory(host: &mut Participant, expected: &ra::EntityState) -> Result<()> {
+    let unit = host.inventory().await?.ok_or("missing E1 inventory")?;
+    assert_eq!(host.owner.pending().uploads, 0);
+    assert_eq!(
+        host.owner.control().generation_state().send,
+        host.launch.generation.number
+    );
+    assert_eq!(unit.unit, expected.body.unit);
+    assert_eq!(unit.service, expected.body.service);
+    assert!(!unit.report_from_primary && !unit.local_deleted);
+    assert_eq!(unit.intermediate, Epoch::default());
+    assert_eq!(unit.replicas.0.len(), 3);
+    for replica in &expected.configuration.as_ref().unwrap().replicas.0 {
+        let mut projected = replica.clone();
+        projected.first_lsn = -1;
+        projected.last_lsn = -1;
+        assert!(unit
+            .replicas
+            .0
+            .iter()
+            .any(|info| info.description == projected
+                && info.intermediate_role == NativeReplicaRole::None));
+    }
+    Ok(())
+}
+
+async fn applied(b: &mut Participant, c: &mut Participant, last: i64) -> Result<()> {
+    pump(b, c, |host, _| {
+        idle_observation(host.owner.control()).is_some_and(|observation| {
+            let provider = observation.provider;
+            provider.last == last
+                && !provider.copy_in_progress
+                && provider.results.get("primary-write") == Some(&1)
+                && (last == 1 || provider.results.get("primary-write-2") == Some(&2))
+        })
+    })
+    .await
+}
+
 pub(super) async fn exercise(
     b: &mut Participant,
     c: &mut Participant,
@@ -46,28 +98,14 @@ pub(super) async fn exercise(
 ) -> Result<()> {
     let action = wait_for(c, b, ActionKind::GetLsnReply).await?;
     assert!(!b.owner.inventory_ready());
-    // Exercise the route independently of data-plane skew. Only the first
-    // peer sample is injected; the redirected election uses real RAP status.
-    c.write_action(&action).await?;
-    let frame = b
-        .peer
-        .receive(wire::deadline())
-        .await?
-        .ok_or("missing progress")?;
-    let (mut sample, header) = decode_get_lsn_reply(&frame.message).map_err(err)?;
-    sample.replica.replica.last_lsn += 1;
-    c.peer
-        .send(get_lsn_reply_message(&sample, &header).map_err(err)?)
-        .await?;
-    let frame = b
-        .peer
-        .receive(wire::deadline())
-        .await?
-        .ok_or("missing injected progress")?;
-    assert!(matches!(
-        b.owner.admit_peer(b.peer_id, frame)?,
-        Admission::Accepted
-    ));
+    c.dispatch(Some(b), action).await?;
+    let queried = c.owner.control().snapshot().committed.unwrap();
+    let query = queried.progress_query.as_ref().ok_or("missing E1 query")?;
+    assert_eq!(query.source, b.launch.node);
+    assert_eq!(query.request.unit, first.configuration.unit);
+    let reply = query.reply.as_ref().ok_or("missing E1 reply")?;
+    let selected = &reply.replica.replica;
+    assert_eq!((selected.first_lsn, selected.last_lsn), (1, 1));
     if matches!(cut, Redirect::Held | Redirect::Reserved) {
         let action = wait_for(b, c, ActionKind::ChangeConfiguration).await?;
         let held = b.owner.pending().actions;
@@ -94,6 +132,23 @@ pub(super) async fn exercise(
         .ok_or("redirect rejected")?;
     let next = ledger.swap.as_ref().unwrap().body.clone();
     let before = b.owner.control().snapshot().committed.unwrap();
+    let election = before.swap.as_ref().ok_or("missing E1 election")?;
+    assert_eq!(election.intent, first.configuration);
+    assert_eq!(election.local_progress.as_ref().unwrap().last_lsn, 0);
+    assert_eq!(
+        election.remote_progress.as_slice(),
+        std::slice::from_ref(reply)
+    );
+    assert_eq!(election.change.as_ref(), Some(&report));
+    assert_eq!(
+        next.configuration.unit.previous,
+        first.configuration.unit.previous
+    );
+    assert!(next.configuration.replicas.0.iter().any(|r| {
+        r.node == c.launch.node
+            && r.current_role == NativeReplicaRole::Primary
+            && (r.first_lsn, r.last_lsn) == (1, 1)
+    }));
     assert_eq!(
         before
             .redirect_survivor()
@@ -102,30 +157,27 @@ pub(super) async fn exercise(
         c.launch.node
     );
     assert!(b.owner.pending().drained);
-    b.reconnect().await?;
-    c.reconnect().await?;
-    if cut == Redirect::Drained {
-        // Cross the Node's 15-second retry without delivering any FM intent.
-        tokio::time::sleep(Duration::from_secs(15)).await;
-        pump(b, c, |p, v| {
-            !p.owner.pending().executing && !v.owner.pending().executing
-        })
-        .await?;
-        assert!(b.owner.pending().actions.is_empty());
+    b.disconnect().await?;
+    c.disconnect().await?;
+    if cut == Redirect::SelectedFirst {
+        cross_retry(b, c).await?;
+        c.connect_successor().await?;
+        b.connect_successor().await?;
+    } else {
+        b.connect_successor().await?;
+        c.connect_successor().await?;
+        if cut == Redirect::RecommenderFirst {
+            cross_retry(b, c).await?;
+        }
     }
     assert!(b.owner.inventory_ready() && c.owner.inventory_ready());
-    let inventory = b.inventory().await?.ok_or("missing B inventory")?;
-    assert_eq!(inventory.unit, first.configuration.unit);
-    assert!(!inventory.report_from_primary);
-    assert_eq!(inventory.replicas.0.len(), 3);
-    for r in &before.configuration.as_ref().unwrap().replicas.0 {
-        assert!(inventory
-            .replicas
-            .0
-            .iter()
-            .any(|info| info.description == *r));
+    if cut == Redirect::SelectedFirst {
+        inventory(c, &queried).await?;
+        inventory(b, &before).await?;
+    } else {
+        inventory(b, &before).await?;
+        inventory(c, &queried).await?;
     }
-    c.inventory().await?.ok_or("missing C inventory")?;
     if cut == Redirect::Rebound {
         close_pair(b, c).await?;
         reconnect_pair(b, c).await?;
@@ -133,8 +185,8 @@ pub(super) async fn exercise(
         assert!(b.owner.activate_fm(b.fm_id).is_err());
         return Ok(());
     }
-    c.owner.activate_fm(c.fm_id)?;
     if cut == Redirect::Superseded {
+        c.owner.activate_fm(c.fm_id)?;
         c.input(do_reconfiguration_message(&next, &c.launch.generation).map_err(err)?)
             .await?;
         let answer = wait_for(b, c, ActionKind::GetLsnReply).await?;
@@ -152,35 +204,84 @@ pub(super) async fn exercise(
         assert!(b.owner.activate_fm(b.fm_id).is_err());
         return Ok(());
     }
-    b.owner.activate_fm(b.fm_id)?;
+    if cut == Redirect::SelectedFirst {
+        c.owner.activate_fm(c.fm_id)?;
+        b.owner.activate_fm(b.fm_id)?;
+        cross_retry(b, c).await?;
+    } else {
+        b.owner.activate_fm(b.fm_id)?;
+        c.owner.activate_fm(c.fm_id)?;
+    }
+    assert_eq!(
+        c.owner
+            .control()
+            .snapshot()
+            .committed
+            .unwrap()
+            .progress_query,
+        queried.progress_query
+    );
     assert_eq!(
         b.owner.control().snapshot().committed.unwrap().swap,
         before.swap
     );
     assert_eq!(b.calls("role Primary"), 0);
     assert_eq!(c.calls("role Primary"), 0);
+    assert!(ledger.placements[2].endpoint.is_none());
     b.input(do_reconfiguration_message(&first, &b.launch.generation).map_err(err)?)
         .await?;
-    assert_eq!(recommendation(b, c).await?, report);
+    let replay = recommendation(b, c).await?;
+    assert_eq!(replay, report);
+    assert!(ledger
+        .change_configuration(1, replay, Instant::now())?
+        .is_none());
+    assert_eq!(ledger.swap.as_ref().unwrap().body, next);
     assert_eq!(
         b.owner.control().snapshot().committed.unwrap().swap,
         before.swap
     );
     c.input(do_reconfiguration_message(&next, &c.launch.generation).map_err(err)?)
         .await?;
+    let answer = wait_for(b, c, ActionKind::GetLsnReply).await?;
+    let responding = b.owner.control().snapshot().committed.unwrap();
+    let fresh = responding
+        .progress_query
+        .as_ref()
+        .ok_or("missing E2 query")?;
+    assert_eq!(fresh.source, c.launch.node);
+    assert_eq!(fresh.request.unit, next.configuration.unit);
+    assert_eq!(fresh.reply.as_ref().unwrap().replica.replica.last_lsn, 0);
+    b.dispatch(Some(c), answer).await?;
     pump(b, c, |_, host| host.traffic.configuration.is_some()).await?;
-    ledger.configuration_reply(2, c.traffic.configuration.take().unwrap())?;
+    let promoted = c.owner.control().snapshot().committed.unwrap();
+    let completed = promoted.swap.as_ref().ok_or("missing E2 election")?;
+    assert_eq!(completed.intent, next.configuration);
+    assert_eq!(completed.stage, ra::SwapStage::Complete);
+    assert_eq!(completed.local_progress.as_ref().unwrap().last_lsn, 1);
+    assert_eq!(completed.remote_progress.as_slice(), fresh.reply.as_slice());
+    let result = c.traffic.configuration.take().unwrap();
+    assert_eq!(result.error, 0);
+    assert_eq!(result.replicas.0.len(), 2);
+    assert!(result
+        .replicas
+        .0
+        .iter()
+        .all(|r| (r.first_lsn, r.last_lsn) == (-1, -1)));
+    ledger.configuration_reply(2, result)?;
     let endpoint = ledger.placements[2]
         .endpoint
         .as_ref()
         .ok_or("C did not complete E2")?;
     assert!(data_request(endpoint, b"read\n")
         .await?
-        .contains("committed=2"));
-    assert!(data_request(endpoint, b"write-final\n")
+        .contains("committed=1 value=acknowledged"));
+    applied(b, c, 1).await?;
+    assert!(data_request(endpoint, b"write-more\n")
         .await?
-        .contains("committed=3"));
+        .contains("committed=2 value=continued"));
+    applied(b, c, 2).await?;
     assert_eq!(b.calls("open"), 1);
+    assert_eq!(c.calls("open"), 1);
     assert_eq!(b.calls("role Primary"), 0);
     assert_eq!(c.calls("role Primary"), 1);
     Ok(())

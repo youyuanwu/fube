@@ -1890,7 +1890,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R24. [FM removal instead of Add replay](ExternalRaDispatch.md#r24-fm-removal-instead-of-add-replay) | The successor sends `RemoveReplica` for a down repair Idle with a held Add success. | Committed removal makes the Add obsolete. A delayed Add cannot admit the Idle or acknowledge removal. |
 | R25. [FM-owned repair retirement](ExternalRaDispatch.md#r25-fm-owned-repair-retirement) | Use the FM's pending Dropped/down request across all volatile 3/2 retirement cases. | A fresh FM command retries unfinished RAP work. No host-local retry is needed. |
 | R26. [Idempotent Idle removal](#r26-idempotent-idle-removal) | Echo the incoming descriptor when the Idle is absent, including after successful RAP removal. | Validate the original RAP result and each retry echo by operation, not by equality of successive replies. |
-| R27. [Redirect before dispatch](#r27-redirect-before-dispatch) | R27a aligns volatile failover with SF. R27b allows logical handover after a drained recommendation. | R27c: qualify both survivor orders and corroborate real unequal progress across FM loss. |
+| R27. [Redirect before dispatch](#r27-redirect-before-dispatch) | R27a aligns volatile failover with SF. R27b allows logical handover after a drained recommendation. | R27c covers both survivor orders and real unequal progress across FM route loss. Kuberic owns the accepted decision. |
 
 For each increment, port native state-machine cases with the same starting
 state, inputs, timers, committed state and outgoing actions. Use a scripted
@@ -4424,11 +4424,12 @@ A has exited, B recommended C at E1, and FM accepted E2 before C received
    in-flight or uncertain delivery, unresolved lifecycle work, data loss,
    planned swaps and persisted replicas. Do not relax ordinary rebind or
    treat the recommendation as a completed promotion.
-3. **R27c: process qualification (planned).** Exercise both survivor orders
-   across retry intervals, one acknowledged LFUM per survivor, explicit E1
-   replay and one fresh E2 election at C. Reject stale or conflicting
-   evidence. Kuberic owns the accepted decision, exit proof, comparison of
-   both histories and dispatch barrier. Neither LFUM nor its ACK is a vote.
+3. **R27c: process qualification.** The [process cases](../../crates/tools/fube-cluster/src/node/report_tests/controlled/logical/process/redirect.rs)
+   use real B/C progress of 0/1, both survivor orders, one acknowledged
+   LFUM per survivor, explicit E1 replay and a fresh E2 election at C.
+   Verify B catches up and participates in the next write without reopening.
+   Kuberic owns the accepted decision, exit proof, comparison of both
+   histories and dispatch barrier. Neither LFUM nor its ACK is a vote.
 
 #### Action inventory and ownership
 

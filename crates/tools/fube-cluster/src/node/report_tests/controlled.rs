@@ -158,6 +158,15 @@ impl<O> Host<O> {
     }
 }
 
+fn idle_observation(owner: &ControlledNode) -> Option<crate::status::ProviderObservation> {
+    owner
+        .application_logs()
+        .iter()
+        .rev()
+        .find_map(|line| line.split_once("LOCAL_IDLE_DATA ").map(|(_, data)| data))
+        .and_then(|data| serde_json::from_str(data).ok())
+}
+
 impl Host {
     async fn new(launch: &Launch, peer: Link, lease: Option<Duration>) -> Result<Self> {
         Self::attach(
@@ -319,19 +328,13 @@ impl Host {
     }
 
     fn observed(&self, role: &str, last: i64) -> bool {
-        self.owner
-            .application_logs()
-            .iter()
-            .rev()
-            .find_map(|line| line.split_once("LOCAL_IDLE_DATA ").map(|(_, data)| data))
-            .and_then(|data| serde_json::from_str::<crate::status::ProviderObservation>(data).ok())
-            .is_some_and(|data| {
-                data.details["role"] == role
-                    && data.details["write"] != "Granted"
-                    && data.provider.last == last
-                    && !data.provider.copy_in_progress
-                    && data.provider.results.get("primary-write") == Some(&1)
-            })
+        idle_observation(&self.owner).is_some_and(|data| {
+            data.details["role"] == role
+                && data.details["write"] != "Granted"
+                && data.provider.last == last
+                && !data.provider.copy_in_progress
+                && data.provider.results.get("primary-write") == Some(&1)
+        })
     }
 
     fn callbacks(&self, name: &str) -> usize {

@@ -230,8 +230,18 @@ async fn exercise(
         .await?;
     let reply = traffic.add_reply.take().ok_or("missing AddPrimaryReply")?;
     let endpoint = reply.replica.service_endpoint.clone();
+    let redirect = matches!(loss, Loss::Redirect(_));
+    if redirect {
+        fs::write(
+            primary.work().join("local-drop-replication-from"),
+            &reply.replica.replication_endpoint,
+        )
+        .map_err(err)?;
+    }
     ledger.reply(0, reply, false)?;
-    seed_write(primary, &endpoint).await?;
+    if !redirect {
+        seed_write(primary, &endpoint).await?;
+    }
     for destination in 1..=2 {
         let build = ledger.request_idle_on(destination, Instant::now())?;
         let traffic = old
@@ -254,12 +264,16 @@ async fn exercise(
         )
         .await?;
     ledger.configuration_reply(0, traffic.configuration.take().unwrap())?;
-    if ledger.configuration_status()["ready"] != true
-        || !data_request(&endpoint, b"write-more\n")
-            .await?
-            .contains("committed=2")
+    if ledger.configuration_status()["ready"] != true {
+        return Err("three-voter admission failed".into());
+    }
+    if redirect {
+        seed_write(primary, &endpoint).await?;
+    } else if !data_request(&endpoint, b"write-more\n")
+        .await?
+        .contains("committed=2")
     {
-        return Err("three-voter admission or write failed".into());
+        return Err("three-voter write failed".into());
     }
     let proof = old.kill().await?;
     let closed = primary.close_extra().await?;

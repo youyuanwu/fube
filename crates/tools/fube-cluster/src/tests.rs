@@ -7211,7 +7211,15 @@ async fn logical_process(loss: Loss) {
 #[tokio::test]
 async fn logical_node_hands_over_only_a_drained_redirect_on_the_original_binding() {
     use logical::process::Redirect;
-    for cut in [Redirect::Held, Redirect::Reserved, Redirect::Rebound, Redirect::Superseded, Redirect::Drained] {
+    for cut in [Redirect::Held, Redirect::Reserved, Redirect::Rebound, Redirect::Superseded] {
+        logical_process(Loss::Redirect(cut)).await;
+    }
+}
+
+#[tokio::test]
+async fn logical_node_redirect_handover_preserves_the_acknowledged_write_in_both_orders() {
+    use logical::process::Redirect;
+    for cut in [Redirect::RecommenderFirst, Redirect::SelectedFirst] {
         logical_process(Loss::Redirect(cut)).await;
     }
 }

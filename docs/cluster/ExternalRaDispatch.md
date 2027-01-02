@@ -1507,10 +1507,21 @@ request to C begins the next election. The host must independently prove
 A's exit, the accepted redirect and both survivors' histories before
 dispatch; neither a local write nor LFUM proves FM acceptance.
 
-The [R27b process fixture](../../crates/tools/fube-cluster/src/node/report_tests/controlled/logical/process/redirect.rs)
-injects the E1 peer range to isolate routing. It uses real RAP status for
-E2 and checks the subsequent replicated write. This is not evidence of
-matching unequal E1 histories on both survivors; that is the R27c gate.
+The [R27c process fixture](../../crates/tools/fube-cluster/src/node/report_tests/controlled/logical/process/redirect.rs)
+admits three empty replicas. B's qualification transport drops replication
+from A's exact actor, not copy or control traffic. A and C acknowledge the
+first write. After A exits, B reports LSN 0 and C reports `[1,1]` through
+the ordinary RAP and peer exchange. Compare B's retained peer result with
+C's reply, including deactivation history. Both LFUMs omit progress and
+neither claims Primary: B reports A Dropped, C still has the old roster.
+
+Connect, upload and activate in both survivor orders. Cross the Node retry
+interval while disconnected, negotiating and active without an unsolicited
+recommendation. Retry E1 explicitly and verify the delayed report cannot
+change E2. C's new query must reach B before promotion. Read back the first
+write at C, observe B applying it and then commit another write through
+both replicas. The test replaces the FM routes with the decision retained
+by the fixture; durable operator recovery remains Kuberic's responsibility.
 
 ## Downstream integration: Kuberic
 

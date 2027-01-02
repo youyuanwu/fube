@@ -22,6 +22,9 @@ pub struct Settings {
     pub copies: usize,
     pub retry: Duration,
     pub callback_timeout: Duration,
+    /// Simulate a one-way replication partition without blocking copy or control traffic.
+    #[cfg(feature = "qualification")]
+    pub drop_replication_from: Option<crate::wire::Actor>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -37,6 +40,8 @@ impl Default for Settings {
             copies: 64,
             retry: Duration::from_millis(250),
             callback_timeout: Duration::from_secs(8),
+            #[cfg(feature = "qualification")]
+            drop_replication_from: None,
         }
     }
 }

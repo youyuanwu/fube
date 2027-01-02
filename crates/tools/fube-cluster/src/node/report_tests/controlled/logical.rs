@@ -139,10 +139,14 @@ impl Participant {
         Ok(())
     }
 
-    async fn reconnect(&mut self) -> Result<()> {
+    async fn disconnect(&mut self) -> Result<()> {
         self.owner.revoke_fm(self.fm_id, wire::deadline())?;
         self.expect(RouteEvent::Control(ControlEvent::Closed(self.fm_id)))
-            .await?;
+            .await
+    }
+
+    async fn reconnect(&mut self) -> Result<()> {
+        self.disconnect().await?;
         self.connect_successor().await
     }
 

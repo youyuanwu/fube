@@ -231,6 +231,19 @@ impl IStatefulServiceReplica for StatefulReplica {
                 let memory = provider.memory.clone();
                 *self.memory.lock().unwrap() = Some(memory.clone());
                 marker("LOCAL_DATA_PROVIDER acquired");
+                let fault = self
+                    .resource
+                    .resource
+                    .with_file_name("local-drop-replication-from");
+                let drop_replication_from = match std::fs::read_to_string(&fault) {
+                    Ok(endpoint) => {
+                        let actor = endpoint.parse::<fube_data::wire::Endpoint>()?.actor;
+                        std::fs::remove_file(fault)?;
+                        Some(actor)
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(error) => return Err(error.into()),
+                };
                 let control = native.create_replicator(
                     partition.clone(),
                     provider,
@@ -245,7 +258,10 @@ impl IStatefulServiceReplica for StatefulReplica {
                         advertised_ip: None,
                         actor_incarnation: uuid::Uuid::new_v4(),
                     },
-                    fube_data::Settings::default(),
+                    fube_data::Settings {
+                        drop_replication_from,
+                        ..Default::default()
+                    },
                 )?;
                 marker(&format!(
                     "LOCAL_DATA constructed endpoint={}",

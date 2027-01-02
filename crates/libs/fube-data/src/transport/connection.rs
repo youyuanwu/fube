@@ -151,6 +151,13 @@ impl IngressServiceImpl {
             return Err(Error::Protocol("packet source differs from ListenInstance"));
         }
         validate_operation_limits(&packet, &self.network.settings)?;
+        #[cfg(feature = "qualification")]
+        if self.network.settings.drop_replication_from == Some(packet.from.actor)
+            && matches!(packet.body, Body::Replication { .. })
+        {
+            self.network.note("incoming_drop", "qualification".into());
+            return Ok(());
+        }
         {
             let mut routes = self.network.routes.lock().unwrap();
             let full = routes.len() >= self.network.settings.connections;
