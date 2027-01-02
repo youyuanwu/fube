@@ -342,6 +342,11 @@ async fn drive_group(
             ));
         }
         for index in 0..hosts.len() {
+            // A pending RA commit can invalidate an offer before start_send
+            // rechecks it. Keep driving the sender until its local work settles.
+            if hosts[index].owner.pending().executing {
+                continue;
+            }
             let Some(action) = hosts[index].owner.control().offers().into_iter().next() else {
                 continue;
             };

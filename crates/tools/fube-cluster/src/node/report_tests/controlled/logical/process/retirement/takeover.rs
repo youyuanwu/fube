@@ -422,6 +422,17 @@ pub(super) async fn recover_removal(
     Ok(())
 }
 
+fn removal_ready(primary: &Participant) -> bool {
+    // The reply can be offered before the Node finishes draining control work.
+    primary.owner.inventory_ready()
+        && primary
+            .owner
+            .control()
+            .offers()
+            .iter()
+            .any(|a| a.kind == ActionKind::RemoveReplicaReply)
+}
+
 async fn begin_removal(
     primary: &mut Participant,
     voter: &mut Participant,
@@ -443,11 +454,7 @@ async fn begin_removal(
                 fs::read_to_string(work.join("local-idle-removal.held"))
                     .is_ok_and(|id| id == old.replica.to_string())
             } else {
-                p.owner
-                    .control()
-                    .offers()
-                    .iter()
-                    .any(|a| a.kind == ActionKind::RemoveReplicaReply)
+                removal_ready(p)
             }
         })
         .await?;
@@ -700,15 +707,7 @@ async fn recover_written(
     primary
         .input(remove_replica_message(remove, &primary.launch.generation).map_err(err)?)
         .await?;
-    pump(primary, voter, |p, _| {
-        p.owner.inventory_ready()
-            && p.owner
-                .control()
-                .offers()
-                .iter()
-                .any(|a| a.kind == ActionKind::RemoveReplicaReply)
-    })
-    .await?;
+    pump(primary, voter, |p, _| removal_ready(p)).await?;
     let offers = primary.owner.control().offers();
     let [retry] = offers.as_slice() else {
         return Err("expected one regenerated removal result".into());
