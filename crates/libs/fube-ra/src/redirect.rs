@@ -1,6 +1,31 @@
 //! A completed Phase 1 recommendation is not a completed promotion.
 use super::*;
 
+/// A validated E1 result, not a delivery receipt or a grant to promote.
+pub struct RedirectEvidence {
+    original: Arc<EntityState>,
+}
+
+impl RedirectEvidence {
+    pub fn capture(snapshot: Snapshot) -> Option<Self> {
+        let original = snapshot.committed.filter(|_| !snapshot.fenced)?;
+        original.redirect_survivor()?;
+        Some(Self { original })
+    }
+
+    /// Reuse the validated projections while the committed election is unchanged.
+    pub fn current<'a>(&self, snapshot: &'a Snapshot) -> Option<(&'a EntityState, &'a Replica)> {
+        let state = snapshot.committed.as_ref().filter(|_| !snapshot.fenced)?;
+        if !Arc::ptr_eq(&self.original, state) && !state.settled_redirect(&self.original) {
+            return None;
+        }
+        let [reply] = state.swap.as_ref()?.remote_progress.as_slice() else {
+            return None;
+        };
+        Some((state, &reply.replica.replica))
+    }
+}
+
 pub(super) fn recommendation(body: &Configuration, selected: &NodeInstance) -> Configuration {
     let mut change = body.clone();
     for r in &mut change.replicas.0 {
@@ -28,6 +53,39 @@ pub(super) fn reverted(body: &Configuration, node: &NodeInstance) -> Configurati
 }
 
 impl EntityState {
+    // Only completion of the independent RAP service-description retry may
+    // replace the pinned snapshot. The reverted role/lifecycle checks cover
+    // fields that must be empty or have fixed values in both snapshots.
+    fn settled_redirect(&self, prior: &Self) -> bool {
+        !self.service_description_pending
+            && self.reverted_secondary()
+            && self.body == prior.body
+            && self.requested_version == prior.requested_version
+            && self.recovered_secondary == prior.recovered_secondary
+            && self.primary_deactivation == prior.primary_deactivation
+            && self.unconfirmed_peer_history == prior.unconfirmed_peer_history
+            && self.pair_recovery == prior.pair_recovery
+            && self.peer_creation == prior.peer_creation
+            && self.reconfiguration == prior.reconfiguration
+            && self.swap == prior.swap
+            && self.configuration == prior.configuration
+            && self.open_token == prior.open_token
+            && self.retry_attempts == prior.retry_attempts
+            && self.open_failures == prior.open_failures
+            && self.role_failures == prior.role_failures
+            && self.usage == prior.usage
+            && self.last_retry_error == prior.last_retry_error
+            && self.runtime == prior.runtime
+            && self.close_token == prior.close_token
+            && self.cleanup_pending == prior.cleanup_pending
+            && self.close_failures == prior.close_failures
+            && self.registration_failures == prior.registration_failures
+            && self.close_warning == prior.close_warning
+            && self.registration_warning == prior.registration_warning
+            && self.report_sequence == prior.report_sequence
+            && self.registration_lookups == prior.registration_lookups
+    }
+
     fn reverted_secondary(&self) -> bool {
         let local = &self.body.replica;
         self.phase == Phase::Ready

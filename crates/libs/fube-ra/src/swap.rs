@@ -12,6 +12,7 @@ mod data_loss;
 mod failover_update;
 #[path = "redirect.rs"]
 mod redirect;
+pub use redirect::RedirectEvidence;
 #[path = "supersession.rs"]
 mod supersession;
 
@@ -296,7 +297,7 @@ fn validate_cold_data_loss(body: &Configuration, state: &EntityState) -> Result<
     let active = reconfiguration::completed_configuration(state).ok_or(Failure::Unsupported(
         "cold recovery requires completed membership",
     ))?;
-    let mut active = stable(active);
+    let mut active = reconfiguration::stable(active);
     active
         .replicas
         .0
@@ -839,7 +840,7 @@ fn progress_query(
             }
             let mut state = current.clone();
             let mut swap = new_transition(body.configuration, false, SwapStage::Complete);
-            swap.body = stable(&swap.body);
+            swap.body = reconfiguration::stable(&swap.body);
             swap.lsn_reply = current
                 .progress_query
                 .as_ref()
@@ -1119,7 +1120,7 @@ fn validate(body: &Configuration, state: &EntityState) -> Result<()> {
     let active = reconfiguration::completed_configuration(state).ok_or(Failure::Unsupported(
         "swap requires completed active membership",
     ))?;
-    let mut old = stable(active);
+    let mut old = reconfiguration::stable(active);
     old.replicas.0.retain(|r| r.current_role.is_active());
     if !matches!((old.unit.target, old.unit.minimum), (2, 1) | (3, 2))
         || body.replicas.0.len() != old.unit.target as usize
@@ -1221,14 +1222,6 @@ fn query_effect(state: &EntityState) -> Effect {
         body: state.body.clone(),
         registration: state.runtime.clone().expect("runtime"),
     }
-}
-fn stable(body: &Configuration) -> Configuration {
-    let mut result = body.clone();
-    result.unit.previous = Epoch::default();
-    for r in &mut result.replicas.0 {
-        r.previous_role = NativeReplicaRole::None;
-    }
-    result
 }
 
 impl EntityState {
@@ -2162,7 +2155,7 @@ pub(super) fn transition(
                 }
                 _ => {
                     let s = state.swap.as_mut().expect("swap");
-                    s.body = stable(&s.body);
+                    s.body = reconfiguration::stable(&s.body);
                     if s.failover {
                         s.body.replicas.0.retain(|r| r.current_role.is_active());
                     }
@@ -2252,7 +2245,7 @@ pub(super) fn transition(
             s.stage = if s.failover {
                 SwapStage::Secondary
             } else {
-                s.body = stable(&s.body);
+                s.body = reconfiguration::stable(&s.body);
                 SwapStage::Complete
             };
             state.primary_deactivation =
@@ -2363,7 +2356,7 @@ pub(super) fn transition(
             else {
                 return stale();
             };
-            let expected = stable(&swap.body);
+            let expected = reconfiguration::stable(&swap.body);
             let remote = replica(&expected, peer)?;
             let identity_only =
                 reconfiguration::matches_identity_reply(&body, &expected.unit, remote);

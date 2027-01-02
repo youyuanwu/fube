@@ -233,7 +233,9 @@ async fn exercise(
     let redirect = matches!(loss, Loss::Redirect(_));
     if redirect {
         fs::write(
-            primary.work().join("local-drop-replication-from"),
+            primary
+                .work()
+                .join(fube_data::provider::fixture::DROP_REPLICATION_FROM_FILE),
             &reply.replica.replication_endpoint,
         )
         .map_err(err)?;

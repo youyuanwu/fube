@@ -39,8 +39,7 @@ async fn recommendation(b: &mut Participant, c: &mut Participant) -> Result<Conf
 }
 
 async fn cross_retry(b: &mut Participant, c: &mut Participant) -> Result<()> {
-    // The local Node uses a wall-clock 15-second retry, not Tokio's test clock.
-    tokio::time::sleep(Duration::from_secs(15)).await;
+    tokio::time::sleep(fube_node::local::QUALIFICATION_RETRY_INTERVAL).await;
     pump(b, c, |p, v| {
         !p.owner.pending().executing && !v.owner.pending().executing
     })
@@ -96,35 +95,9 @@ pub(super) async fn exercise(
     first: DoReconfiguration,
     cut: Redirect,
 ) -> Result<()> {
-    let action = wait_for(c, b, ActionKind::GetLsnReply).await?;
-    assert!(!b.owner.inventory_ready());
-    c.dispatch(Some(b), action).await?;
-    let queried = c.owner.control().snapshot().committed.unwrap();
-    let query = queried.progress_query.as_ref().ok_or("missing E1 query")?;
-    assert_eq!(query.source, b.launch.node);
-    assert_eq!(query.request.unit, first.configuration.unit);
-    let reply = query.reply.as_ref().ok_or("missing E1 reply")?;
-    let selected = &reply.replica.replica;
-    assert_eq!((selected.first_lsn, selected.last_lsn), (1, 1));
+    let queried = first_election(b, c, &first).await?;
     if matches!(cut, Redirect::Held | Redirect::Reserved) {
-        let action = wait_for(b, c, ActionKind::ChangeConfiguration).await?;
-        let held = b.owner.pending().actions;
-        if cut == Redirect::Reserved {
-            b.owner.start_send(action.id, b.fm_id, wire::deadline())?;
-            b.owner.revoke_fm(b.fm_id, wire::deadline())?;
-            b.expect(RouteEvent::Control(ControlEvent::NotSubmitted(action.id)))
-                .await?;
-            b.expect(RouteEvent::Control(ControlEvent::Closed(b.fm_id)))
-                .await?;
-            b.connect_successor().await?;
-        } else {
-            b.reconnect().await?;
-        }
-        assert!(!b.owner.inventory_ready());
-        assert!(b.owner.activate_fm(b.fm_id).is_err());
-        assert_eq!(b.owner.pending().actions, held);
-        assert!(b.owner.control().offers().is_empty());
-        return Ok(());
+        return refuse_undelivered(b, c, cut).await;
     }
     let report = recommendation(b, c).await?;
     ledger
@@ -132,85 +105,27 @@ pub(super) async fn exercise(
         .ok_or("redirect rejected")?;
     let next = ledger.swap.as_ref().unwrap().body.clone();
     let before = b.owner.control().snapshot().committed.unwrap();
-    let election = before.swap.as_ref().ok_or("missing E1 election")?;
-    assert_eq!(election.intent, first.configuration);
-    assert_eq!(election.local_progress.as_ref().unwrap().last_lsn, 0);
-    assert_eq!(
-        election.remote_progress.as_slice(),
-        std::slice::from_ref(reply)
-    );
-    assert_eq!(election.change.as_ref(), Some(&report));
-    assert_eq!(
-        next.configuration.unit.previous,
-        first.configuration.unit.previous
-    );
-    assert!(next.configuration.replicas.0.iter().any(|r| {
-        r.node == c.launch.node
-            && r.current_role == NativeReplicaRole::Primary
-            && (r.first_lsn, r.last_lsn) == (1, 1)
-    }));
-    assert_eq!(
-        before
-            .redirect_survivor()
-            .ok_or("missing completed redirect")?
-            .node,
-        c.launch.node
-    );
-    assert!(b.owner.pending().drained);
-    b.disconnect().await?;
-    c.disconnect().await?;
-    if cut == Redirect::SelectedFirst {
-        cross_retry(b, c).await?;
-        c.connect_successor().await?;
-        b.connect_successor().await?;
-    } else {
-        b.connect_successor().await?;
-        c.connect_successor().await?;
-        if cut == Redirect::RecommenderFirst {
+    check_redirect(&before, &queried, &first, &report, &next)?;
+    negotiate(b, c, &before, &queried, cut).await?;
+    match cut {
+        Redirect::Rebound => {
+            close_pair(b, c).await?;
+            reconnect_pair(b, c).await?;
+            assert!(!b.owner.inventory_ready());
+            assert!(b.owner.activate_fm(b.fm_id).is_err());
+            return Ok(());
+        }
+        Redirect::Superseded => return refuse_superseded(b, c, &next).await,
+        Redirect::SelectedFirst => {
+            c.owner.activate_fm(c.fm_id)?;
+            b.owner.activate_fm(b.fm_id)?;
             cross_retry(b, c).await?;
         }
-    }
-    assert!(b.owner.inventory_ready() && c.owner.inventory_ready());
-    if cut == Redirect::SelectedFirst {
-        inventory(c, &queried).await?;
-        inventory(b, &before).await?;
-    } else {
-        inventory(b, &before).await?;
-        inventory(c, &queried).await?;
-    }
-    if cut == Redirect::Rebound {
-        close_pair(b, c).await?;
-        reconnect_pair(b, c).await?;
-        assert!(!b.owner.inventory_ready());
-        assert!(b.owner.activate_fm(b.fm_id).is_err());
-        return Ok(());
-    }
-    if cut == Redirect::Superseded {
-        c.owner.activate_fm(c.fm_id)?;
-        c.input(do_reconfiguration_message(&next, &c.launch.generation).map_err(err)?)
-            .await?;
-        let answer = wait_for(b, c, ActionKind::GetLsnReply).await?;
-        b.write_action(&answer).await?;
-        assert!(c.peer.receive(wire::deadline()).await?.is_some());
-        assert!(b
-            .owner
-            .control()
-            .snapshot()
-            .committed
-            .unwrap()
-            .swap
-            .is_none());
-        assert!(!b.owner.inventory_ready());
-        assert!(b.owner.activate_fm(b.fm_id).is_err());
-        return Ok(());
-    }
-    if cut == Redirect::SelectedFirst {
-        c.owner.activate_fm(c.fm_id)?;
-        b.owner.activate_fm(b.fm_id)?;
-        cross_retry(b, c).await?;
-    } else {
-        b.owner.activate_fm(b.fm_id)?;
-        c.owner.activate_fm(c.fm_id)?;
+        Redirect::RecommenderFirst => {
+            b.owner.activate_fm(b.fm_id)?;
+            c.owner.activate_fm(c.fm_id)?;
+        }
+        Redirect::Held | Redirect::Reserved => unreachable!(),
     }
     assert_eq!(
         c.owner
@@ -240,7 +155,139 @@ pub(super) async fn exercise(
         b.owner.control().snapshot().committed.unwrap().swap,
         before.swap
     );
-    c.input(do_reconfiguration_message(&next, &c.launch.generation).map_err(err)?)
+    complete_redirect(b, c, ledger, &next).await
+}
+
+async fn first_election(
+    b: &mut Participant,
+    c: &mut Participant,
+    first: &DoReconfiguration,
+) -> Result<Arc<ra::EntityState>> {
+    let action = wait_for(c, b, ActionKind::GetLsnReply).await?;
+    assert!(!b.owner.inventory_ready());
+    c.dispatch(Some(b), action).await?;
+    let queried = c.owner.control().snapshot().committed.unwrap();
+    let query = queried.progress_query.as_ref().ok_or("missing E1 query")?;
+    assert_eq!(query.source, b.launch.node);
+    assert_eq!(query.request.unit, first.configuration.unit);
+    let reply = query.reply.as_ref().ok_or("missing E1 reply")?;
+    let selected = &reply.replica.replica;
+    assert_eq!((selected.first_lsn, selected.last_lsn), (1, 1));
+    Ok(queried)
+}
+
+async fn refuse_undelivered(b: &mut Participant, c: &mut Participant, cut: Redirect) -> Result<()> {
+    let action = wait_for(b, c, ActionKind::ChangeConfiguration).await?;
+    let held = b.owner.pending().actions;
+    if cut == Redirect::Reserved {
+        b.owner.start_send(action.id, b.fm_id, wire::deadline())?;
+        b.owner.revoke_fm(b.fm_id, wire::deadline())?;
+        b.expect(RouteEvent::Control(ControlEvent::NotSubmitted(action.id)))
+            .await?;
+        b.expect(RouteEvent::Control(ControlEvent::Closed(b.fm_id)))
+            .await?;
+        b.connect_successor().await?;
+    } else {
+        b.reconnect().await?;
+    }
+    assert!(!b.owner.inventory_ready());
+    assert!(b.owner.activate_fm(b.fm_id).is_err());
+    assert_eq!(b.owner.pending().actions, held);
+    assert!(b.owner.control().offers().is_empty());
+    Ok(())
+}
+
+fn check_redirect(
+    before: &ra::EntityState,
+    queried: &ra::EntityState,
+    first: &DoReconfiguration,
+    report: &Configuration,
+    next: &DoReconfiguration,
+) -> Result<()> {
+    let election = before.swap.as_ref().ok_or("missing E1 election")?;
+    assert_eq!(election.intent, first.configuration);
+    assert_eq!(election.local_progress.as_ref().unwrap().last_lsn, 0);
+    assert_eq!(
+        election.remote_progress.as_slice(),
+        queried.progress_query.as_ref().unwrap().reply.as_slice()
+    );
+    assert_eq!(election.change.as_ref(), Some(report));
+    assert_eq!(
+        next.configuration.unit.previous,
+        first.configuration.unit.previous
+    );
+    assert!(next.configuration.replicas.0.iter().any(|r| {
+        r.node == queried.body.replica.node
+            && r.current_role == NativeReplicaRole::Primary
+            && (r.first_lsn, r.last_lsn) == (1, 1)
+    }));
+    assert_eq!(
+        before
+            .redirect_survivor()
+            .ok_or("missing completed redirect")?
+            .node,
+        queried.body.replica.node
+    );
+    Ok(())
+}
+
+async fn negotiate(
+    b: &mut Participant,
+    c: &mut Participant,
+    before: &ra::EntityState,
+    queried: &ra::EntityState,
+    cut: Redirect,
+) -> Result<()> {
+    assert!(b.owner.pending().drained);
+    b.disconnect().await?;
+    c.disconnect().await?;
+    let ((first, first_state), (second, second_state)) = if cut == Redirect::SelectedFirst {
+        cross_retry(b, c).await?;
+        ((c, queried), (b, before))
+    } else {
+        ((b, before), (c, queried))
+    };
+    first.connect_successor().await?;
+    second.connect_successor().await?;
+    if cut == Redirect::RecommenderFirst {
+        cross_retry(first, second).await?;
+    }
+    assert!(first.owner.inventory_ready() && second.owner.inventory_ready());
+    inventory(first, first_state).await?;
+    inventory(second, second_state).await
+}
+
+async fn refuse_superseded(
+    b: &mut Participant,
+    c: &mut Participant,
+    next: &DoReconfiguration,
+) -> Result<()> {
+    c.owner.activate_fm(c.fm_id)?;
+    c.input(do_reconfiguration_message(next, &c.launch.generation).map_err(err)?)
+        .await?;
+    let answer = wait_for(b, c, ActionKind::GetLsnReply).await?;
+    b.write_action(&answer).await?;
+    assert!(c.peer.receive(wire::deadline()).await?.is_some());
+    assert!(b
+        .owner
+        .control()
+        .snapshot()
+        .committed
+        .unwrap()
+        .swap
+        .is_none());
+    assert!(!b.owner.inventory_ready());
+    assert!(b.owner.activate_fm(b.fm_id).is_err());
+    Ok(())
+}
+
+async fn complete_redirect(
+    b: &mut Participant,
+    c: &mut Participant,
+    ledger: &mut Ledger,
+    next: &DoReconfiguration,
+) -> Result<()> {
+    c.input(do_reconfiguration_message(next, &c.launch.generation).map_err(err)?)
         .await?;
     let answer = wait_for(b, c, ActionKind::GetLsnReply).await?;
     let responding = b.owner.control().snapshot().committed.unwrap();

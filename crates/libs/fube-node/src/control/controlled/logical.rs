@@ -2,7 +2,6 @@
 use super::*;
 use crate::control::ingress::Placement;
 use std::net::SocketAddr;
-use std::sync::Arc;
 
 mod replay;
 
@@ -47,7 +46,7 @@ pub struct LogicalNode {
     retained: Option<Box<Incoming>>,
     active_generation: GenerationNumber,
     recovery_peers: Vec<(BindingId, bool)>,
-    redirect: Option<Arc<ra::EntityState>>,
+    redirect: Option<ra::RedirectEvidence>,
     replay: Option<replay::Replay>,
     // A submitted removal may commit after its FM route has been revoked.
     pending_drop: Option<(ActionId, u64)>,
@@ -196,11 +195,13 @@ impl LogicalNode {
         if self.phase == RoutePhase::Active {
             self.recovery_peers = self.inner.peers.iter().map(|p| (p.id, p.live())).collect();
             // Only a result already drained on the predecessor can cross this boundary.
-            self.redirect = self.inner.snapshot().committed.filter(|state| {
-                state.redirect_survivor().is_some()
-                    && self.inner.delivery.is_none()
-                    && self.inner.core.fm_quiescent(&self.inner.node)
-            });
+            self.redirect = if self.inner.delivery.is_none()
+                && self.inner.core.fm_quiescent(&self.inner.node)
+            {
+                ra::RedirectEvidence::capture(self.inner.snapshot())
+            } else {
+                None
+            };
         }
         self.revoke_replay();
         self.inner.handover = Handover::LogicalPaused;
@@ -334,21 +335,9 @@ impl LogicalNode {
             })
     }
 
-    fn redirect_current(&self, prior: &Arc<ra::EntityState>) -> bool {
+    fn redirect_current(&self, redirect: &ra::RedirectEvidence) -> bool {
         let snapshot = self.inner.snapshot();
-        let Some(state) = snapshot.committed.filter(|_| !snapshot.fenced) else {
-            return false;
-        };
-        // An independent RAP description retry may settle while disconnected.
-        // It is not part of the election or the uploaded inventory.
-        if !Arc::ptr_eq(prior, &state) {
-            let mut settled = (**prior).clone();
-            settled.service_description_pending = false;
-            if *state != settled {
-                return false;
-            }
-        }
-        let Some(peer) = state.redirect_survivor() else {
+        let Some((state, peer)) = redirect.current(&snapshot) else {
             return false;
         };
         let ingress = &self.inner.ingress;

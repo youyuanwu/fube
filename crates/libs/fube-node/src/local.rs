@@ -30,6 +30,8 @@ const BODY: usize = 64 * 1024;
 // transport headers/CRC. Never acquire usage for an unsendable near-limit Add.
 const ADD_BODY: usize = BODY - 4096;
 const RETRY: Duration = Duration::from_secs(15);
+#[cfg(feature = "qualification")]
+pub const QUALIFICATION_RETRY_INTERVAL: Duration = RETRY;
 
 mod rap_client;
 mod rap_intake;

@@ -140,6 +140,16 @@ async fn redirected_survivor_requeries_both_replicas_before_completing_the_new_e
     assert_eq!(selected.current_role, NativeReplicaRole::Secondary);
     let retained = state(&b);
     assert_eq!(retained.redirect_survivor().unwrap().node, selected.node);
+    let mut snapshot = b.snapshot(first.unit.id.guid.0);
+    Arc::make_mut(snapshot.committed.as_mut().unwrap()).service_description_pending = true;
+    let evidence = RedirectEvidence::capture(snapshot.clone()).unwrap();
+    Arc::make_mut(snapshot.committed.as_mut().unwrap()).service_description_pending = false;
+    assert_eq!(evidence.current(&snapshot).unwrap().1.node, selected.node);
+    snapshot.fenced = true;
+    assert!(evidence.current(&snapshot).is_none());
+    snapshot.fenced = false;
+    Arc::make_mut(snapshot.committed.as_mut().unwrap()).open_token += 1;
+    assert!(evidence.current(&snapshot).is_none());
     for invalid in 0..7 {
         let mut bad = (*retained).clone();
         let swap = bad.swap.as_mut().unwrap();
@@ -156,6 +166,8 @@ async fn redirected_survivor_requeries_both_replicas_before_completing_the_new_e
             _ => swap.intent.replicas.0[0].up = true,
         }
         assert!(bad.redirect_survivor().is_none());
+        snapshot.committed = Some(Arc::new(bad));
+        assert!(evidence.current(&snapshot).is_none());
     }
 
     let mut next = first;
