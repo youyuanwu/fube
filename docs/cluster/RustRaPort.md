@@ -1873,7 +1873,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R10. [Replay after peer exit](#r10-replay-after-peer-exit) | R10a-c implement fenced replay, peer replacement and attach-before-start for the logical profile. | [R10d](ExternalRaDispatch.md#r10d-qualify-physical-loss) covers abrupt Primary or Secondary Node process loss, two embedded logical survivors, fresh Idle rebuild, admission and transfer to the replacement. |
 | R11. Persisted Node restart | [R11a-b](#r11a-b-persisted-singleton-node-loss) recover a stable 1/1 Primary. [R11c](#r11c-persisted-secondary-node-loss) rejoins a configured 2/1 Secondary. [R11d](#r11d-persisted-primary-node-loss) promotes the surviving Secondary and rebuilds the former Primary. | [R11e](#r11e-interrupted-persisted-startup) covers abandoned startup and a second singleton process loss. The supervisor and FM must survive. |
 | R11. Interrupted rejoin | [R11f](#r11f-interrupted-secondary-rejoin) covers copy and pre-Activate loss. [R11g](#r11g-secondary-loss-during-rejoin-activation), [R11h](#r11h-secondary-loss-before-activatereply-acceptance) and [R11i](#r11i-secondary-loss-during-primary-refresh) cover Secondary loss during role change, with a withheld reply and during Primary refresh. | Primary loss during [refresh](#r11j-primary-loss-during-rejoin-refresh), [with a withheld reply](#r11k-primary-loss-before-activatereply-acceptance), [during the Secondary callback](#r11l-primary-loss-during-secondary-activation), [before Activate delivery](#r11m-primary-loss-before-activate-delivery) or [during copy](#r11n-primary-loss-during-unfinished-rejoin-copy). Recover the failed election after [app loss](#r11o-recovery-after-the-copy-election-faults) or [candidate Node loss](#r11p-candidate-node-loss-during-the-copy-election). |
-| R11. Interrupted redirect | [R11q](#r11q-redirect-sender-node-loss) recovers the sender after it commits `ChangeConfiguration` at E/E2. [R11r](#r11r-candidate-node-loss-before-getlsnreply-acceptance) recovers it before accepting `GetLSNReply`. | Keep the former Primary open. At E/E3, FM selects it only after a committed redirect; otherwise retry the returning candidate first. |
+| R11. Interrupted redirect | [R11q](#r11q-redirect-sender-node-loss) recovers the sender after it commits `ChangeConfiguration` at E/E2. [R11r](#r11r-candidate-node-loss-before-getlsnreply-acceptance) covers a withheld `GetLSNReply` and [R11s](#r11s-candidate-node-loss-during-peer-status) an outstanding peer status request. | Keep the former Primary open. At E/E3, FM selects it only after a committed redirect; otherwise retry the returning candidate first. |
 | R12. [Failed repair Idle retirement](#r12-failed-repair-idle-retirement) | A fresh FM Add replaces a removed repair Idle on the same Node ID in volatile 3/2. | [Both Primary histories](ExternalRaDispatch.md#r12-failed-repair-idle-retirement) retain the two voters and their epoch until separate admission. |
 | R13. [FM takeover during repair Idle retirement](#r13-fm-takeover-during-repair-idle-retirement) | Recover the original removal after cancellation, during RAP removal or with an unsent success. | [Logical takeover](ExternalRaDispatch.md#r13-fm-takeover-during-repair-idle-retirement) requires the exact fenced Idle and two live voters. |
 | R14. [Repeated repair Idle failure](ExternalRaDispatch.md#r14-repeated-repair-idle-failure) | Two replacements exit before admission at the same epoch, each with FM takeover. | [Executor coverage](../../crates/libs/fube-ra/tests/entity/repair_idle.rs) rejects the previous Idle's FM retry and late RAP success while the next removal is pending. |
@@ -4146,8 +4146,30 @@ Both records retain E as PC and neither publishes progress.
 The [process cases](../../crates/samples/rust-txn-app/tests/persisted_singleton/copy_redirect.rs)
 withhold the real reply for Partial and Full copy, reject direct promotion
 and stale progress, and verify the recovered versions and a new replicated
-write. Loss before A answers, loss of A and repeated retry interruptions
-are outside this case.
+write.
+
+#### R11s. Candidate Node loss during peer status
+
+A has committed B's `GetLSN` at E/E2, but RAP has not returned status
+when B dies. OpenSF `FailoverUnit::ProcessGetLSNMessage` updates CC and
+records the sender without entering local Phase 1. `CopyCCToPC` preserves
+the existing PC. Under `TryGetConfigurationInternal`, A therefore reports
+P/P StandBy with no Primary authority, not InBuild. B still has the
+pre-redirect S/P record from R11r.
+
+Bind the replacement for a retry only. A pending request cannot support
+a completed redirect, even if the incoming inventory claims reverted
+roles. After rebinding, ignore the old RAP completion before the next
+command; after the new query commits, the epoch also fences the old
+completion. Only B's E/E3 query can obtain a fresh answer for selection.
+Use the R11r redirect and E/E4 recovery sequence.
+
+The [process cases](../../crates/samples/rust-txn-app/tests/persisted_singleton/copy_redirect.rs)
+pause A's application, not its Node, for Partial and Full copy. Kill B
+after A dispatches status, then resume the application after both fresh
+inventories are bound. Verify the late completion produces no peer reply,
+the original versions survive and a new write replicates. Loss before
+A receives the query, loss of A and repeated interruptions remain separate.
 
 #### R12. Failed repair Idle retirement
 

@@ -417,8 +417,8 @@ impl Executor {
         self.bind_copy_round(previous, source, inventory, false)
     }
 
-    /// The former Primary answered but the candidate never committed a
-    /// redirect. Only the restarted CC candidate can retry the election.
+    /// The former Primary accepted GetLSN but the candidate never committed
+    /// a redirect. Only the restarted CC candidate can retry the election.
     pub fn bind_persisted_copy_retry(
         &self,
         previous: &NodeInstance,
@@ -464,7 +464,7 @@ impl Executor {
         let (live, saved, returning, old, observed) = if former {
             let prior = view.recovery_peer.as_ref().ok_or_else(invalid)?;
             if view.peers.as_slice() != std::slice::from_ref(previous)
-                || !prior.answered_failed_election(state, &inventory.generation)
+                || !prior.matches_failed_election(state, &inventory.generation, retry)
             {
                 return Err(invalid());
             }

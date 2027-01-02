@@ -245,7 +245,7 @@ fn configuration(state: Option<&EntityState>) -> Option<FailoverUnitInfo> {
             },
         )
     };
-    let reconfiguring = state.pair_recovery_stage().is_some()
+    let reconfiguring = state.pair_reconfiguring()
         || state.reconfiguration.as_ref().is_some_and(|configuration| {
             matches!(
                 configuration.stage,

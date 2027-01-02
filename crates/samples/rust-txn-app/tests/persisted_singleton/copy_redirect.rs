@@ -3,8 +3,27 @@ use interrupted::{receive_inventory, send_inventory};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Cut {
+    BeforeStatus,
     BeforeReply,
     AfterRedirect,
+}
+
+#[tokio::test]
+async fn candidate_node_lost_during_partial_copy_peer_status() {
+    lose_primary(
+        Stop::MidPartialCopy,
+        RecoveryOrder::LoseRedirect(Cut::BeforeStatus),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn candidate_node_lost_during_full_copy_peer_status() {
+    lose_primary(
+        Stop::MidFullCopy,
+        RecoveryOrder::LoseRedirect(Cut::BeforeStatus),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -106,11 +125,38 @@ pub(super) async fn sender(
     panic!("redirect sender was not terminated");
 }
 
+struct PausedHost(u32);
+
+impl PausedHost {
+    fn pause(node: &Node) -> Self {
+        let pid = node.activation().process_status().unwrap().pid;
+        assert!(std::process::Command::new("kill")
+            .args(["-STOP", &pid.to_string()])
+            .status()
+            .unwrap()
+            .success());
+        Self(pid)
+    }
+}
+
+impl Drop for PausedHost {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("kill")
+            .args(["-CONT", &self.0.to_string()])
+            .status();
+    }
+}
+
+enum PeerStatus {
+    Pending(PausedHost),
+    Answered(Box<GetLsnReply>),
+}
+
 pub(super) struct Redirect {
     cut: Cut,
     previous: NodeInstance,
     query: GetLsn,
-    answer: Box<GetLsnReply>,
+    status: PeerStatus,
 }
 
 pub(super) async fn interrupt(
@@ -132,20 +178,30 @@ pub(super) async fn interrupt(
     let retry = retry_intent(&local.units.0[0], b);
     publish(root, "retry", to_vec(&retry).unwrap());
     let query: GetLsn = from_slice(&read(root, "query").await).unwrap();
+    // Keep the Node and its store running, but delay the real RAP reply
+    // until both inventories have been bound to the replacement sender.
+    let paused = (cut == Cut::BeforeStatus).then(|| PausedHost::pause(p));
     p.get_lsn_from_peer(query.clone(), &previous, header)
         .unwrap();
     assert!(matches!(
         next(p).await,
         ra::Effect::QueryReplicaStatus { .. }
     ));
-    let ra::Effect::PeerGetLsnReply {
-        target,
-        body: answer,
-    } = next(p).await
-    else {
-        panic!("missing former Primary progress");
+    let status = if let Some(host) = paused {
+        let state = p.snapshot(id).committed.unwrap();
+        assert_eq!(state.body.unit, query.unit);
+        assert_eq!(
+            state.pair_recovery_stage(),
+            Some(ra::PairRecoveryStage::Status)
+        );
+        PeerStatus::Pending(host)
+    } else {
+        let ra::Effect::PeerGetLsnReply { target, body } = next(p).await else {
+            panic!("missing former Primary progress");
+        };
+        assert_eq!(target, previous);
+        PeerStatus::Answered(body)
     };
-    assert_eq!(target, previous);
     let mut down = binding();
     down.local.instance += 2;
     down.fm.generation = header.number.clone();
@@ -164,7 +220,10 @@ pub(super) async fn interrupt(
     );
     let mut stale = None;
     if cut == Cut::AfterRedirect {
-        publish(root, "answer", to_vec(&answer).unwrap());
+        let PeerStatus::Answered(answer) = &status else {
+            unreachable!()
+        };
+        publish(root, "answer", to_vec(answer).unwrap());
         let change: Configuration = from_slice(&read(root, "change").await).unwrap();
         assert_eq!(change.unit, query.unit);
         assert_eq!(change.replicas.0[0].last_lsn, -1);
@@ -203,7 +262,7 @@ pub(super) async fn interrupt(
             cut,
             previous,
             query,
-            answer,
+            status,
         },
     )
 }
@@ -220,13 +279,15 @@ impl Redirect {
         let a = upload_pair_inventory(p, id, header).await;
         let b = upload_pair_inventory(s, id, header).await;
         let primary = &a.units.0[0].replicas.0[0].description;
-        let pending = self.cut == Cut::BeforeReply;
+        let pending = self.cut != Cut::AfterRedirect;
         let secondary = &b.units.0[0].replicas.0[usize::from(!pending)].description;
         assert_eq!(a.units.0[0].unit, self.query.unit);
         assert_eq!(b.units.0[0].unit, self.query.unit);
         assert_eq!(primary, &p.snapshot(id).committed.unwrap().body.replica);
-        assert_eq!(primary.node, self.answer.replica.replica.node);
-        assert_eq!(primary.instance, self.answer.replica.replica.instance);
+        assert_eq!(primary.node, self.query.replica.node);
+        assert_eq!(primary.instance, self.query.replica.instance);
+        assert_eq!(primary.state, NativeReplicaState::StandBy);
+        assert_eq!((primary.first_lsn, primary.last_lsn), (-1, -1));
         let old = &self.previous;
         type Bind =
             fn(&mut Node, &NodeInstance, &NodeInstance, &ra::LfumInventory) -> Result<(), Error>;
@@ -243,6 +304,19 @@ impl Redirect {
         };
         assert!(wrong_cut(p, old, &secondary.node, &b).is_err());
         assert!(wrong_cut(s, old, &primary.node, &a).is_err());
+        if self.cut == Cut::BeforeStatus {
+            // Even a structurally valid reverted S/S report cannot prove
+            // selection while the survivor has not yet answered GetLSN.
+            let mut reverted = b.clone();
+            let rows = &mut reverted.units.0[0].replicas.0;
+            rows.swap(0, 1);
+            for row in rows {
+                row.description.current_role = row.description.previous_role;
+            }
+            assert!(p
+                .bind_persisted_redirect(old, &secondary.node, &reverted)
+                .is_err());
+        }
         assert!(bind(p, &secondary.node, &secondary.node, &b).is_err());
         let mut wrong = b.clone();
         wrong.upload = 0;
@@ -271,21 +345,43 @@ impl Redirect {
         assert!(p
             .get_lsn_from_peer(self.query.clone(), &secondary.node, header)
             .is_err());
-        assert!(s
-            .get_lsn_reply_from_peer(*self.answer.clone(), &primary.node, header)
-            .is_err());
+        let chosen = match self.status {
+            PeerStatus::Pending(host) => {
+                drop(host);
+                let until = Instant::now() + WAIT;
+                loop {
+                    p.drive().unwrap();
+                    assert!(p.take_effect_receipts().is_empty());
+                    let receipts = p.take_command_receipts();
+                    if !receipts.is_empty() {
+                        assert_eq!(receipts.len(), 1);
+                        assert_eq!(receipts[0].result, Ok(ra::Disposition::IgnoredStale));
+                        break;
+                    }
+                    assert!(Instant::now() < until, "waiting for the old RAP status");
+                    tokio::time::sleep(Duration::from_millis(2)).await;
+                }
+                primary.clone()
+            }
+            PeerStatus::Answered(answer) => {
+                assert!(s
+                    .get_lsn_reply_from_peer(*answer.clone(), &primary.node, header)
+                    .is_err());
+                answer.replica.replica
+            }
+        };
         let mut intent = DoReconfiguration::default();
         let config = &mut intent.configuration;
         config.unit = self.query.unit;
         config.unit.current.configuration += 0x1_0000_0001;
         config.service = self.query.service;
-        config.replicas.0 = vec![self.answer.replica.replica, secondary.clone()];
+        config.replicas.0 = vec![chosen, secondary.clone()];
         for r in &mut config.replicas.0 {
             r.state = NativeReplicaState::InBuild;
             r.replication_endpoint.clear();
         }
         if pending {
-            // A's withheld E2 answer is not a redirect. FM must retry B.
+            // An outstanding E2 query is not a redirect. FM must retry B.
             config.replicas.0[1].current_role = NativeReplicaRole::Secondary;
             assert!(p
                 .reconfigure_from_fm(intent.clone(), &a.source, header)

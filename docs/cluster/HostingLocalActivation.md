@@ -485,6 +485,12 @@ same fencing and fresh uploads as R11q, but call `bind_persisted_copy_retry`
 on both Nodes. Retry the returning candidate under a new FM epoch. The
 survivor's earlier reply is not a `ChangeConfiguration` decision.
 
+For [R11s](RustRaPort.md#r11s-candidate-node-loss-during-peer-status),
+use the same watch and retry binding if the former Primary has committed
+`GetLSN` but still awaits RAP status. Its upload must report StandBy,
+not an acting Primary. Do not wait for or forward the old completion;
+the replacement's next query requests fresh status.
+
 ### Persisted pair host replacement
 
 After stable P/S admission, [R8g](RustRaPort.md#r8g-configured-pair-app-host-crashes)

@@ -80,12 +80,16 @@ impl Round {
 }
 
 impl PairBinding {
-    pub(super) fn answered_failed_election(
+    pub(super) fn matches_failed_election(
         &self,
         state: &EntityState,
         generation: &GenerationNumber,
+        retry: bool,
     ) -> bool {
         let Some(round) = &state.pair_recovery else {
+            return false;
+        };
+        let Round::Destination(answer, LiveHistory::Shared) = &round.work else {
             return false;
         };
         !self.candidate
@@ -93,7 +97,7 @@ impl PairBinding {
             && self.active(state, &self.generation)
             && round.generation == self.generation
             && self.generation.older_than(generation)
-            && matches!(round.work, Round::Destination(Some(_), LiveHistory::Shared))
+            && (retry || answer.is_some())
     }
 
     fn active(&self, state: &EntityState, generation: &GenerationNumber) -> bool {
@@ -151,13 +155,13 @@ impl PairBinding {
         }
         match state.pair_recovery.as_deref() {
             None if !self.candidate => {}
-            // Only the replacement candidate can supersede the old answer.
+            // Only the replacement candidate can supersede the old query.
             // Its query must advance CC below, never replay the frozen LSN.
             Some(round) if round.generation != self.generation => {
                 if self.candidate
                     || self.failed_election != Some(state.body.unit.current)
                     || !round.generation.older_than(&self.generation)
-                    || !matches!(round.work, Round::Destination(Some(_), LiveHistory::Shared))
+                    || !matches!(round.work, Round::Destination(_, LiveHistory::Shared))
                 {
                     return Err(Failure::Admission("stale recovery query"));
                 }
@@ -398,6 +402,15 @@ impl EntityState {
         Some(vec![effect])
     }
 
+    pub(in crate::entity) fn pair_reconfiguring(&self) -> bool {
+        // Answering a peer GetLSN needs RAP status, not local Phase 1.
+        self.pair_recovery_stage().is_some()
+            && !matches!(
+                self.pair_recovery.as_ref().map(|r| &r.work),
+                Some(Round::Destination(..))
+            )
+    }
+
     pub fn pair_recovery_stage(&self) -> Option<PairRecoveryStage> {
         match &self.pair_recovery.as_ref()?.work {
             Round::Rejoin(rejoin) => rejoin.stage(),
@@ -502,6 +515,19 @@ impl EntityState {
         let stale = || Ok(Transition::ignored(Disposition::IgnoredStale));
         let invalid = |_| Failure::Admission("invalid persisted recovery payload");
         let generation = &admission.generation;
+        // A new binding can precede its first command. Never complete or
+        // replay the previous sender's work against the replacement route.
+        if self
+            .pair_recovery
+            .as_ref()
+            .is_some_and(|r| r.generation != *generation)
+            && !matches!(
+                work.kind,
+                Kind::DoReconfiguration { .. } | Kind::GetLsn { .. }
+            )
+        {
+            return stale();
+        }
         let active = self.pair_recovery.as_ref().map(|r| &r.work);
         let replay = || {
             let Some(mut effects) = self.pair_recovery_actions(generation) else {
