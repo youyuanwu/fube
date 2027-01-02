@@ -21,6 +21,7 @@ pub(crate) enum Loss {
     SecondaryExit,
     SurvivorBeforeRetry,
     SurvivorRebound,
+    Redirect(process::Redirect),
     Refuse(Refusal),
 }
 

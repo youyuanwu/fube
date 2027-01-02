@@ -128,6 +128,7 @@ async fn redirected_survivor_requeries_both_replicas_before_completing_the_new_e
     let (peer_store, c) = open_survivor(&b, 3, 2, 0).await;
     let first = loss_intent(&b, 2);
     run(&b, reconfigure(first.clone())).await;
+    assert!(state(&b).redirect_survivor().is_none());
     let sample = query_pair_at(&b, &c, &effects(&b), 7, 8).await;
     run(&b, progress(sample)).await;
     let [Effect::ChangeConfiguration(change)]: [Effect; 1] = effects(&b).try_into().unwrap() else {
@@ -137,6 +138,25 @@ async fn redirected_survivor_requeries_both_replicas_before_completing_the_new_e
     assert_eq!((selected.first_lsn, selected.last_lsn), (1, 8));
     assert_eq!(selected.previous_role, NativeReplicaRole::None);
     assert_eq!(selected.current_role, NativeReplicaRole::Secondary);
+    let retained = state(&b);
+    assert_eq!(retained.redirect_survivor().unwrap().node, selected.node);
+    for invalid in 0..7 {
+        let mut bad = (*retained).clone();
+        let swap = bad.swap.as_mut().unwrap();
+        match invalid {
+            0 => swap.local_progress = None,
+            1 => swap.remote_progress.clear(),
+            2 => swap.remote_progress[0].replica.replica.last_lsn += 1,
+            3 => swap.change.as_mut().unwrap().replicas.0[2].instance += 1,
+            4 => bad.intermediate_configuration = Some(first.clone()),
+            5 => {
+                bad.configuration.as_mut().unwrap().replicas.0[1].current_role =
+                    NativeReplicaRole::Primary
+            }
+            _ => swap.intent.replicas.0[0].up = true,
+        }
+        assert!(bad.redirect_survivor().is_none());
+    }
 
     let mut next = first;
     next.unit.current.configuration += 0x1_0000_0001;
@@ -147,6 +167,7 @@ async fn redirected_survivor_requeries_both_replicas_before_completing_the_new_e
     next.replicas.0[2].last_lsn = selected.last_lsn;
     run(&c, reconfigure(next.clone())).await;
     let sample = query_pair_at(&c, &b, &effects(&c), 8, 7).await;
+    assert!(state(&b).redirect_survivor().is_none());
     assert_eq!(sample.replica.unit, next.unit);
     run(&c, progress(sample)).await;
     let mut catchup = configured(&effects(&c));

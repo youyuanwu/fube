@@ -1488,6 +1488,30 @@ The [FM](../../crates/tools/fube-cluster/src/fm.rs) checks success against
 the pending lifetime after source and stale-message checks. It does not
 use the echoed endpoint or state to infer application removal or deletion.
 
+## R27. Drained redirect handover
+
+When the first 3/2 failover candidate B has already sent its recommendation
+for C, B retains an E1 result, not a completed promotion. The
+[RA](../../crates/libs/fube-ra/src/redirect.rs) checks the completed E0
+admission, attempted E1 roles, both progress samples, selected report and
+reverted Secondary inventory. The [logical route](../../crates/libs/fube-node/src/control/controlled/logical.rs)
+requires a joined FM predecessor, a newer grant, A's closed binding and
+the original live B-C binding. Recheck the evidence before `GenerationUpdate`
+and activation. A held, reserved or uncertain recommendation cannot use
+this path. Ordinary `ControlledNode` rebind and held-result replay still
+reject this stage.
+
+Activation does not dispatch E2, replace A or change roles. An explicit
+E1 request to B replays its recommendation. Only the higher-epoch FM
+request to C begins the next election. The host must independently prove
+A's exit, the accepted redirect and both survivors' histories before
+dispatch; neither a local write nor LFUM proves FM acceptance.
+
+The [R27b process fixture](../../crates/tools/fube-cluster/src/node/report_tests/controlled/logical/process/redirect.rs)
+injects the E1 peer range to isolate routing. It uses real RAP status for
+E2 and checks the subsequent replicated write. This is not evidence of
+matching unequal E1 histories on both survivors; that is the R27c gate.
+
 ## Downstream integration: Kuberic
 
 For R9, migrate typed operations on configured links before opting fresh

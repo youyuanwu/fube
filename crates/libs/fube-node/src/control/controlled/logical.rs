@@ -2,6 +2,7 @@
 use super::*;
 use crate::control::ingress::Placement;
 use std::net::SocketAddr;
+use std::sync::Arc;
 
 mod replay;
 
@@ -46,6 +47,7 @@ pub struct LogicalNode {
     retained: Option<Box<Incoming>>,
     active_generation: GenerationNumber,
     recovery_peers: Vec<(BindingId, bool)>,
+    redirect: Option<Arc<ra::EntityState>>,
     replay: Option<replay::Replay>,
     // A submitted removal may commit after its FM route has been revoked.
     pending_drop: Option<(ActionId, u64)>,
@@ -64,6 +66,7 @@ impl LogicalNode {
             Self {
                 active_generation: inner.fm_session().generation,
                 recovery_peers: vec![],
+                redirect: None,
                 replay: None,
                 pending_drop: None,
                 interrupted_removal: None,
@@ -192,6 +195,12 @@ impl LogicalNode {
         }
         if self.phase == RoutePhase::Active {
             self.recovery_peers = self.inner.peers.iter().map(|p| (p.id, p.live())).collect();
+            // Only a result already drained on the predecessor can cross this boundary.
+            self.redirect = self.inner.snapshot().committed.filter(|state| {
+                state.redirect_survivor().is_some()
+                    && self.inner.delivery.is_none()
+                    && self.inner.core.fm_quiescent(&self.inner.node)
+            });
         }
         self.revoke_replay();
         self.inner.handover = Handover::LogicalPaused;
@@ -249,6 +258,13 @@ impl LogicalNode {
             return Err("logical FM session is no longer current".into());
         }
         if self.phase == RoutePhase::Uploading {
+            if self
+                .redirect
+                .as_ref()
+                .is_some_and(|prior| !self.redirect_current(prior))
+            {
+                return Err("redirect evidence changed during LFUM upload".into());
+            }
             return self.check_target(&session);
         }
         self.inner
@@ -304,7 +320,65 @@ impl LogicalNode {
         Ok(())
     }
 
+    fn recovery_bindings(&self, exited: Option<BindingId>) -> bool {
+        self.active_generation
+            .older_than(&self.session().generation)
+            && self.recovery_peers.len() == self.inner.ingress.peers.len()
+            && self.inner.peers.len() == self.recovery_peers.len()
+            && self.inner.peers.iter().all(|p| {
+                if Some(p.id) == exited {
+                    p.closed() && self.recovery_peers.iter().any(|&(id, _)| id == p.id)
+                } else {
+                    p.live() && self.recovery_peers.contains(&(p.id, true))
+                }
+            })
+    }
+
+    fn redirect_current(&self, prior: &Arc<ra::EntityState>) -> bool {
+        let snapshot = self.inner.snapshot();
+        let Some(state) = snapshot.committed.filter(|_| !snapshot.fenced) else {
+            return false;
+        };
+        // An independent RAP description retry may settle while disconnected.
+        // It is not part of the election or the uploaded inventory.
+        if !Arc::ptr_eq(prior, &state) {
+            let mut settled = (**prior).clone();
+            settled.service_description_pending = false;
+            if *state != settled {
+                return false;
+            }
+        }
+        let Some(peer) = state.redirect_survivor() else {
+            return false;
+        };
+        let ingress = &self.inner.ingress;
+        let Some(failed) = self.inner.peers.iter().find(|p| p.closed()) else {
+            return false;
+        };
+        self.recovery_bindings(Some(failed.id))
+            && ingress.partition == state.body.unit.id
+            && ingress.local.matches(&state.body.replica)
+            && ingress.peers.len() == 2
+            && ingress.peers.iter().any(|p| p.matches(peer))
+            && failed.link.remote() != &peer.node
+            && state.configuration.as_ref().is_some_and(|c| {
+                c.replicas.0.iter().any(|r| {
+                    r.node == *failed.link.remote()
+                        && r.state == NativeReplicaState::Dropped
+                        && ingress.peers.iter().any(|p| p.matches(r))
+                })
+            })
+    }
+
     fn inventory_lifecycle_ready(&self) -> bool {
+        if let Some(redirect) = &self.redirect {
+            return matches!(
+                self.phase,
+                RoutePhase::Negotiating | RoutePhase::Reconciling
+            ) && self.check_route().is_ok()
+                && self.inner.drained(false)
+                && self.redirect_current(redirect);
+        }
         let snapshot = self.inner.snapshot();
         if snapshot.fenced {
             return false;
@@ -374,6 +448,7 @@ impl LogicalNode {
             return Err("logical FM reconciliation is incomplete".into());
         }
         self.active_generation = self.session().generation;
+        self.redirect = None;
         self.inner.handover = Handover::Active;
         self.phase = RoutePhase::Active;
         self.until = None;

@@ -10,6 +10,8 @@ mod abort_demote;
 mod data_loss;
 #[path = "failover_update.rs"]
 mod failover_update;
+#[path = "redirect.rs"]
+mod redirect;
 #[path = "supersession.rs"]
 mod supersession;
 
@@ -1064,18 +1066,11 @@ fn apply(state: &mut EntityState, node: &NodeInstance) -> Result<()> {
             replica: replica(body, node)?.clone(),
         });
     }
-    let mut configuration = body.clone();
-    if swap.stage == SwapStage::ChangeConfiguration {
-        for replica in &mut configuration.replicas.0 {
-            replica.current_role = replica.previous_role;
-            replica.first_lsn = -1;
-            replica.last_lsn = -1;
-        }
-        configuration.replicas.0.retain(|replica| {
-            replica.node == *node || replica.previous_role != NativeReplicaRole::Idle
-        });
-    }
-    state.configuration = Some(configuration);
+    state.configuration = Some(if swap.stage == SwapStage::ChangeConfiguration {
+        redirect::reverted(body, node)
+    } else {
+        body.clone()
+    });
     state.intermediate_configuration = matches!(
         swap.stage,
         SwapStage::Deactivate | SwapStage::Deactivated | SwapStage::Activate | SwapStage::End
@@ -1531,15 +1526,7 @@ fn advance_get_lsn(state: &mut EntityState, config: &NativeConfig) -> Result<()>
         replace(&mut swap.body, r.clone())?;
     }
     if selected.node != local_node {
-        let mut change = swap.body.clone();
-        for r in &mut change.replicas.0 {
-            r.previous_role = NativeReplicaRole::None;
-            if r.node != selected.node {
-                r.first_lsn = -1;
-                r.last_lsn = -1;
-            }
-        }
-        swap.change = Some(change);
+        swap.change = Some(redirect::recommendation(&swap.body, &selected.node));
         swap.stage = SwapStage::ChangeConfiguration;
         let active = if swap.is_primary_return() {
             &swap.body

@@ -1,5 +1,4 @@
 use super::*;
-use std::sync::Arc;
 
 mod evidence;
 
@@ -66,18 +65,7 @@ impl LogicalNode {
             && self.inner.core.drained_except_fm_replies(&self.inner.node)
             && self.inner.held.is_empty()
             && self.inner.peer_command_error().is_none()
-            && self
-                .active_generation
-                .older_than(&self.session().generation)
-            && self.recovery_peers.len() == self.inner.ingress.peers.len()
-            && self.inner.peers.len() == self.recovery_peers.len()
-            && self.inner.peers.iter().all(|p| {
-                if Some(p.id) == exited {
-                    p.closed() && self.recovery_peers.iter().any(|&(id, _)| id == p.id)
-                } else {
-                    p.live() && self.recovery_peers.contains(&(p.id, true))
-                }
-            })
+            && self.recovery_bindings(exited)
     }
 
     fn closed_peer(&self, id: BindingId, old: &Placement) -> bool {

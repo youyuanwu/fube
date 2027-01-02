@@ -6,6 +6,8 @@ use fube_local_host::process::OwnedApp;
 
 mod retirement;
 pub(crate) use retirement::Cut;
+mod redirect;
+pub(crate) use redirect::Redirect;
 
 struct Original {
     launch: Launch,
@@ -281,6 +283,9 @@ async fn exercise(
     primary
         .input(do_reconfiguration_message(&intent, &generation).map_err(err)?)
         .await?;
+    if let Loss::Redirect(cut) = loss {
+        return Box::pin(redirect::exercise(primary, voter, ledger, intent, cut)).await;
+    }
     let exited = (closed, placement);
     if retirements.is_empty() {
         recover(primary, voter, loss, Some(&exited), |header, _| {

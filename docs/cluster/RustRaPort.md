@@ -1890,7 +1890,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R24. [FM removal instead of Add replay](ExternalRaDispatch.md#r24-fm-removal-instead-of-add-replay) | The successor sends `RemoveReplica` for a down repair Idle with a held Add success. | Committed removal makes the Add obsolete. A delayed Add cannot admit the Idle or acknowledge removal. |
 | R25. [FM-owned repair retirement](ExternalRaDispatch.md#r25-fm-owned-repair-retirement) | Use the FM's pending Dropped/down request across all volatile 3/2 retirement cases. | A fresh FM command retries unfinished RAP work. No host-local retry is needed. |
 | R26. [Idempotent Idle removal](#r26-idempotent-idle-removal) | Echo the incoming descriptor when the Idle is absent, including after successful RAP removal. | Validate the original RAP result and each retry echo by operation, not by equality of successive replies. |
-| R27. [Redirect before dispatch](#r27-redirect-before-dispatch) | R27a separates a finished recommendation from promotion and aligns volatile failover requests and replies with SF. | R27b-c: qualify logical FM handover between the accepted redirect and its first dispatch. |
+| R27. [Redirect before dispatch](#r27-redirect-before-dispatch) | R27a aligns volatile failover with SF. R27b allows logical handover after a drained recommendation. | R27c: qualify both survivor orders and corroborate real unequal progress across FM loss. |
 
 For each increment, port native state-machine cases with the same starting
 state, inputs, timers, committed state and outgoing actions. Use a scripted
@@ -4417,7 +4417,7 @@ A has exited, B recommended C at E1, and FM accepted E2 before C received
    Fube deliberately requires fresh local and peer results for this pair.
    Keep election evidence separate from the successful final reply, which
    contains only current members, no PC and invalid LSNs.
-2. **R27b: logical route only (planned).** Admit a drained, successful
+2. **R27b: [logical route only](ExternalRaDispatch.md#r27-drained-redirect-handover).** Admit a drained, successful
    recommendation from the original open Ready Secondary. Recheck the
    exact admission, failed Primary, live peer, progress, restored roles,
    grant and bindings at upload and activation. Reject queued, held,

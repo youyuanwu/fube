@@ -7209,6 +7209,14 @@ async fn logical_process(loss: Loss) {
 }
 
 #[tokio::test]
+async fn logical_node_hands_over_only_a_drained_redirect_on_the_original_binding() {
+    use logical::process::Redirect;
+    for cut in [Redirect::Held, Redirect::Reserved, Redirect::Rebound, Redirect::Superseded, Redirect::Drained] {
+        logical_process(Loss::Redirect(cut)).await;
+    }
+}
+
+#[tokio::test]
 async fn logical_node_retires_failed_repair_idle() {
     use logical::process::Cut;
     for loss in [Loss::PrimaryExit, Loss::SecondaryExit] {
