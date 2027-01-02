@@ -30,6 +30,11 @@ async fn secondary_lost_again_during_activation_callback() {
     singleton(Scenario::Rejoin(Some(Stop::Secondary))).await;
 }
 
+#[tokio::test]
+async fn secondary_lost_again_before_activate_reply_acceptance() {
+    singleton(Scenario::Rejoin(Some(Stop::Activated))).await;
+}
+
 pub(super) async fn write_suffix(
     root: &Path,
     primary: &str,
@@ -310,32 +315,93 @@ async fn replacement(root: &Path) {
                         .unwrap();
                     publish(root, "held", held.as_bytes().to_vec());
                 }
-                if root.join("data/hold-activation").exists() {
-                    let request: Activate = from_slice(&read(root, "reactivate").await).unwrap();
-                    node.activate_replica_from_peer(request.clone(), primary, &header)
-                        .unwrap();
-                    drive_until(&mut node, |n| {
-                        n.activation()
-                            .logs()
-                            .iter()
-                            .any(|line| line == "LOCAL_TXN_ACTIVATION_HELD")
-                    })
-                    .await;
-                    let state = node.snapshot(id).committed.unwrap();
-                    assert_eq!(
-                        state.pair_recovery_stage(),
-                        Some(ra::PairRecoveryStage::Secondary)
-                    );
-                    assert_eq!(state.persisted_membership(), Some(&request.configuration));
-                    assert!(node.persisted_node_report().is_err());
-                    publish(root, "activation-held", vec![]);
-                }
+                drive_until(&mut node, |_| root.join("reactivate").exists()).await;
+                activate_replacement(&mut node, root, primary, &header).await;
                 return drive_until(&mut node, |_| false).await;
             }
         }
         assert!(Instant::now() < until);
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
+}
+
+async fn activate_replacement(
+    node: &mut Node,
+    root: &Path,
+    primary: &NodeInstance,
+    header: &GenerationHeader,
+) {
+    let request: Activate = from_slice(&read(root, "reactivate").await).unwrap();
+    let id = request.configuration.unit.id.guid.0;
+    node.activate_replica_from_peer(request.clone(), primary, header)
+        .unwrap();
+    if root.join("data/hold-activation").exists() {
+        drive_until(node, |n| {
+            n.activation()
+                .logs()
+                .iter()
+                .any(|line| line == "LOCAL_TXN_ACTIVATION_HELD")
+        })
+        .await;
+        let state = node.snapshot(id).committed.unwrap();
+        assert_eq!(
+            state.pair_recovery_stage(),
+            Some(ra::PairRecoveryStage::Secondary)
+        );
+        assert_eq!(state.persisted_membership(), Some(&request.configuration));
+        assert!(node.persisted_node_report().is_err());
+        publish(root, "activation-held", vec![]);
+        return;
+    }
+    let until = Instant::now() + WAIT;
+    loop {
+        for effect in drive(node) {
+            if let ra::Effect::PeerActivateReply { target, body } = effect {
+                assert_eq!(&target, primary);
+                assert_eq!(body.error, 0);
+                assert_eq!(body.unit, request.configuration.unit);
+                assert_eq!(body.replica, request.configuration.replicas.0[1]);
+                node.persisted_node_report().unwrap();
+                publish(root, "reactivated", to_vec(&body).unwrap());
+                return;
+            }
+        }
+        assert!(Instant::now() < until, "{:?}", node.activation().logs());
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+pub(super) async fn reject_late_activation(
+    primary: &mut Node,
+    header: &GenerationHeader,
+    old: ActivateReply,
+    current: &ActivateReply,
+) {
+    assert_eq!(old.unit, current.unit);
+    assert_eq!(old.replica.id, current.replica.id);
+    assert_eq!(old.replica.instance + 1, current.replica.instance);
+    assert!(primary
+        .activate_reply_from_peer(old.clone(), &old.replica.node, header)
+        .is_err());
+
+    // Check RA's instance fence independently of the retired route and endpoint.
+    let mut stale = current.clone();
+    stale.replica.instance = old.replica.instance;
+    for reply in [old, stale] {
+        let token = primary
+            .activate_reply_from_peer(reply, &current.replica.node, header)
+            .unwrap();
+        activation::ignored(primary, token).await;
+    }
+    let state = primary.snapshot(current.unit.id.guid.0).committed.unwrap();
+    assert_eq!(
+        state.pair_recovery_stage(),
+        Some(ra::PairRecoveryStage::Activate)
+    );
+    assert_eq!(
+        state.persisted_membership().unwrap().replicas.0[1].state,
+        NativeReplicaState::InBuild
+    );
 }
 
 pub(super) async fn interrupt(
@@ -345,7 +411,7 @@ pub(super) async fn interrupt(
     down: &mut ra::RestartBinding,
     cut: Stop,
     commit: i64,
-) -> PersistedNodeWatch {
+) -> (PersistedNodeWatch, Option<ActivateReply>) {
     if cut == Stop::Secondary {
         fs::write(root.join("data/hold-activation"), []).unwrap();
     }
@@ -374,6 +440,7 @@ pub(super) async fn interrupt(
     let until = Instant::now() + WAIT;
     let mut retry = Instant::now() + Duration::from_millis(100);
     let mut watch = None;
+    let mut withheld = None;
     'drive: loop {
         assert!(
             child.check_alive().is_ok() && Instant::now() < until,
@@ -398,7 +465,7 @@ pub(super) async fn interrupt(
                 }
                 ra::Effect::BuildIdle { .. } if cut == Stop::Build => break 'drive,
                 ra::Effect::PeerActivate { body, .. }
-                    if matches!(cut, Stop::Copy | Stop::Secondary) =>
+                    if matches!(cut, Stop::Copy | Stop::Secondary | Stop::Activated) =>
                 {
                     let watch = watch.as_mut().unwrap();
                     let source = &p.units.0[0].replicas.0[0].description.node;
@@ -429,14 +496,22 @@ pub(super) async fn interrupt(
                         break 'drive;
                     }
                     publish(root, "reactivate", to_vec(&body).unwrap());
-                    read(root, "activation-held").await;
+                    if cut == Stop::Activated {
+                        let reply: ActivateReply =
+                            from_slice(&read(root, "reactivated").await).unwrap();
+                        assert_eq!(reply.replica, body.configuration.replicas.0[1]);
+                        withheld = Some(reply);
+                    } else {
+                        read(root, "activation-held").await;
+                    }
+                    let state = primary.snapshot(id).committed.unwrap();
                     assert_eq!(
-                        primary
-                            .snapshot(id)
-                            .committed
-                            .unwrap()
-                            .pair_recovery_stage(),
+                        state.pair_recovery_stage(),
                         Some(ra::PairRecoveryStage::Activate)
+                    );
+                    assert_eq!(
+                        state.persisted_membership().unwrap().replicas.0[1].state,
+                        NativeReplicaState::InBuild
                     );
                     break 'drive;
                 }
@@ -483,5 +558,5 @@ pub(super) async fn interrupt(
         Err(Error::Unsupported)
     ));
     down.fm.generation.generation += 1;
-    watch
+    (watch, withheld)
 }

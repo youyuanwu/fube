@@ -384,10 +384,13 @@ pub(crate) async fn run(
         None
     };
     let mut down = binding();
-    let mut watch = if let Some(cut) = cut {
+    let (mut watch, withheld) = if let Some(cut) = cut {
         interrupted::interrupt(primary, root, &mut child, &mut down, cut, commit).await
     } else {
-        PersistedNodeWatch::observe(options(root), child.status(), down.clone(), report).unwrap()
+        let watch =
+            PersistedNodeWatch::observe(options(root), child.status(), down.clone(), report)
+                .unwrap();
+        (watch, None)
     };
     let (startup, store) = fenced(root, &mut child, &mut watch, &down).await;
     if cut == Some(Stop::Secondary) {
@@ -505,6 +508,7 @@ pub(crate) async fn run(
         &mut secondary,
         &intent,
         &header,
+        withheld,
         cut.is_none().then_some(&mut pending),
     )
     .await;
@@ -573,6 +577,7 @@ async fn rebuild(
     s: &mut Node,
     intent: &AddReplica,
     header: &GenerationHeader,
+    mut withheld: Option<ActivateReply>,
     mut pending: Option<&mut (impl std::future::Future<Output = Value> + Unpin)>,
 ) {
     let id = intent.unit.id.guid.0;
@@ -685,6 +690,9 @@ async fn rebuild(
                 }
                 ra::Effect::PeerActivateReply { body, .. } => {
                     if dropped.is_none() {
+                        if let Some(old) = withheld.take() {
+                            interrupted::reject_late_activation(p, header, old, &body).await;
+                        }
                         // Even the new ActiveSecondary cannot vote until the
                         // Primary accepts the reply and refreshes RAP.
                         if let Some(pending) = pending.as_deref_mut() {
