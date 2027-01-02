@@ -181,6 +181,32 @@ fn volatile_stateful_registration_requires_opt_in_and_materializes_both_type_dec
 }
 
 #[test]
+fn persisted_quorum_requires_explicit_persistence_and_three_over_two() {
+    let fixture = Fixture::new();
+    let (app, service) = stateful_manifests();
+    let load = |target: &str| {
+        Package::load_with_profile(
+            &fixture.0,
+            "fabric:/Local",
+            &[("Count".into(), target.into())],
+            Profile::PersistedStatefulQuorum,
+        )
+    };
+    let quorum = app.replace("MinReplicaSetSize=\"1\"", "MinReplicaSetSize=\"2\"");
+    fixture.write(&quorum, &service);
+    assert!(load("3").is_err());
+    let persisted = service.replace("HasPersistedState=\"false\"", "HasPersistedState=\"true\"");
+    fixture.write(&app, &persisted);
+    assert!(load("3").is_err());
+    fixture.write(&quorum, &persisted);
+    assert!(load("2").is_err());
+    assert!(load("3")
+        .unwrap()
+        .types_xml()
+        .contains("HasPersistedState=\"true\""));
+}
+
+#[test]
 fn persisted_primary_requires_explicit_persistence_and_a_singleton() {
     let fixture = Fixture::new();
     let (app, service) = stateful_manifests();

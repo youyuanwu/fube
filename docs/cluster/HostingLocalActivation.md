@@ -353,6 +353,53 @@ copy. The fixture checks the replicated value through local diagnostics;
 the Secondary publishes no service endpoint and cannot accept writes.
 This profile does not enable live removal or automatic recovery.
 
+### Persisted quorum admission
+
+`Profile::PersistedStatefulQuorum` selects a persisted 3/2 singleton
+partition with a common nonzero package version instance and a separate
+fresh work directory per host. Bind the other two Node incarnations on
+each Node before opening. This is a fresh build, not the 2/1 restart
+profile. The local Primary opens at `NoWriteQuorum`. Explicit FM
+`AddReplica` requests build two Idles; neither copy grants write access.
+Use one [three-member admission](RustRaPort.md#r28-persisted-three-replica-recovery)
+for both I/S transitions. The fixed placements cannot be replaced during
+admission, and a Primary-only RAP refresh cannot complete catch-up or End.
+
+The [transaction fixture](../../crates/samples/rust-txn-app/tests/persisted_singleton/quorum.rs)
+uses three application processes, real IPC and data transport, SQLite RA
+stores and independent KTL logs. After both Secondaries apply a TStore
+write, it closes C without changing membership and pauses B. The next
+write remains pending until B resumes, then A and B report the same
+committed version.
+
+For [first Primary loss](RustRaPort.md#r28-persisted-three-replica-recovery),
+observe A's app-host exit and committed Down StandBy, drain and retire A
+and close its executor. Call `Node::bind_persisted_quorum_loss` on B and
+C with the same retired Node and candidate. Compare both returned intents
+before explicit FM dispatch. A's original Node is needed as evidence;
+this is not independent Node process loss or interrupted-admission recovery.
+
+For [R28d](RustRaPort.md#r28-persisted-three-replica-recovery), use the
+retired A's `prepare_persisted_restart`, commit the new replica instance
+and open Existing. A still reports its previous Primary role but cannot
+serve. After all three LFUM uploads are acknowledged, call
+`Node::bind_persisted_quorum_return` with B, C and A and their respective
+inventories. It installs all three local bindings together and returns the
+only admissible `AddReplica`. Send that request and then explicitly admit
+the Ready Idle alongside both surviving voters. A retry refresh must keep
+both voters, not reduce the configuration to B.
+
+The partial-copy case verifies the missed TStore version was replayed
+on A's original KTL stream. The full-copy case advances B through two
+checkpoints while A is offline and verifies rebuilt rows and a replacement
+stream. Both pause C and require B and A to commit a new write together.
+
+Once the restored membership commits, the same loss procedure can elect
+the reopened A after B's app host exits. The fixture verifies the new
+election uses the restored epoch and replica instances. If only one
+Secondary survives, neither an FM retry nor expiration of the progress
+wait substitutes for a second response. The service remains non-writable.
+
 ### Persisted Secondary Node loss
 
 For [R11c](RustRaPort.md#r11c-persisted-secondary-node-loss), use

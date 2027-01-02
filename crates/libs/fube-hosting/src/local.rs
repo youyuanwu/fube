@@ -166,7 +166,7 @@ impl Activation {
             return Err(LocalError::InvalidOptions);
         }
         if options.profile.persisted() != options.persisted_work_directory.is_some()
-            || (options.profile == Profile::PersistedStatefulPair && options.service_package_version_instance.is_none())
+            || (options.profile.persisted_replicated() && options.service_package_version_instance.is_none())
             || options.persisted_work_directory.as_ref().is_some_and(|path| {
                 !path.is_absolute() || path.to_str().is_none() || options.native_runtime.is_some()
             })
@@ -250,6 +250,7 @@ impl Activation {
                 | Profile::VolatileStatefulPrimaryLifecycle
                 | Profile::PersistedStatefulPrimaryLifecycle
                 | Profile::PersistedStatefulPair
+                | Profile::PersistedStatefulQuorum
                 | Profile::VolatileStatefulFmPrimary
                 | Profile::VolatileStatefulExternalFm { .. }
         ) && self.consumer_gate.is_none()
@@ -488,6 +489,7 @@ impl Activation {
             | Profile::VolatileStatefulPrimaryLifecycle
             | Profile::PersistedStatefulPrimaryLifecycle
             | Profile::PersistedStatefulPair
+            | Profile::PersistedStatefulQuorum
             | Profile::VolatileStatefulFmPrimary
             | Profile::VolatileStatefulExternalFm { .. } => prepared.lease,
             Profile::VolatileStatefulRegistration => prepared.lease.registration_only(),

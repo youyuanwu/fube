@@ -1,9 +1,106 @@
-//! A configured peer survives local host loss, including during S/S rebuild.
+//! Configured peers survive local host loss, including during S/S rebuild.
 use super::*;
+use fubst::serde::ObjectArray;
 use NativeReplicaRole::{Idle, Primary, Secondary};
 use NativeReplicaState::{InBuild, Ready, StandBy};
 
 const PRIMARY_STEP: i64 = 0x1_0000_0001;
+
+// Stable 3/2 is deliberately not a pair with an optional extra voter.
+// Pair recovery and its single-peer history proofs must never consume it.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct QuorumMembership {
+    pub(super) remotes: ObjectArray<Vec<Replica>>,
+    pub(super) history: ReplicaDeactivationInfo,
+}
+
+pub(super) fn quorum_profile(body: &AddInstance) -> bool {
+    body.service.persisted
+        && body.service.stateful
+        && body.service.partitions == 1
+        && body.unit.consistency.kind == NativePartitionKind::Singleton
+        && body.service.target == 3
+        && body.service.minimum == 2
+        && body.unit.target == 3
+        && body.unit.minimum == 2
+        && body.unit.previous == Epoch::default()
+        && body.replica.previous_role == NativeReplicaRole::None
+        && matches!(body.replica.current_role, Primary | Secondary)
+}
+
+impl QuorumMembership {
+    pub(super) fn validate(&self, body: &AddInstance, phase: Phase) -> Result<()> {
+        let local = &body.replica;
+        let members = std::iter::once(local).chain(&self.remotes.0);
+        if !quorum_profile(body)
+            || !matches!(self.remotes.0.len(), 1 | 2)
+            || (self.remotes.0.len() == 1 && self.history.epoch != body.unit.current)
+            || !rebuild::valid_history(&self.history, body.unit.current)
+            || self.history.epoch.primary() != body.unit.current.primary()
+            || !matches!(
+                (phase, local.state, local.up),
+                (Phase::Ready, Ready, true)
+                    | (Phase::Ready, StandBy, _)
+                    | (Phase::Opening, StandBy, true)
+            )
+            || self.remotes.0.iter().any(|r| !r.up || r.state != Ready)
+            || members
+                .clone()
+                .filter(|r| r.current_role == Primary)
+                .count()
+                != 1
+            || members.clone().enumerate().any(|(i, r)| {
+                r.node.instance == 0
+                    || r.id < 0
+                    || r.instance < 0
+                    || r.previous_role != NativeReplicaRole::None
+                    || !matches!(r.current_role, Primary | Secondary)
+                    || (r.current_role != Primary && !r.service_endpoint.is_empty())
+                    || members
+                        .clone()
+                        .take(i)
+                        .any(|other| other.node.id == r.node.id || other.id == r.id)
+            })
+        {
+            return Err(Failure::Admission(
+                "invalid stable persisted 3/2 membership",
+            ));
+        }
+        Ok(())
+    }
+
+    pub(super) fn clear_remote_runtime(&mut self) {
+        self.remotes.0.iter_mut().for_each(clear_runtime);
+    }
+
+    pub(super) fn append_report(&self, info: &mut FailoverUnitInfo) {
+        info.replicas
+            .0
+            .extend(self.remotes.0.iter().map(|r| ReplicaInfo {
+                description: r.clone(),
+                intermediate_role: NativeReplicaRole::None,
+            }));
+    }
+
+    pub(super) fn matches_report(&self, info: &FailoverUnitInfo, owner: &Replica) -> bool {
+        matches!(info.replicas.0.as_slice(), [local, remotes @ ..]
+            if info.intermediate == Epoch::default()
+                && !info.local_deleted
+                && !info.report_from_primary
+                && local.description.previous_role == owner.previous_role
+                && local.description.current_role == owner.current_role
+                && local.intermediate_role == NativeReplicaRole::None
+                && remotes.iter().all(|r| r.intermediate_role == NativeReplicaRole::None)
+                && remotes.iter().map(|r| &r.description).eq(&self.remotes.0))
+    }
+}
+
+fn clear_runtime(replica: &mut Replica) {
+    replica.first_lsn = -1;
+    replica.last_lsn = -1;
+    replica.service_endpoint.clear();
+    replica.replication_endpoint.clear();
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Membership {
@@ -227,10 +324,7 @@ impl Membership {
     }
 
     pub(super) fn clear_remote_runtime(&mut self) {
-        self.remote.first_lsn = -1;
-        self.remote.last_lsn = -1;
-        self.remote.service_endpoint.clear();
-        self.remote.replication_endpoint.clear();
+        clear_runtime(&mut self.remote);
     }
 
     fn role(&self, replica: &Replica) -> NativeReplicaRole {
@@ -541,7 +635,8 @@ pub(super) fn admission(
             "admission requires a sole promoted Primary",
         ));
     }
-    let (local, remote) = admit_idle(&ft.body, idle, request)?;
+    let mut remote = idle.clone();
+    let local = admit_idles(&ft.body, std::slice::from_mut(&mut remote), request)?;
     // Reserve space for the largest row before accepting the FM intent:
     // the intermediate epoch is populated only after catch-up commits.
     let mut membership = Membership {
@@ -556,11 +651,11 @@ pub(super) fn admission(
     Ok((local, membership))
 }
 
-pub(in crate::entity) fn admit_idle(
+pub(in crate::entity) fn admit_idles(
     primary: &AddInstance,
-    idle: &Replica,
+    idles: &mut [Replica],
     request: &DoReconfiguration,
-) -> Result<(AddInstance, Replica)> {
+) -> Result<AddInstance> {
     let config = &request.configuration;
     let mut expected = primary.unit.clone();
     expected.previous = expected.current;
@@ -573,13 +668,16 @@ pub(in crate::entity) fn admit_idle(
         || config.unit != expected
         || expected.previous.primary() != expected.current.primary()
         || config.service != primary.service
-        || config.replicas.0.len() != 2
+        || idles.len() + 1 != primary.unit.target as usize
+        || config.replicas.0.len() != idles.len() + 1
         || !config
             .replicas
             .0
             .iter()
             .any(|r| matches_owner(r, &primary.replica))
-        || !config.replicas.0.iter().any(|r| matches_owner(r, idle))
+        || idles
+            .iter()
+            .any(|idle| !config.replicas.0.iter().any(|r| matches_owner(r, idle)))
     {
         return Err(Failure::Admission(
             "admission changed the epoch, service or replica owners",
@@ -588,8 +686,9 @@ pub(in crate::entity) fn admit_idle(
     let mut local = primary.clone();
     local.unit = expected;
     local.replica.previous_role = Primary;
-    let mut remote = idle.clone();
-    remote.previous_role = Idle;
-    remote.current_role = Secondary;
-    Ok((local, remote))
+    for remote in idles {
+        remote.previous_role = remote.current_role;
+        remote.current_role = Secondary;
+    }
+    Ok(local)
 }

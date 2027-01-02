@@ -3,6 +3,8 @@
 mod crash;
 #[path = "persisted_singleton/pair.rs"]
 mod pair;
+#[path = "persisted_singleton/quorum.rs"]
+mod quorum;
 use fube_hosting::local::{Activation, Options, Profile};
 use fube_node::local::Node;
 use fube_ra::{entity as ra, protocol::*};
@@ -68,12 +70,16 @@ impl Fixture {
             service.join("Code/rust-txn-app"),
         )
         .unwrap();
+        let minimum = if target == 3 { 2 } else { 1 };
         let app = include_str!("../pkg/ApplicationManifest.xml")
             .replace(
                 "TargetReplicaSetSize=\"3\"",
                 &format!("TargetReplicaSetSize=\"{target}\""),
             )
-            .replace("MinReplicaSetSize=\"2\"", "MinReplicaSetSize=\"1\"");
+            .replace(
+                "MinReplicaSetSize=\"2\"",
+                &format!("MinReplicaSetSize=\"{minimum}\""),
+            );
         fs::write(root.join("pkg/ApplicationManifest.xml"), app).unwrap();
         let port = std::net::TcpListener::bind("127.0.0.1:0")
             .unwrap()
@@ -107,18 +113,17 @@ fn primary(node: &Node, partition: Uuid, local: NodeInstance) -> AddInstance {
         configuration: (1 << 32) + 1,
         data_loss: 1,
     };
-    body.unit.target = if node.activation().profile() == Profile::PersistedStatefulPair {
-        2
-    } else {
-        1
+    (body.unit.target, body.unit.minimum) = match node.activation().profile() {
+        Profile::PersistedStatefulPair => (2, 1),
+        Profile::PersistedStatefulQuorum => (3, 2),
+        _ => (1, 1),
     };
-    body.unit.minimum = 1;
     let service = &mut body.service;
     service.stateful = true;
     service.persisted = true;
     service.partitions = 1;
     service.target = body.unit.target;
-    service.minimum = 1;
+    service.minimum = body.unit.minimum;
     service.instance = 1;
     service.name = "fabric:/Local/Transactions".into();
     service.application = "fabric:/Local".into();
@@ -136,15 +141,44 @@ fn primary(node: &Node, partition: Uuid, local: NodeInstance) -> AddInstance {
     body
 }
 
+struct PausedHost(u32);
+
+impl PausedHost {
+    fn pause(node: &Node) -> Self {
+        let pid = node.activation().process_status().unwrap().pid;
+        assert!(std::process::Command::new("kill")
+            .args(["-STOP", &pid.to_string()])
+            .status()
+            .unwrap()
+            .success());
+        Self(pid)
+    }
+}
+
+impl Drop for PausedHost {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("kill")
+            .args(["-CONT", &self.0.to_string()])
+            .status();
+    }
+}
+
+fn drive(node: &mut Node) -> Vec<ra::Effect> {
+    node.drive()
+        .unwrap_or_else(|e| panic!("{e:?} {:?}", node.activation().logs()));
+    for command in node.take_command_receipts() {
+        command.result.unwrap();
+    }
+    node.take_effect_receipts()
+        .into_iter()
+        .map(|r| r.dispatch.effect)
+        .collect()
+}
+
 async fn drive_until(node: &mut Node, ready: impl Fn(&Node) -> bool) {
     let until = Instant::now() + WAIT;
     loop {
-        node.drive()
-            .unwrap_or_else(|e| panic!("{e:?}: {:?}", node.activation().logs()));
-        for receipt in node.take_command_receipts() {
-            receipt.result.unwrap();
-        }
-        node.take_effect_receipts();
+        drive(node);
         if ready(node) {
             return;
         }

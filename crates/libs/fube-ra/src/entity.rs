@@ -73,6 +73,8 @@ mod peer;
 mod persisted_failover;
 #[path = "persisted_primary.rs"]
 mod persisted_primary;
+#[path = "persisted_quorum.rs"]
+mod persisted_quorum;
 #[path = "reconfiguration.rs"]
 mod reconfiguration;
 #[path = "swap.rs"]
@@ -211,17 +213,35 @@ pub fn valid_persisted_pair_open(body: &AddInstance) -> bool {
         )
 }
 
+pub fn valid_persisted_quorum_open(body: &AddInstance) -> bool {
+    valid_persisted_open(body, 3)
+        && body.service.partitions == 1
+        && body.unit.consistency.kind == NativePartitionKind::Singleton
+        && body.unit.id == body.unit.consistency.id
+        && body.unit.current != Epoch::default()
+        && body.unit.current.configuration >= 0
+        && body.unit.current.data_loss >= 0
+        && body.replica.previous_role == NativeReplicaRole::None
+        && matches!(
+            body.replica.current_role,
+            NativeReplicaRole::Primary | NativeReplicaRole::Idle
+        )
+        && body.replica.service_endpoint.is_empty()
+        && body.replica.replication_endpoint.is_empty()
+}
+
 fn valid_persisted_open(body: &AddInstance, target: i32) -> bool {
     body.unit.previous == Epoch::default() && valid_persisted_replica(body, target)
 }
 
 fn valid_persisted_replica(body: &AddInstance, target: i32) -> bool {
+    let minimum = if target == 3 { 2 } else { 1 };
     body.service.persisted
         && body.service.stateful
         && body.service.target == target
         && body.unit.target == target
-        && body.service.minimum == 1
-        && body.unit.minimum == 1
+        && body.service.minimum == minimum
+        && body.unit.minimum == minimum
         && body.unit.id.guid.0 != FM_SERVICE_ID
         && body.replica.instance < i64::MAX
         && body.replica.first_lsn == -1
@@ -432,6 +452,8 @@ pub enum RestartProgress {
 pub struct Settings {
     /// Fresh persisted 2/1 build profile with one pre-bound peer.
     pub persisted_pair: bool,
+    /// Fresh 3/2 admission with two pre-bound peers, not pair recovery.
+    pub persisted_quorum: bool,
     /// Local lifecycle capability only; never enables FM or peer persisted admission.
     pub persisted_local_primary: bool,
     /// Rust execution-profile capability, not a native dynamic property.
@@ -463,6 +485,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             persisted_pair: false,
+            persisted_quorum: false,
             persisted_local_primary: false,
             allow_active_replica_delete: false,
             max_entities: 32,
@@ -491,7 +514,9 @@ impl Default for Settings {
 }
 impl Settings {
     fn validate(&self) -> Result<()> {
-        if self.persisted_pair && self.persisted_local_primary {
+        if (self.persisted_pair && self.persisted_local_primary)
+            || (self.persisted_quorum && (self.persisted_pair || self.persisted_local_primary))
+        {
             return Err(Failure::Admission("conflicting persisted profiles"));
         }
         if self.max_entities == 0
@@ -1212,6 +1237,7 @@ struct View {
     peers: Vec<NodeInstance>,
     recovery_peer: Option<replica_upload::PairBinding>,
     persisted_failover: Option<persisted_failover::Loss>,
+    quorum_loss: Option<persisted_quorum::Loss>,
     persisted_return: Option<persisted_failover::Return>,
     former_primary: bool,
     interrupted_rejoin: Option<Box<Replica>>,
@@ -2509,6 +2535,13 @@ fn transition(
         return Ok(Transition::ignored(Disposition::IgnoredStale));
     }
     if let Some(current) = state.filter(|s| s.body.service.persisted) {
+        if config.persisted_quorum {
+            if let Some(result) =
+                persisted_quorum::transition(work, current, admission, config, view)
+            {
+                return result;
+            }
+        }
         if let Some(result) = persisted_failover::transition(work, current, admission, view) {
             return result;
         }
@@ -2518,13 +2551,18 @@ fn transition(
         if matches!(
             work.kind,
             Kind::Activate { .. } | Kind::ActivateReply { .. }
-        ) || (current.persisted_membership().is_some()
+        ) || (config.persisted_quorum
             && matches!(
                 work.kind,
-                Kind::CompleteConfiguration(_) | Kind::RetryConfiguration
+                Kind::Deactivate { .. } | Kind::DeactivateReply { .. }
             ))
+            || (current.persisted_membership().is_some()
+                && matches!(
+                    work.kind,
+                    Kind::CompleteConfiguration(_) | Kind::RetryConfiguration
+                ))
         {
-            return reconfiguration::transition(work, state, admission, peers, peer);
+            return reconfiguration::transition(work, state, admission, view, peer);
         }
         if matches!(work.kind, Kind::CompleteStatus) {
             return Ok(Transition::ignored(Disposition::IgnoredStale));
@@ -2563,7 +2601,7 @@ fn transition(
         | Kind::ActivateReply { .. }
         | Kind::CompleteConfiguration(_)
         | Kind::RetryConfiguration => {
-            reconfiguration::transition(work, state, admission, peers, peer)
+            reconfiguration::transition(work, state, admission, view, peer)
         }
         Kind::AddReplica { source, generation } => {
             peer::add_from_fm(work, state, source, generation, admission, peer)
@@ -2571,9 +2609,9 @@ fn transition(
         Kind::RemoveReplica { source, generation } => {
             peer::remove_from_fm(work, state, source, generation, admission, peer)
         }
-        Kind::BuildRemoteIdle if config.persisted_pair => Err(Failure::Unsupported(
-            "persisted build requires FM AddReplica",
-        )),
+        Kind::BuildRemoteIdle if config.persisted_pair || config.persisted_quorum => Err(
+            Failure::Unsupported("persisted build requires FM AddReplica"),
+        ),
         Kind::BuildRemoteIdle => peer::start_build(state, admission, peer),
         Kind::CompleteBuild => peer::complete_build(work, state),
         Kind::RemoveRemoteIdle => peer::start_removal(state, admission, peer),
@@ -2587,8 +2625,15 @@ fn transition(
         | Kind::OpenLocalStateful
         | Kind::OpenLocalPrimary => {
             let body: AddInstance = from_slice(&work.bytes).map_err(decode_error)?;
-            if config.persisted_pair {
-                if peers.len() != 1 || !valid_persisted_pair_open(&body) {
+            let persisted_build = config.persisted_pair || config.persisted_quorum;
+            if persisted_build {
+                if config.persisted_quorum {
+                    if peers.len() != 2 || !valid_persisted_quorum_open(&body) {
+                        return Err(Failure::Unsupported(
+                            "persisted quorum requires a bound 3/2 open",
+                        ));
+                    }
+                } else if peers.len() != 1 || !valid_persisted_pair_open(&body) {
                     return Err(Failure::Unsupported(
                         "persisted pair requires a bound 2/1 open",
                     ));
@@ -2603,6 +2648,7 @@ fn transition(
                         if generation.number != admission.generation
                             || deactivation.epoch != body.unit.current
                             || deactivation.catchup_lsn < 0
+                            || (config.persisted_quorum && deactivation.catchup_lsn != 0)
                             || state.is_some_and(|s| {
                                 !s.body.replica.up
                                     || s.body.unit != body.unit
@@ -2618,7 +2664,7 @@ fn transition(
                             return Err(Failure::Admission("changed persisted Idle creation"));
                         }
                     }
-                    _ => return Err(Failure::Unsupported("unsupported persisted pair creation")),
+                    _ => return Err(Failure::Unsupported("unsupported persisted creation")),
                 }
             }
             let mut idle_retry = None;
@@ -2741,7 +2787,7 @@ fn transition(
             let persisted =
                 config.persisted_local_primary && matches!(work.kind, Kind::OpenLocalPrimary);
             if body.service.stateful != local_stateful
-                || body.service.persisted != (persisted || config.persisted_pair)
+                || body.service.persisted != (persisted || persisted_build)
                 || (persisted && !valid_persisted_primary(&body))
                 || body.service.group
                 || (body.replica.current_role != role && idle_retry != Some(peer::IdleRetry::Drop))
@@ -2993,7 +3039,7 @@ fn transition(
                     fm_primary,
                     recovered_secondary: None,
                     primary_deactivation: (fm_primary
-                        || (config.persisted_pair && peer_creation.is_none()))
+                        || (persisted_build && peer_creation.is_none()))
                     .then_some((body.unit.current, 0)),
                     unconfirmed_peer_history: None,
                     pair_recovery: None,
@@ -3157,8 +3203,8 @@ async fn persist(
             "restart close is not a durable FT state",
         ));
     }
-    let value = if state.body.service.persisted && state.body.unit.target == 2 {
-        replica_upload::encode_live_pair(state)?
+    let value = if state.body.service.persisted && matches!(state.body.unit.target, 2 | 3) {
+        replica_upload::encode_live_members(state)?
     } else {
         encode_entity(state)?
     };

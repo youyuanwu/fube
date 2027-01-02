@@ -1,6 +1,7 @@
 //! Shared capability admission and native FM/peer dispatch for an owned Node.
 use super::{err, wire, Result, SemanticAck};
 use crate::local::{Error, FmWork, Node};
+use fube_hosting::local::Profile as HostProfile;
 use fube_ra::{entity as ra, protocol::*};
 use furpc::Message;
 
@@ -266,13 +267,16 @@ impl Ingress {
 
     fn idle_target(
         &self,
+        node: &Node,
         partition: &PartitionId,
         replica: &Replica,
         placement: &Placement,
     ) -> Result<()> {
         let original = (placement.replica, placement.incarnation);
         let incoming = (replica.id, replica.instance);
-        let expected = if incoming == original
+        let expected = if node.activation().profile() == HostProfile::PersistedStatefulQuorum {
+            original
+        } else if incoming == original
             || (self.profile.mesh_peers() && incoming.0 > original.0 && incoming.1 > original.1)
         {
             // The Node/RA validates the exact current or freshly admitted lifetime.
@@ -281,6 +285,30 @@ impl Ingress {
             self.successor()?
         };
         self.fixed_target(partition, replica, placement, expected)
+    }
+
+    fn activation_members(
+        &self,
+        profile: HostProfile,
+        peer: &Placement,
+        members: &[Replica],
+    ) -> Result<()> {
+        if profile.persisted_replicated()
+            && !members
+                .iter()
+                .any(|r| peer.matches(r) && r.current_role == NativeReplicaRole::Primary)
+        {
+            return Err("Activate requires the bound persisted Primary".into());
+        }
+        if profile == HostProfile::PersistedStatefulQuorum
+            && (members.len() != 3
+                || members
+                    .iter()
+                    .any(|r| !self.local.matches(r) && !self.peers.iter().any(|p| p.matches(r))))
+        {
+            return Err("Activate requires the original persisted members".into());
+        }
+        Ok(())
     }
 
     /// Original configured-FM fixtures; live sessions use `fm_incoming`.
@@ -430,7 +458,7 @@ impl Ingress {
                     .find(|peer| peer.node == body.replica.node)
                     .filter(|_| self.coordinating || self.profile.mesh_peers())
                     .ok_or("replica control requires the original coordinating Primary")?;
-                self.idle_target(&body.unit.id, &body.replica, peer)?;
+                self.idle_target(node, &body.unit.id, &body.replica, peer)?;
                 if matches!(incoming, wire::FmIncoming::RemoveReplica(_)) {
                     node.remove_replica_from_fm(body, source, &generation)
                 } else {
@@ -575,28 +603,22 @@ impl Ingress {
                 if self.coordinating || self.profile.mesh_peers() =>
             {
                 let (body, generation) = payload.into_parts()?;
-                self.idle_target(&body.unit.id, &body.replica, peer)?;
+                self.idle_target(node, &body.unit.id, &body.replica, peer)?;
                 node.deactivate_reply_from_peer(body, source, &generation)
             }
             wire::PeerIncoming::Activate(payload) => {
                 let (body, generation) = payload.into_parts()?;
                 self.description(&body.configuration.unit, &body.configuration.service)?;
-                if node.activation().profile()
-                    == fube_hosting::local::Profile::PersistedStatefulPair
-                    && !body.configuration.replicas.0.iter().any(|r| {
-                        r.node == peer.node
-                            && r.id == peer.replica
-                            && r.instance == peer.incarnation
-                            && r.current_role == NativeReplicaRole::Primary
-                    })
-                {
-                    return Err("Activate requires the bound persisted Primary".into());
-                }
+                self.activation_members(
+                    node.activation().profile(),
+                    peer,
+                    &body.configuration.replicas.0,
+                )?;
                 node.activate_replica_from_peer(body, source, &generation)
             }
             wire::PeerIncoming::ActivateReply(payload) => {
                 let (body, generation) = payload.into_parts()?;
-                self.idle_target(&body.unit.id, &body.replica, peer)?;
+                self.idle_target(node, &body.unit.id, &body.replica, peer)?;
                 node.activate_reply_from_peer(body, source, &generation)
             }
             wire::PeerIncoming::CreateReplica(payload)
@@ -605,6 +627,7 @@ impl Ingress {
                 let (body, generation) = payload.into_parts()?;
                 self.description(&body.replica.0.unit, &body.replica.0.service)?;
                 self.idle_target(
+                    node,
                     &body.replica.0.unit.id,
                     &body.replica.0.replica,
                     &self.local,
@@ -615,7 +638,7 @@ impl Ingress {
                 if self.coordinating || self.profile.mesh_peers() =>
             {
                 let (body, generation) = payload.into_parts()?;
-                self.idle_target(&body.unit.id, &body.replica, peer)?;
+                self.idle_target(node, &body.unit.id, &body.replica, peer)?;
                 node.create_replica_reply_from_peer(body, source, &generation)
             }
             _ => {

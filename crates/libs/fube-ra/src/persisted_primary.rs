@@ -77,8 +77,20 @@ pub(super) fn apply_result(
 impl EntityState {
     pub fn persisted_membership(&self) -> Option<&Configuration> {
         self.configuration.as_ref().filter(|c| {
-            self.body.service.persisted
-                && c.replicas.0.len() == 2
+            if !self.body.service.persisted {
+                return false;
+            }
+            if self.body.unit.target == 3 {
+                return matches!(c.replicas.0.len(), 2 | 3)
+                    && c.replicas.0.iter().all(|r| {
+                        r.current_role.is_active()
+                            || (c.unit.previous != Epoch::default()
+                                && r.previous_role == NativeReplicaRole::Primary
+                                && r.current_role == NativeReplicaRole::None
+                                && !r.up)
+                    });
+            }
+            c.replicas.0.len() == 2
                 && c.replicas.0.iter().all(|r| {
                     r.current_role.is_active()
                         // The PC-only peer survives the loss of the volatile
@@ -97,15 +109,32 @@ impl EntityState {
         })
     }
 
-    fn idle_admission(&self, request: &DoReconfiguration) -> Option<(AddInstance, Replica)> {
+    fn idle_admission(&self, request: &DoReconfiguration) -> Option<(AddInstance, Vec<Replica>)> {
         if !self.persisted_build_primary() {
             return None;
         }
-        let [slot] = self.remote_idles.as_slice() else {
-            return None;
-        };
-        let idle = slot.add_reply().filter(|reply| reply.error == 0)?.replica;
-        replica_upload::admit_idle(&self.body, &idle, request).ok()
+        let mut idles = self
+            .remote_idles
+            .iter()
+            .map(|slot| {
+                slot.add_reply()
+                    .filter(|reply| reply.error == 0)
+                    .map(|r| r.replica)
+            })
+            .collect::<Option<Vec<_>>>()?;
+        if let Some(base) = self.quorum_repair_base() {
+            if idles.len() != 1 {
+                return None;
+            }
+            let retained = base
+                .replicas
+                .0
+                .iter()
+                .find(|r| r.current_role == NativeReplicaRole::Secondary)?;
+            idles.insert(0, retained.clone());
+        }
+        let local = replica_upload::admit_idles(&self.body, &mut idles, request).ok()?;
+        Some((local, idles))
     }
 
     pub fn accepts_persisted_promotion(&self, request: &DoReconfiguration) -> bool {
@@ -114,7 +143,6 @@ impl EntityState {
             && self.runtime.is_some()
             && self.usage.is_some()
             && body.service.persisted
-            && matches!(body.unit.target, 1 | 2)
             && body.replica.up
             && body.replica.current_role == NativeReplicaRole::Primary
             && request.phase0_duration == i64::MAX
@@ -123,8 +151,10 @@ impl EntityState {
                     active.request == request.configuration
                         || self.idle_admission(request).is_some()
                 }
+                None if body.unit.target == 3 => self.idle_admission(request).is_some(),
                 None => {
-                    self.persisted_membership().is_none()
+                    matches!(body.unit.target, 1 | 2)
+                        && self.persisted_membership().is_none()
                         && body.replica.state == NativeReplicaState::StandBy
                         && validate_intent(body, request).is_ok()
                 }
@@ -223,17 +253,23 @@ pub(super) fn transition(
         }
         let request: DoReconfiguration =
             from_slice(&work.bytes).map_err(|_| Failure::Admission("invalid DoReconfiguration"))?;
-        if let Some((local, remote)) = current.idle_admission(&request) {
+        if let Some((local, remotes)) = current.idle_admission(&request) {
             let mut state = current.clone();
             let mut configuration = request.configuration.clone();
-            configuration.replicas.0 = vec![local.replica.clone(), remote];
+            configuration.replicas.0 = vec![local.replica.clone()];
+            configuration.replicas.0.extend(remotes);
             state.body = Arc::new(local);
             state.configuration = Some(configuration);
             state.remote_idles.clear();
-            let active = state.reconfiguration.as_mut().expect("promoted Primary");
-            active.request = request.configuration;
-            active.stage = Catchup;
-            active.error = 0;
+            state.reconfiguration = Some(Reconfiguration {
+                request: request.configuration,
+                stage: Catchup,
+                error: 0,
+                secondary_loss: false,
+                history: vec![],
+                activated: vec![],
+                deactivated: vec![],
+            });
             let effects = reconfiguration::pending_effects(&state);
             return Ok(lifecycle::changed(state, effects, true));
         }
@@ -259,6 +295,9 @@ pub(super) fn transition(
         });
         return Ok(commit(state));
     }
+    if current.persisted_build_primary() && matches!(work.kind, Kind::CompleteConfiguration(_)) {
+        return peer::refresh_build(work, current);
+    }
     let Some(active) = &current.reconfiguration else {
         return stale();
     };
@@ -271,10 +310,6 @@ pub(super) fn transition(
         return acknowledge_endpoint(work, current, &active.request.unit, active.stage == Catchup);
     }
     if active.stage == Complete {
-        if current.persisted_build_primary() && matches!(work.kind, Kind::CompleteConfiguration(_))
-        {
-            return peer::refresh_build(work, current);
-        }
         return stale();
     }
     if matches!(work.kind, Kind::RetryConfiguration) {

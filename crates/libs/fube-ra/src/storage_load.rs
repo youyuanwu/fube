@@ -19,21 +19,25 @@ enum Predecessor<'a> {
     Interrupted(&'a SingletonRecovery),
 }
 
-enum Fixed {
+pub(super) enum Fixed {
     Closed { deleted: bool },
     Open(StandbyLoad),
     Member(Box<Membership>),
+    Quorum(Box<QuorumMembership>),
 }
 
 const REBUILD_FORMAT: u32 = 3;
 const BUILD_FORMAT: u32 = 4;
 const MEMBERSHIP_FORMAT: u32 = 5;
 const UNCONFIRMED_PEER_FORMAT: u32 = 6;
+const QUORUM_FORMAT: u32 = 7;
+const QUORUM_ADMISSION_FORMAT: u32 = 8;
+const QUORUM_SURVIVORS_FORMAT: u32 = 9;
 
 #[derive(Serialize, Deserialize)]
-struct MembershipRecord<T> {
+struct MembershipRecord<T, M = Membership> {
     base: Inline<Stored<T>>,
-    membership: Membership,
+    membership: M,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -41,6 +45,33 @@ struct UnconfirmedPeerRecord<T> {
     base: Inline<Stored<T>>,
     membership: Membership,
     peer_history: ReplicaDeactivationInfo,
+}
+
+#[derive(Serialize)]
+struct QuorumAdmissionRecord<'a> {
+    base: Inline<Stored<&'a AddInstance>>,
+    remotes: ObjectArray<Vec<Replica>>,
+    intermediate: Epoch,
+    history: ReplicaDeactivationInfo,
+}
+
+fn encode_quorum(
+    body: &AddInstance,
+    phase: Phase,
+    membership: &QuorumMembership,
+) -> Result<Vec<u8>> {
+    membership.validate(body, phase)?;
+    let mut base = stored(body, phase, None, false);
+    base.format = if membership.remotes.0.len() == 1 {
+        QUORUM_SURVIVORS_FORMAT
+    } else {
+        QUORUM_FORMAT
+    };
+    to_vec(&MembershipRecord {
+        base: Inline(base),
+        membership,
+    })
+    .map_err(|_| Failure::Capacity)
 }
 
 pub(super) fn encode_membership(
@@ -142,7 +173,7 @@ pub(super) fn encode_rebuild(
     rebuild_record(stored(body, phase, None, false), history.clone())
 }
 
-pub(in crate::entity) fn encode_live_pair(state: &EntityState) -> Result<Vec<u8>> {
+pub(in crate::entity) fn encode_live_members(state: &EntityState) -> Result<Vec<u8>> {
     let mut body = state.body.as_ref();
     let mut phase = state.phase;
     let down;
@@ -164,6 +195,37 @@ pub(in crate::entity) fn encode_live_pair(state: &EntityState) -> Result<Vec<u8>
         };
         body = &down;
         phase = Phase::Ready;
+    }
+    if body.unit.target == 3 {
+        let remotes = ObjectArray(
+            state
+                .configuration
+                .iter()
+                .flat_map(|c| &c.replicas.0)
+                .filter(|r| r.node != body.replica.node)
+                .cloned()
+                .collect(),
+        );
+        let history = match state.primary_deactivation {
+            Some((epoch, catchup_lsn)) => ReplicaDeactivationInfo { epoch, catchup_lsn },
+            None => local_history(state)?,
+        };
+        if state.persisted_membership().is_some() && body.unit.previous == Epoch::default() {
+            return encode_quorum(body, phase, &QuorumMembership { remotes, history });
+        }
+        // Neither a copied Idle nor a pending Activate is stable membership.
+        let mut base = stored(body, phase, None, false);
+        base.format = QUORUM_ADMISSION_FORMAT;
+        return to_vec(&QuorumAdmissionRecord {
+            base: Inline(base),
+            remotes,
+            intermediate: state
+                .intermediate_configuration
+                .as_ref()
+                .map_or(Epoch::default(), |ic| ic.unit.current),
+            history,
+        })
+        .map_err(|_| Failure::Capacity);
     }
     if state.persisted_membership().is_some() {
         return encode_membership(body, phase, &live_membership(state)?);
@@ -198,9 +260,20 @@ pub(in crate::entity) fn encode_live_pair(state: &EntityState) -> Result<Vec<u8>
     )
 }
 
+fn local_history(state: &EntityState) -> Result<ReplicaDeactivationInfo> {
+    if let Some(origin) = &state.peer_creation {
+        return Ok(origin.deactivation.clone());
+    }
+    let (epoch, catchup_lsn) = state
+        .primary_deactivation
+        .ok_or(Failure::Admission("missing persisted Primary history"))?;
+    Ok(ReplicaDeactivationInfo { epoch, catchup_lsn })
+}
+
 pub(super) fn live_membership(state: &EntityState) -> Result<Membership> {
     let remote = state
         .persisted_membership()
+        .filter(|c| c.unit.target == 2)
         .and_then(|c| {
             c.replicas
                 .0
@@ -208,22 +281,13 @@ pub(super) fn live_membership(state: &EntityState) -> Result<Membership> {
                 .find(|r| r.node != state.body.replica.node)
         })
         .ok_or(Failure::Admission("missing persisted peer"))?;
-    let history = match &state.peer_creation {
-        Some(origin) => origin.deactivation.clone(),
-        None => {
-            let (epoch, catchup_lsn) = state
-                .primary_deactivation
-                .ok_or(Failure::Admission("missing persisted Primary history"))?;
-            ReplicaDeactivationInfo { epoch, catchup_lsn }
-        }
-    };
     Ok(Membership {
         remote: remote.clone(),
         intermediate: state
             .intermediate_configuration
             .as_ref()
             .map_or(Epoch::default(), |ic| ic.unit.current),
-        history,
+        history: local_history(state)?,
         unconfirmed_peer: state.unconfirmed_peer_history.clone(),
     })
 }
@@ -294,6 +358,7 @@ fn fixup(
     // The native wire decoder tolerates missing trailing fields. Local records
     // must instead have the complete, canonical representation for this format.
     let mut membership = None;
+    let mut quorum = None;
     let (saved, history, canonical) = match header.format {
         ENTITY_FORMAT => {
             let saved: Stored<AddInstance> =
@@ -350,6 +415,20 @@ fn fixup(
             membership = Some(Box::new(decoded.membership));
             (decoded.base.0, None, canonical)
         }
+        QUORUM_FORMAT | QUORUM_SURVIVORS_FORMAT => {
+            let decoded: MembershipRecord<AddInstance, QuorumMembership> =
+                from_slice_with_budget(&record.value, &mut charge).map_err(invalid)?;
+            let expected = if header.format == QUORUM_FORMAT { 2 } else { 1 };
+            if decoded.membership.remotes.0.len() != expected {
+                return Err(Failure::Admission("wrong persisted quorum member count"));
+            }
+            let canonical = to_vec(&decoded);
+            quorum = Some(Box::new(decoded.membership));
+            (decoded.base.0, None, canonical)
+        }
+        QUORUM_ADMISSION_FORMAT => {
+            return Err(Failure::Unsupported("interrupted persisted 3/2 transition"));
+        }
         _ => return Err(Failure::Unsupported("unsupported stored FT format")),
     };
     if canonical.map_err(|_| Failure::Capacity)? != record.value {
@@ -370,7 +449,7 @@ fn fixup(
     }
     let mut body = saved.body;
     let id = body.unit.id.guid.0;
-    let replica = &mut body.replica;
+    let replica = &body.replica;
     if record.key != entity_key(id)
         || body.unit.id != body.unit.consistency.id
         || replica.node.id != local.id
@@ -433,7 +512,12 @@ fn fixup(
     if !valid {
         return Err(Failure::Admission("inconsistent stored lifecycle"));
     }
-    if saved.format != ENTITY_FORMAT
+    if let Some(quorum) = &quorum {
+        if saved.open_token != 0 {
+            return Err(Failure::Admission("invalid persisted quorum runtime state"));
+        }
+        quorum.validate(&body, phase)?;
+    } else if saved.format != ENTITY_FORMAT
         && (!body.service.persisted
             || body.service.target != 2
             || phase == Phase::Closed
@@ -443,6 +527,7 @@ fn fixup(
     {
         return Err(Failure::Admission("invalid persisted rebuild record"));
     }
+    let replica = &mut body.replica;
     if phase != Phase::Closed {
         // FixupServiceDescriptionOnLfumLoad selects the higher instance.
         if body.service.version.instance > replica.version.instance {
@@ -461,17 +546,34 @@ fn fixup(
             },
         ));
     }
-    let target = if saved.format == ENTITY_FORMAT { 1 } else { 2 };
+    // InDrop discards the configured vector. An ordinary format-2 row
+    // without that vector can never reopen a 3/2 replica.
+    let quorum_drop = saved.format == ENTITY_FORMAT
+        && phase == Phase::Closing
+        && membership::quorum_profile(&body)
+        && matches!(
+            mode,
+            Some(
+                CloseMode::Drop | CloseMode::ForceDelete | CloseMode::Abort | CloseMode::ForceAbort
+            )
+        );
+    let (target, minimum) = match saved.format {
+        QUORUM_FORMAT | QUORUM_SURVIVORS_FORMAT => (3, 2),
+        ENTITY_FORMAT if quorum_drop => (3, 2),
+        ENTITY_FORMAT => (1, 1),
+        _ => (2, 1),
+    };
     if body.unit.target != target
         || body.service.target != target
-        || body.unit.minimum != 1
+        || body.unit.minimum != minimum
         || body.service.partitions != 1
         || body.unit.consistency.kind != NativePartitionKind::Singleton
     {
         return Err(Failure::Unsupported(
-            "expected persisted singleton or 2/1 rebuild record",
+            "unsupported persisted inventory profile",
         ));
     }
+    let replica = &mut body.replica;
     replica.up = false;
     // A singleton interrupted during P/P promotion has no remote PC members.
     // Keep the epoch fence, not the unfinished role transition.
@@ -488,6 +590,11 @@ fn fixup(
     replica.last_lsn = -1;
     replica.service_endpoint.clear();
     replica.replication_endpoint.clear();
+    if let Some(mut quorum) = quorum {
+        quorum.clear_remote_runtime();
+        replica.state = NativeReplicaState::StandBy;
+        return Ok((body, Fixed::Quorum(quorum)));
+    }
     if let Some(mut member) = membership {
         if matches!(observed, Some(Predecessor::InterruptedSecondary { .. }))
             && replica.current_role == NativeReplicaRole::Idle
@@ -624,8 +731,7 @@ impl StandbyDiscovery {
         }
         let mut bytes = settings.max_queued_bytes;
         let mut budget = settings.max_queued_bytes;
-        let mut open = vec![];
-        let mut closed = BTreeMap::new();
+        let mut inventory = Vec::with_capacity(records.len());
         let mut seen = BTreeSet::new();
         let mut updates = Vec::with_capacity(records.len());
         for record in records {
@@ -643,6 +749,7 @@ impl StandbyDiscovery {
             }
             let value = match load {
                 Fixed::Member(ref member) => encode_membership(&body, Phase::Ready, member)?,
+                Fixed::Quorum(ref quorum) => encode_quorum(&body, Phase::Ready, quorum)?,
                 Fixed::Closed { deleted } => encode(&body, Phase::Closed, None, deleted)?,
                 Fixed::Open(StandbyLoad::StandBy) => encode(&body, Phase::Ready, None, false)?,
                 Fixed::Open(StandbyLoad::BuildPrimary { epoch, catchup_lsn }) => encode_build(
@@ -679,24 +786,17 @@ impl StandbyDiscovery {
                 key: record.key.clone(),
                 value,
             });
-            match load {
-                Fixed::Open(load) => open.push((record.key.clone(), body, load, None)),
-                Fixed::Member(member) => {
-                    open.push((record.key.clone(), body, StandbyLoad::StandBy, Some(member)))
-                }
-                Fixed::Closed { deleted } => {
-                    closed.insert(
-                        id,
-                        Standby::restored(record.key.clone(), body, delete::State::closed(deleted)),
-                    );
-                }
-            }
+            inventory.push((record.key.clone(), body, load));
         }
         drop(snapshot);
-        let mut model =
-            Self::from_records(&local, owner, node, Arc::new(store.clone()), open, settings)?;
-        model.units.append(&mut closed);
-        model.registration.any_replica_found = !model.units.is_empty();
+        let model = Self::from_records(
+            &local,
+            owner,
+            node,
+            Arc::new(store.clone()),
+            inventory,
+            settings,
+        )?;
         if let Some(record) = reservation {
             write(&*model.store, Request::Update(record)).await?;
         }
@@ -708,6 +808,9 @@ impl StandbyDiscovery {
 
     /// Persist the next instance in the same aggregate format as `load`.
     pub fn submit_stored_reopen(&mut self, id: EntityId) -> Result<store::Operation> {
+        if let Some(quorum) = self.units.get(&id).and_then(|ft| ft.quorum.clone()) {
+            return self.submit_reopen(id, |body| encode_quorum(body, Phase::Opening, &quorum));
+        }
         if let Some(member) = self.units.get(&id).and_then(|ft| ft.membership.clone()) {
             return self.submit_reopen(id, |body| encode_membership(body, Phase::Opening, &member));
         }

@@ -22,7 +22,7 @@ fn log_catalog(root: &Path, id: ra::EntityId, replica: i64) -> (fube_log::Overla
     (log, format!("Log_{partition}_{replica}"))
 }
 
-fn current_log(root: &Path, id: ra::EntityId, replica: i64) -> Uuid {
+pub(crate) fn current_log(root: &Path, id: ra::EntityId, replica: i64) -> Uuid {
     let (log, alias) = log_catalog(root, id, replica);
     log.resolve_alias(&alias).unwrap().unwrap()
 }
@@ -59,18 +59,6 @@ fn publish(root: &Path, name: &str, data: Vec<u8>) {
     let temporary = root.join(format!("{name}.tmp"));
     fs::write(&temporary, data).unwrap();
     fs::rename(temporary, root.join(name)).unwrap();
-}
-
-fn drive(node: &mut Node) -> Vec<ra::Effect> {
-    node.drive()
-        .unwrap_or_else(|e| panic!("{e:?} {:?}", node.activation().logs()));
-    for command in node.take_command_receipts() {
-        command.result.unwrap();
-    }
-    node.take_effect_receipts()
-        .into_iter()
-        .map(|r| r.dispatch.effect)
-        .collect()
 }
 
 async fn secondary(

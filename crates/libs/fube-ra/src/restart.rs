@@ -577,19 +577,27 @@ impl RestartBinding {
         {
             return Err(Failure::Unsupported("expected a retired persisted replica"));
         }
+        let quorum_primary = settings.persisted_quorum
+            && valid_persisted_replica(&previous.body, 3)
+            && previous.body.replica.current_role == NativeReplicaRole::Primary
+            && previous.body.unit.previous == Epoch::default()
+            && previous
+                .persisted_membership()
+                .is_some_and(|c| c.replicas.0.len() == 3);
         let value = if settings.persisted_local_primary
             && valid_persisted_primary(&previous.body)
             && previous.body.replica.previous_role == NativeReplicaRole::None
         {
             encode_entity(previous)?
-        } else if settings.persisted_pair
-            && valid_persisted_replica(&previous.body, 2)
-            && previous.reopenable_membership().is_some()
+        } else if quorum_primary
+            || (settings.persisted_pair
+                && valid_persisted_replica(&previous.body, 2)
+                && previous.reopenable_membership().is_some())
         {
-            encode_live_pair(previous)?
+            encode_live_members(previous)?
         } else {
             return Err(Failure::Unsupported(
-                "expected a singleton or reopenable persisted pair",
+                "expected a reopenable persisted replica",
             ));
         };
         let id = previous.body.unit.id.guid.0;
@@ -607,7 +615,7 @@ impl RestartBinding {
                 Some(Predecessor::Retired(&expected)),
             )
             .await?;
-        let (store, mut reopen) = PersistedReopen::new(store, discovery, id, false);
+        let (store, mut reopen) = PersistedReopen::new(store, discovery, id, quorum_primary);
         if previous.persisted_membership().is_some_and(|c| {
             c.replicas
                 .0
@@ -794,6 +802,16 @@ impl PersistedReopen {
             // The saved peer is configuration history, never a live creation
             // owner. Both members retain the last Primary's catch-up history.
             state.install_pair_membership((**member).clone());
+        }
+        if let Some(quorum) = &model.units[&self.id].quorum {
+            let mut replicas = vec![body.replica.clone()];
+            replicas.extend_from_slice(&quorum.remotes.0);
+            state.configuration = Some(Configuration {
+                unit: body.unit.clone(),
+                service: body.service.clone(),
+                replicas: ObjectArray(replicas),
+            });
+            state.primary_deactivation = Some((quorum.history.epoch, quorum.history.catchup_lsn));
         }
         let mut view = lock(&executor.shared.view);
         view.former_primary = self.former_primary;

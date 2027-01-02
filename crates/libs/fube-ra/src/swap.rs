@@ -434,7 +434,12 @@ fn validate_failover(body: &Configuration, state: &EntityState, from_peer: bool)
                 .iter()
                 .any(|other| other.node.id == r.node.id || other.id == r.id)
             || if expected.current_role == NativeReplicaRole::Primary {
-                r.up || r.state != NativeReplicaState::Dropped
+                r.up || r.state
+                    != if body.service.persisted {
+                        NativeReplicaState::Ready
+                    } else {
+                        NativeReplicaState::Dropped
+                    }
                     || !matches!(
                         r.current_role,
                         NativeReplicaRole::None | NativeReplicaRole::Secondary
@@ -1543,6 +1548,11 @@ fn advance_get_lsn(state: &mut EntityState, config: &NativeConfig) -> Result<()>
         });
     } else {
         swap.restarting = secondary_restarts(swap);
+        if swap.body.service.persisted && !swap.restarting.is_empty() {
+            return Err(Failure::Unsupported(
+                "persisted survivor requires a separate rebuild",
+            ));
+        }
         swap.project_rap();
         swap.stage = SwapStage::Catchup;
     }
@@ -2170,7 +2180,7 @@ pub(super) fn transition(
                 .is_some_and(|s| s.stage == SwapStage::Complete)
                 && state.body.replica.current_role == NativeReplicaRole::Primary
             {
-                state.fm_primary = true;
+                state.fm_primary = !state.body.service.persisted;
             }
         }
         Kind::Activate {
@@ -2332,6 +2342,9 @@ pub(super) fn transition(
             if !remote.up
                 || remote.current_role != NativeReplicaRole::Secondary
                 || swap.deactivated.contains(peer)
+                || (swap.body.service.persisted
+                    && (body.unit != swap.body.unit
+                        || body.replica != reconfiguration::identity(remote)))
                 || !reconfiguration::matches_deactivate_reply(&body, &swap.body.unit, remote)
             {
                 return stale();
@@ -2366,6 +2379,7 @@ pub(super) fn transition(
                 || swap.restarting.contains(peer)
                 || swap.activated.contains(peer)
                 || body.error != 0
+                || (identity_only && swap.body.service.persisted)
                 || (!identity_only
                     && (body.unit != expected.unit
                         || !same_replica(&body.replica, remote)

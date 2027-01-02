@@ -176,6 +176,35 @@ async fn delayed_phase2_identity_reply_cannot_bypass_recovered_secondary_activat
     singleton(Scenario::RecoverPair(Recovery::DelayedPhase2Reply)).await;
 }
 
+pub(super) fn admission_intent(
+    source: &AddInstance,
+    ready: impl IntoIterator<Item = AddReplicaReply>,
+) -> DoReconfiguration {
+    let mut request = DoReconfiguration::default();
+    let config = &mut request.configuration;
+    config.service = source.service.clone();
+    config.unit = source.unit.clone();
+    config.unit.previous = config.unit.current;
+    config.unit.current.configuration += 1;
+    let mut p = source.replica.clone();
+    p.previous_role = NativeReplicaRole::Primary;
+    config.replicas.0.push(p);
+    for reply in ready {
+        assert_eq!(reply.unit, source.unit);
+        let mut s = reply.replica;
+        s.previous_role = NativeReplicaRole::Idle;
+        s.current_role = NativeReplicaRole::Secondary;
+        config.replicas.0.push(s);
+    }
+    for member in &mut config.replicas.0 {
+        member.first_lsn = -1;
+        member.last_lsn = -1;
+        member.service_endpoint.clear();
+        member.replication_endpoint.clear();
+    }
+    request
+}
+
 async fn activate(
     primary: &mut Node,
     destination: &mut Node,
@@ -188,24 +217,7 @@ async fn activate(
     let [from_fm, from_primary] = ingress;
     let id = ready.unit.id.guid.0;
     let source = primary.snapshot(id).committed.unwrap();
-    let mut request_body = DoReconfiguration::default();
-    let config = &mut request_body.configuration;
-    config.service = source.body.service.clone();
-    config.unit = ready.unit;
-    config.unit.previous = config.unit.current;
-    config.unit.current.configuration += 1;
-    let mut p = source.body.replica.clone();
-    p.previous_role = NativeReplicaRole::Primary;
-    let mut s = ready.replica;
-    s.previous_role = NativeReplicaRole::Idle;
-    s.current_role = NativeReplicaRole::Secondary;
-    config.replicas.0 = vec![p, s];
-    for member in &mut config.replicas.0 {
-        member.first_lsn = -1;
-        member.last_lsn = -1;
-        member.service_endpoint.clear();
-        member.replication_endpoint.clear();
-    }
+    let request_body = admission_intent(&source.body, [ready]);
     let fm = do_reconfiguration_message(&request_body, header).unwrap();
     let mut result = None;
     for replay in [false, true] {

@@ -804,8 +804,8 @@ fn phase_effects(state: &EntityState) -> Vec<Effect> {
         ConfigurationStage::Deactivated => deactivate_reply(state),
         ConfigurationStage::Deactivate => {
             let (epoch, catchup_lsn) = state.primary_deactivation.expect("Primary deactivation");
-            return config
-                .request
+            let configuration = rap_configuration(state);
+            return configuration
                 .replicas
                 .0
                 .iter()
@@ -817,7 +817,7 @@ fn phase_effects(state: &EntityState) -> Vec<Effect> {
                 .map(|target| Effect::PeerDeactivate {
                     target: target.node.clone(),
                     body: Box::new(Deactivate {
-                        configuration: config.request.clone(),
+                        configuration: configuration.clone(),
                         force: false,
                         deactivation: ReplicaDeactivationInfo { epoch, catchup_lsn },
                     }),
@@ -1017,6 +1017,7 @@ fn update_admission(
 fn activate_persisted(
     current: &EntityState,
     admission: &Admission,
+    view: &View,
     source: &NodeInstance,
     generation: &GenerationHeader,
     body: Activate,
@@ -1038,7 +1039,24 @@ fn activate_persisted(
     {
         return stale();
     }
+    let repair = view
+        .persisted_return
+        .as_ref()
+        .filter(|r| r.retained.is_some());
+    if repair.is_some_and(|r| {
+        r.generation != generation.number
+            || r.primary.node != *source
+            || !r.accepts_activation(&body)
+    }) {
+        return stale();
+    }
     let config = body.configuration;
+    if matches_deactivated(current, source, &config, &body.deactivation) {
+        let mut state = current.clone();
+        state.reconfiguration.as_mut().expect("deactivated").stage = ConfigurationStage::Secondary;
+        let effects = pending_effects(&state);
+        return Ok(lifecycle::changed(state, effects, true));
+    }
     if let Some(active) = &current.reconfiguration {
         if active.request != config
             || !matches!(
@@ -1055,11 +1073,16 @@ fn activate_persisted(
         });
     }
     let old = &current.body.replica;
-    if current.body.unit.target != 2
+    if !matches!(current.body.unit.target, 2 | 3)
         || old.current_role != NativeReplicaRole::Idle
         || old.state != NativeReplicaState::InBuild
         || config.service != current.body.service
-        || config.replicas.0.len() != 2
+        || config.replicas.0.len() != current.body.unit.target as usize
+        || (repair.is_none() && !initial_configuration(&config, current))
+        || config.replicas.0.iter().any(|r| {
+            (r.node != admission.local_node && !view.peers.contains(&r.node))
+                || (r.node != *source && !r.service_endpoint.is_empty())
+        })
     {
         return stale();
     }
@@ -1105,9 +1128,10 @@ pub(super) fn transition(
     work: &Submission,
     current: Option<&EntityState>,
     admission: &Admission,
-    peers: &[NodeInstance],
+    view: &View,
     peer: Option<&NodeInstance>,
 ) -> Result<Transition> {
+    let peers = &view.peers;
     let Some(current) = current else {
         return Ok(Transition::ignored(Disposition::IgnoredStale));
     };
@@ -1355,7 +1379,7 @@ pub(super) fn transition(
             let body: Activate =
                 from_slice(&work.bytes).map_err(|_| Failure::Admission("invalid Activate"))?;
             if current.body.service.persisted {
-                return activate_persisted(current, admission, source, generation, body);
+                return activate_persisted(current, admission, view, source, generation, body);
             }
             if current
                 .reconfiguration
@@ -1512,6 +1536,19 @@ pub(super) fn transition(
             }
             let body: Deactivate =
                 from_slice(&work.bytes).map_err(|_| Failure::Admission("invalid Deactivate"))?;
+            if current.body.service.persisted
+                && view.persisted_return.as_ref().is_none_or(|r| {
+                    r.primary.node != *source
+                        || r.generation != generation.number
+                        || r.generation != admission.generation
+                        || r.retained.as_ref().is_none_or(|(s, history)| {
+                            s.node != admission.local_node || *history != body.deactivation
+                        })
+                        || !r.matches_quorum_admission(&body.configuration)
+                })
+            {
+                return Ok(Transition::ignored(Disposition::IgnoredStale));
+            }
             if current
                 .reconfiguration
                 .as_ref()
@@ -1571,6 +1608,7 @@ pub(super) fn transition(
                     || expected.id != current.body.replica.id
                     || expected.instance != current.body.replica.instance
                     || (!secondary_loss
+                        && !current.body.service.persisted
                         && body.deactivation.epoch != body.configuration.unit.current)
                     || (secondary_loss
                         && (completed_configuration(current).is_none_or(|c| {
@@ -1725,7 +1763,16 @@ pub(super) fn transition(
                 return Ok(Transition::ignored(Disposition::IgnoredStale));
             };
             let target = local(&config.request, source)?;
-            if !current.fm_primary
+            let returning = current.body.service.persisted
+                && view.persisted_return.as_ref().is_some_and(|r| {
+                    r.generation == generation.number
+                        && r.generation == admission.generation
+                        && r.primary.node == admission.local_node
+                        && r.retained.as_ref().is_some_and(|(s, _)| s.node == *source)
+                        && body.unit == config.request.unit
+                        && body.replica == identity(target)
+                });
+            if !(current.fm_primary || returning)
                 || !matches_deactivate_reply(&body, &config.request.unit, target)
                 || target.previous_role != NativeReplicaRole::Secondary
                 || !target.up
@@ -1856,7 +1903,7 @@ pub(super) fn transition(
             }
             if config.stage == ConfigurationStage::Catchup {
                 let repair = completed_primary_change(current) && !config.secondary_loss;
-                if repair {
+                if repair && !current.body.service.persisted {
                     if body.local.last_lsn < 0 {
                         return Err(Failure::Admission(
                             "repair catch-up requires actual initialized progress",
@@ -1897,6 +1944,11 @@ pub(super) fn transition(
                     &config.request
                 });
                 apply_body(&mut state, &stable, &admission.local_node)?;
+                // The restored 3/2 CC replaces the two-voter election only
+                // when this owner's Secondary update or Primary End commits.
+                if stable.service.persisted && stable.unit.target == 3 {
+                    state.swap = None;
+                }
                 state
                     .configuration
                     .as_mut()

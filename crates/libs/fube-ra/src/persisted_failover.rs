@@ -12,11 +12,13 @@ pub(super) struct Loss {
     predecessor: PersistedPeer,
 }
 
+#[derive(Clone)]
 pub(super) struct Return {
-    generation: GenerationNumber,
-    primary: Replica,
-    replication_endpoint: String,
-    idle: AddReplica,
+    pub(super) generation: GenerationNumber,
+    pub(super) primary: Replica,
+    pub(super) replication_endpoint: String,
+    pub(super) idle: AddReplica,
+    pub(super) retained: Option<(Replica, ReplicaDeactivationInfo)>,
 }
 
 impl Return {
@@ -30,6 +32,10 @@ impl Return {
         self.primary.node == *source
             && self.idle == *body
             && history.epoch == self.idle.unit.current
+            && self
+                .retained
+                .as_ref()
+                .is_none_or(|(_, pinned)| pinned == history)
             && state.phase == Phase::Ready
             && state.body.replica.up
             && state.runtime.is_some()
@@ -50,7 +56,11 @@ impl Return {
             }
     }
 
-    fn accepts_activation(&self, request: &Activate) -> bool {
+    pub(super) fn accepts_activation(&self, request: &Activate) -> bool {
+        if let Some((_, history)) = &self.retained {
+            return *history == request.deactivation
+                && self.matches_quorum_admission(&request.configuration);
+        }
         let mut expected = self.primary.clone();
         expected.previous_role = Primary;
         request
@@ -62,7 +72,7 @@ impl Return {
     }
 }
 
-fn without_progress(mut r: Replica) -> Replica {
+pub(super) fn without_progress(mut r: Replica) -> Replica {
     r.first_lsn = -1;
     r.last_lsn = -1;
     r
@@ -75,7 +85,7 @@ fn identity(r: &Replica) -> Replica {
     result
 }
 
-fn next_epoch(old: Epoch) -> Result<Epoch> {
+pub(super) fn next_epoch(old: Epoch) -> Result<Epoch> {
     let configuration = old
         .configuration
         .checked_add(0x1_0000_0001)
@@ -363,6 +373,7 @@ impl Executor {
         idle.current_role = Idle;
         idle.state = InBuild;
         view.persisted_return = Some(Return {
+            retained: None,
             primary,
             replication_endpoint: standby.replication_endpoint.clone(),
             generation: inventory.generation.clone(),
@@ -394,10 +405,12 @@ impl Executor {
 
     pub fn accepts_return_activation(&self, request: &Activate) -> bool {
         let view = lock(&self.shared.view);
-        !view.former_primary
-            || view.persisted_return.as_ref().is_some_and(|r| {
+        match &view.persisted_return {
+            Some(r) if view.former_primary || r.retained.is_some() => {
                 r.generation == view.generations.receive && r.accepts_activation(request)
-            })
+            }
+            _ => !view.former_primary,
+        }
     }
 
     /// A reopened Secondary can become the Primary. Its former peer now
@@ -425,7 +438,9 @@ impl Executor {
 
     pub fn accepts_return_target(&self, request: &AddReplica) -> bool {
         let view = lock(&self.shared.view);
-        view.persisted_failover.is_none()
+        (view.persisted_failover.is_none()
+            && view.quorum_loss.is_none()
+            && view.persisted_return.is_none())
             || view
                 .persisted_return
                 .as_ref()
@@ -548,6 +563,13 @@ pub(super) fn transition(
         return Some(stale());
     }
     if returning.idle.replica.node != admission.local_node {
+        if returning.retained.is_some()
+            && matches!(work.kind, Kind::AddReplica { .. })
+            && (returning.primary.node != admission.local_node
+                || from_slice::<AddReplica>(&work.bytes).ok().as_ref() != Some(&returning.idle))
+        {
+            return Some(stale());
+        }
         if matches!(work.kind, Kind::CreateReplicaReply { .. })
             && from_slice::<CreateReplicaReply>(&work.bytes).is_ok_and(|reply| {
                 reply.error == 0

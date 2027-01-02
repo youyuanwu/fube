@@ -8,7 +8,7 @@ mod process;
 #[path = "rejoin.rs"]
 pub(super) mod rejoin;
 
-fn kill_host(node: &Node) {
+pub(super) fn kill_host(node: &Node) {
     let pid = node.activation().process_status().unwrap().pid;
     assert!(std::process::Command::new("kill")
         .args(["-KILL", &pid.to_string()])
@@ -29,7 +29,7 @@ pub(super) async fn retire(node: &mut Node, store: &Store) {
     assert!(store.close().await.unwrap().is_clean());
 }
 
-fn singleton_binding() -> ra::RestartBinding {
+pub(super) fn singleton_binding() -> ra::RestartBinding {
     ra::RestartBinding {
         deployment: "local".into(),
         local: NodeInstance {
@@ -289,6 +289,14 @@ async fn replace_member((old, store, fixture): Member<'_>, id: ra::EntityId) -> 
     })
     .await;
     retire(old, store).await;
+    reopen_retired(old, fixture, id).await
+}
+
+pub(super) async fn reopen_retired(
+    old: &mut Node,
+    fixture: &Fixture,
+    id: ra::EntityId,
+) -> (Node, Store) {
     let down = old.snapshot(id).committed.unwrap();
     let local = &down.body.replica;
     let mut binding = ra::RestartBinding {
@@ -354,6 +362,15 @@ async fn replace_member((old, store, fixture): Member<'_>, id: ra::EntityId) -> 
 }
 
 async fn standby(node: &mut Node, id: ra::EntityId, commit: i64) -> String {
+    standby_key(node, id, "9", commit).await
+}
+
+pub(super) async fn standby_key(
+    node: &mut Node,
+    id: ra::EntityId,
+    key: &str,
+    commit: i64,
+) -> String {
     drive_until(node, |n| {
         n.execution_quiescent()
             && n.snapshot(id)
@@ -388,7 +405,7 @@ async fn standby(node: &mut Node, id: ra::EntityId, commit: i64) -> String {
     assert_eq!(info["replica"], local.id);
     let provider = &info["provider"];
     assert!(
-        provider["replayed"]["9"] == commit || provider["rebuilt"]["9"] == commit,
+        provider["replayed"][key] == commit || provider["rebuilt"][key] == commit,
         "{info}"
     );
     assert_eq!(
@@ -412,7 +429,7 @@ async fn begin_pair_inventory(node: &mut Node, header: &GenerationHeader) {
     .await;
 }
 
-async fn pair_inventory(
+pub(super) async fn pair_inventory(
     node: &mut Node,
     id: ra::EntityId,
     header: &GenerationHeader,

@@ -451,8 +451,9 @@ entry point rejects stores carrying the R5b node record.
 1. Enumerate `ra/entity/v1` once. Validate the entire bounded snapshot
    before writing anything: canonical format 2, [destination format 3](#r7c-persisted-idle-and-secondary-rebuild),
    [Primary format 4](#r7e-persisted-primary-idle-build),
-   [membership format 5](#r7g-persisted-secondary-admission) or
-   [unconfirmed peer history format 6](#r7k-unequal-deactivation-histories), exact lowercase FT key,
+   [membership format 5](#r7g-persisted-secondary-admission),
+   [unconfirmed peer history format 6](#r7k-unequal-deactivation-histories) or
+   [stable 3/2 formats 7 and 9](#r28-persisted-three-replica-recovery), exact lowercase FT key,
    matching partition and node IDs, strictly older stored node instances,
    lifecycle consistency and supported service profiles. No native database
    import, unknown format, FM-service FT or deployed persisted reopen.
@@ -474,6 +475,7 @@ entry point rejects stores carrying the R5b node record.
 | Open persisted 2/1 rebuild destination | Down StandBy. Preserve local roles, epochs and deactivation history, not the old peer binding or pending callbacks. |
 | Open persisted 2/1 sole Primary | Down StandBy. Preserve the local epoch and deactivation history. Clear the remote Idle, peer binding and outstanding build/removal work. |
 | Open persisted 2/1 admission, stable pair or pair recovery | Down StandBy. Keep both members, committed PC/IC/CC and deactivation history for reporting. Clear runtime progress, endpoints and outstanding work. |
+| Stable persisted 3/2 membership | Down StandBy. Keep the full or surviving CC, roles and local deactivation history. No saved peer is a live route or vote. |
 | Persisted drop-implying close | Down `InDrop`. Preserve the local deletion bit. Activation resumes Drop or ForceDelete, not reopen. |
 
 Use `submit_stored_reopen` and `submit_stored_delete` with the existing
@@ -1891,6 +1893,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R25. [FM-owned repair retirement](ExternalRaDispatch.md#r25-fm-owned-repair-retirement) | Use the FM's pending Dropped/down request across all volatile 3/2 retirement cases. | A fresh FM command retries unfinished RAP work. No host-local retry is needed. |
 | R26. [Idempotent Idle removal](#r26-idempotent-idle-removal) | Echo the incoming descriptor when the Idle is absent, including after successful RAP removal. | Validate the original RAP result and each retry echo by operation, not by equality of successive replies. |
 | R27. [Redirect before dispatch](#r27-redirect-before-dispatch) | R27a aligns volatile failover with SF. R27b allows logical handover after a drained recommendation. | R27c covers both survivor orders and real unequal progress across FM route loss. Kuberic owns the accepted decision. |
+| R28. [Persisted three-replica recovery](#r28-persisted-three-replica-recovery) | R28a covers stable inventory, R28b admission and writes, R28c Primary app-host loss, R28d return by partial or full copy, R28e repeated loss and quorum refusal. | Complete for the bounded local app-host profile. Independent Node process loss and interrupted reconfiguration remain outside this scope. |
 
 For each increment, port native state-machine cases with the same starting
 state, inputs, timers, committed state and outgoing actions. Use a scripted
@@ -4430,6 +4433,101 @@ A has exited, B recommended C at E1, and FM accepted E2 before C received
    Verify B catches up and participates in the next write without reopening.
    Kuberic owns the accepted decision, exit proof, comparison of both
    histories and dispatch barrier. Neither LFUM nor its ACK is a vote.
+
+#### R28. Persisted three-replica recovery
+
+Start with a stable persisted A/B/C configuration, target 3, minimum 2.
+After A exits, FM can propose B or C, not a one-member configuration.
+OpenSF `fm/ReconfigurationTask.cpp:204-249,323-353` starts a new PC
+from the stable CC and removes down members only above minimum. During
+an existing reconfiguration it retains PC instead. For the first loss:
+
+| Configuration | Members | Read quorum | Write quorum |
+|---|---|---|---|
+| PC | A, B, C | 2 | 2 |
+| CC | B, C | 1 | 2 |
+
+These are configuration counts, not service sizes
+(`fm/FailoverUnitConfiguration.h:64-68`, `fm/FailoverUnit.cpp:1579-1591`).
+The two surviving responses are necessary for PC even though one meets
+the CC read threshold. The 2/1 single-survivor path in
+[`persisted_failover.rs`](../../crates/libs/fube-ra/src/persisted_failover.rs)
+cannot authorize this transition.
+
+1. **R28a: stable storage and StandBy inventory.** OpenSF
+   `ra/FailoverUnit.h:566-577` persists the replica list and one local
+   deactivation history. `ra/FailoverUnit.cpp:3962-3998,4015-4118,5592-5608`
+   and `ra/Replica.cpp:233-270` distinguish configured peers from Idles
+   and the saved Down lifetime from the proposed reopen. Fube format 7
+   stores the local aggregate, two configured remotes and local history.
+   Accept only a stable P/S/S CC, no PC or IC. Clear runtime evidence on
+   load and preserve the full vector across reopen, report and ACK.
+   Formats 5/6 and their pair-specific interruption proofs stay separate.
+   This is the discovery model, not live admission or permission to promote.
+2. **R28b: fresh admission and writes.** OpenSF
+   `fm/ReconfigurationTask.cpp:410-426` can admit available Idles together
+   once minimum is reachable. Fube's `Settings::persisted_quorum` requires
+   two pre-bound peers per owner. Start a new local Primary at history
+   `(CC, 0)`, not a StandBy promotion. Require two explicit FM `AddReplica`
+   builds and both Ready Idles before one `DoReconfiguration` at CC + 1.
+   Use the committed endpoints, not FM placeholders. A Primary-only RAP
+   refresh after `AlreadyExists` has one pending owner and never completes
+   copy. Require catch-up, both committed `Activate` replies and End.
+   Each Secondary saves format 7 before its ACK; the Primary saves it
+   before the final reply. Format 8 preserves the preceding build/admission
+   vector and history; interrupted admission is rejected on load, not
+   treated as stable. The [three-executor cases](../../crates/libs/fube-ra/tests/entity/persisted_build/quorum.rs)
+   use modeled RAP replies. The [local Node profile](HostingLocalActivation.md#persisted-quorum-admission)
+   verifies real transaction replication. The Primary denies writes
+   before admission, even with two Ready Idles. After admission A and B
+   can commit without C, but A alone cannot acknowledge the same write
+   while B is paused.
+3. **R28c: first Primary app-host loss.** After A's app exits, retire
+   the original Node and FM route. Both survivors independently match
+   its final Down StandBy inventory, generation and deactivation history
+   against their completed admission. [Binding](../../crates/libs/fube-ra/src/persisted_quorum.rs)
+   retires the route to A; it returns an intent, not permission to
+   start RAP without FM dispatch. Keep A Down/Ready P/N in PC, not Dropped.
+   Use fresh local status and peer `GetLSN`, independent PC/CC counts,
+   and deactivation history before comparing progress. SF takes the newest
+   primary epoch among replicas at or beyond their catch-up LSN and removes
+   older epochs (`ra/FailoverUnit.cpp:1990-2026,2094-2158,2178-2200,2971-3056`).
+   The executor case redirects B to C at 7/8 and repeats both queries at
+   E2. Supplied progress cannot substitute for a response. A survivor
+   outside the retained catch-up range needs a separate rebuild; do not
+   send the volatile forced-drop action. Require catch-up, PC deactivation,
+   a full Ready Secondary activation reply and End. Format 9 stores the
+   stable two-member CC at unchanged 3/2 sizes with the new catch-up
+   history. Format 8 remains non-reopenable during the election. The
+   [live case](../../crates/samples/rust-txn-app/tests/persisted_singleton/quorum.rs)
+   kills A's application process, retains A's Node for retirement evidence,
+   reads the prior committed version at B and observes C apply a new write.
+4. **R28d: former Primary return.** Reopen A's exact retired format-7
+   record as StandBy under a new Node and replica instance. Before
+   [binding the three owners](../../crates/libs/fube-ra/src/quorum_return.rs),
+   acknowledge their LFUM uploads in a common newer generation. Compare
+   A's old P/S/S with the fenced predecessor and B/C's completed P/S,
+   including the live endpoints and the agreed catch-up history. No
+   upload, ACK or binding starts copy. Explicit `AddReplica` builds A
+   as Idle; even a successful copy leaves B and C as the only voters.
+   A separate `DoReconfiguration` at CC + 1 retains P/P and S/S and
+   adds I/S. Use the committed vector for catch-up and Deactivate, not
+   FM placeholders. The Primary epoch did not change, so preserve the
+   election's deactivation history. Wait for C's Deactivate reply, both
+   activation commits and End (`ra/FailoverUnit.cpp:781-818,2596-2647,3092-3123`).
+   The [process cases](HostingLocalActivation.md#persisted-quorum-admission)
+   distinguish suffix replay from checkpoint replacement and require A's
+   vote on the next write. This does not resume interrupted format-8 work.
+5. **R28e: repeated loss and quorum refusal.** Retire the old election
+   on each owner's committed Secondary update or Primary End, not on
+   copy completion. The next loss must match the latest completed CC
+   and return history before retiring the old peer bindings. After A
+   rejoins, kill B's app host, elect A at its new incarnation with fresh
+   A/C progress, compare every committed TStore version and replicate
+   another write to C. Separately, with C offline and A lost, B rejects
+   a reduced FM vector. Even with a zero progress wait and an explicit
+   retry, B cannot meet the PC read quorum alone. It remains in `GetLSN`,
+   with the service still ActiveSecondary and writes denied.
 
 #### Action inventory and ownership
 

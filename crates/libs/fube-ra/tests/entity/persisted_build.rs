@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "persisted_build/quorum.rs"]
+mod quorum;
+
 async fn promoted(timeout: Duration) -> (Store, Executor, Arc<Hooks>, AddReplica) {
     let (store, executor, hooks, intent) = fault::promotion_with_target(timeout, 2).await;
     run(&executor, reconfigure(intent)).await;
