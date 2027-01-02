@@ -6069,6 +6069,8 @@ impl Ledger {
             return Ok(());
         };
         let mut unit = swap.body.configuration.unit.clone();
+        // Only ordinary failover clears progress. Declared loss reports the post-OnDataLoss range.
+        let ordinary_failover = failover && unit.current.data_loss == unit.previous.data_loss;
         unit.previous = Epoch::default();
         if index != primary
             || body.error != 0
@@ -6140,7 +6142,7 @@ impl Ledger {
             }
             if actual != *expected
                 || r.previous_role != NativeReplicaRole::None
-                || if failover {
+                || if ordinary_failover {
                     (r.first_lsn, r.last_lsn) != (-1, -1)
                 } else if r.up && same_primary_node_down {
                     r.first_lsn != expected.first_lsn || r.last_lsn != expected.last_lsn
