@@ -522,6 +522,14 @@ infer this decision from a missing receipt. After both fresh uploads,
 use `bind_persisted_unissued_retry` on each Node with that watch. Issue
 E/E2 only for the replacement candidate.
 
+For [R11x](RustRaPort.md#r11x-candidate-node-loss-during-peer-binding),
+wait for both StandBy uploads to be acknowledged. If the candidate has
+not bound its peer, call `unbound_copy_election_report` with the former
+Primary's authenticated Node instance and inventory. This captures a
+watch without installing a route. If the candidate has already bound
+its peer, use `bound_copy_election_report`. Either way, follow R11w
+after loss. The former Primary need not have installed its own route.
+
 ### Persisted pair host replacement
 
 After stable P/S admission, [R8g](RustRaPort.md#r8g-configured-pair-app-host-crashes)

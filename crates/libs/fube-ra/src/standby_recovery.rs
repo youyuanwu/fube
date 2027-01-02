@@ -9,7 +9,7 @@ use StandbyPrimaryAction as Work;
 enum CopyRound<'a> {
     Redirect,
     Retry,
-    Bound(ObservedMember<'a>),
+    Watched(ObservedMember<'a>),
 }
 
 pub(in crate::entity::replica_upload::standby) fn valid_recovery_peer(
@@ -69,47 +69,45 @@ fn stable_member(saved: &Replica, peer: &Replica) -> bool {
 
 // The failed candidate reports [S/P, P/N Down] at E/E1. The former
 // Primary reports [N/P, N/S InBuild] at E. Both reports are local-first.
-fn failed_election_assignment(
+fn validate_failed_election(
     view: &View,
     state: &EntityState,
-    unit: &FailoverUnitInfo,
+    unit: &FailoverUnit,
+    peer: &Replica,
+    prior: &Replica,
     source: &NodeInstance,
-) -> Option<(Replica, bool, LiveHistory)> {
-    let [live, prior] = unit.replicas.0.as_slice() else {
-        return None;
-    };
+) -> Option<()> {
     let local = &state.body.replica;
-    let peer = &live.description;
     let member = storage_load::live_membership(state).ok()?;
     member.validate(&state.body).ok()?;
     let mut observed = view.interrupted_rejoin.as_deref()?.clone();
     let (former, candidate, saved_former, saved_candidate) = if view.former_primary {
-        if unit.unit != membership::recovery_unit(&state.body, false).ok()? {
+        if *unit != membership::recovery_unit(&state.body, false).ok()? {
             return None;
         }
         observed.previous_role = Primary;
         observed.current_role = NativeReplicaRole::None;
         observed.up = false;
-        (local, peer, &prior.description, &member.remote)
+        (local, peer, prior, &member.remote)
     } else {
         let mut stable = state.body.unit.clone();
         stable.current = stable.previous;
         stable.previous = Epoch::default();
-        if unit.unit != stable || state.body.unit.previous.older_than(member.history.epoch) {
+        if *unit != stable || state.body.unit.previous.older_than(member.history.epoch) {
             return None;
         }
         observed.previous_role = NativeReplicaRole::None;
         observed.current_role = Secondary;
         observed.state = InBuild;
         observed.up = true;
-        (peer, local, &member.remote, &prior.description)
+        (peer, local, &member.remote, prior)
     };
     observed.first_lsn = -1;
     observed.last_lsn = -1;
     observed.service_endpoint.clear();
     observed.replication_endpoint.clear();
     if peer.node != *source
-        || observed != prior.description
+        || observed != *prior
         || former.previous_role != NativeReplicaRole::None
         || former.current_role != Primary
         || candidate.previous_role != Secondary
@@ -133,7 +131,7 @@ fn failed_election_assignment(
             return None;
         }
     }
-    Some((peer.clone(), !view.former_primary, LiveHistory::Shared))
+    Some(())
 }
 
 // Both owners were fenced in the unchanged CC. Only the old Primary
@@ -297,6 +295,46 @@ impl Executor {
     ) -> Result<()> {
         let mut view = lock(&self.shared.view);
         let state = recovered_member(&view)?;
+        let binding = self.recovery_binding(&view, state, source, inventory)?;
+        view.recovery_peer = Some(binding);
+        view.peers.push(source.clone());
+        Ok(())
+    }
+
+    pub fn unbound_copy_election_peer(
+        &self,
+        body: &AddInstance,
+        source: &NodeInstance,
+        inventory: &LfumInventory,
+    ) -> Result<PersistedPeer> {
+        let view = lock(&self.shared.view);
+        let state = recovered_member(&view)?;
+        let binding = self.recovery_binding(&view, state, source, inventory)?;
+        if view.recovery_peer.is_some()
+            || !binding.candidate
+            || binding.failed_election != Some(body.unit.current)
+            || state.body.as_ref() != body
+        {
+            return Err(Failure::Admission(
+                "expected unbound copy election candidate",
+            ));
+        }
+        let mut peer = PersistedPeer::from(storage_load::live_membership(state)?);
+        peer.retry_peer.0 = Some(Box::new(binding.peer));
+        peer.unbound_generation.0 = Some(binding.generation);
+        if !peer.observed_copy_candidate(body) {
+            return Err(Failure::Admission("expected failed copy election"));
+        }
+        Ok(peer)
+    }
+
+    fn recovery_binding(
+        &self,
+        view: &View,
+        state: &EntityState,
+        source: &NodeInstance,
+        inventory: &LfumInventory,
+    ) -> Result<PairBinding> {
         let local = &state.body.replica;
         let [unit] = inventory.units.0.as_slice() else {
             return Err(Failure::Admission("expected one recovered FT"));
@@ -333,14 +371,31 @@ impl Executor {
                     return Err(Failure::Admission("missing interrupted copy inventory"));
                 }
                 if unit.unit == state.body.unit {
-                    interrupted_copy_assignment(&view, state, unit, source)
+                    interrupted_copy_assignment(view, state, unit, source)
                 } else {
                     failed_election = Some(if view.former_primary {
                         unit.unit.current
                     } else {
                         state.body.unit.current
                     });
-                    failed_election_assignment(&view, state, unit, source)
+                    let [live, prior] = unit.replicas.0.as_slice() else {
+                        return Err(Failure::Admission("expected failed election pair"));
+                    };
+                    validate_failed_election(
+                        view,
+                        state,
+                        &unit.unit,
+                        &live.description,
+                        &prior.description,
+                        source,
+                    )
+                    .map(|()| {
+                        (
+                            live.description.clone(),
+                            !view.former_primary,
+                            LiveHistory::Shared,
+                        )
+                    })
                 }
             } else {
                 live_assignment(state, unit, source)
@@ -348,7 +403,7 @@ impl Executor {
             .ok_or(Failure::Admission(
                 "inconsistent persisted recovery reports",
             ))?;
-        view.recovery_peer = Some(PairBinding {
+        Ok(PairBinding {
             rejoin: false,
             failed_election,
             local_instance: local.instance,
@@ -356,9 +411,7 @@ impl Executor {
             candidate,
             history,
             generation: inventory.generation.clone(),
-        });
-        view.peers.push(source.clone());
-        Ok(())
+        })
     }
 
     fn returning_pair<'a>(
@@ -449,7 +502,7 @@ impl Executor {
             &watch.local.replica.node,
             source,
             inventory,
-            CopyRound::Bound(watch),
+            CopyRound::Watched(watch),
         )
     }
 
@@ -467,7 +520,13 @@ impl Executor {
             || fm.generation.owner != fm.source.id
             || !fm.generation.older_than(&inventory.generation)
             || unit != &watch.local.unit
-            || !watch.peer.bound_copy_candidate(watch.local)
+            || !watch.peer.observed_copy_candidate(watch.local)
+            || watch
+                .peer
+                .unbound_generation
+                .0
+                .as_ref()
+                .is_some_and(|g| g.owner != fm.source.id || !g.older_than(&fm.generation))
         {
             return Err(Failure::Admission(
                 "inconsistent FM copy retry confirmation",
@@ -477,7 +536,7 @@ impl Executor {
             &watch.local.replica.node,
             source,
             inventory,
-            CopyRound::Bound(watch),
+            CopyRound::Watched(watch),
         )
     }
 
@@ -531,18 +590,45 @@ impl Executor {
             return Err(invalid());
         }
         let (live, saved, returning, old, observed) = if former {
-            let prior = view.recovery_peer.as_ref().ok_or_else(invalid)?;
-            if view.peers.as_slice() != std::slice::from_ref(previous)
-                || !prior.matches_failed_election(state, &inventory.generation, retry)
-            {
-                return Err(invalid());
-            }
+            let observed = if let Some(prior) = &view.recovery_peer {
+                if view.peers.as_slice() != std::slice::from_ref(previous)
+                    || !prior.matches_failed_election(state, &inventory.generation, retry)
+                {
+                    return Err(invalid());
+                }
+                if let CopyRound::Watched(watch) = &round {
+                    if !watch.peer.matches_observation_generation(&prior.generation) {
+                        return Err(invalid());
+                    }
+                }
+                &prior.peer
+            } else {
+                // No prior route: validate the fenced candidate against
+                // A's original Build observation before checking its successor.
+                let CopyRound::Watched(watch) = &round else {
+                    return Err(invalid());
+                };
+                recovered_member(&view)?;
+                if watch.unissued_copy_retry.is_none() {
+                    return Err(invalid());
+                }
+                validate_failed_election(
+                    &view,
+                    state,
+                    &watch.local.unit,
+                    &watch.local.replica,
+                    &watch.peer.remote,
+                    previous,
+                )
+                .ok_or_else(invalid)?;
+                &watch.local.replica
+            };
             (
                 local,
                 &p.description,
                 &s.description,
                 &member.remote,
-                &prior.peer,
+                observed,
             )
         } else {
             recovered_member(&view)?;
@@ -574,7 +660,7 @@ impl Executor {
             expected.replication_endpoint.clear();
             live.previous_role == Primary && expected == *old
         };
-        let fence = if let CopyRound::Bound(watch) = round {
+        let fence = if let CopyRound::Watched(watch) = &round {
             // B's E1 row lists A's Down predecessor. The watch identifies
             // the live A; the surviving FM determines whether E2 was issued.
             if !missed

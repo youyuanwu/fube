@@ -104,6 +104,7 @@ impl From<Membership> for PersistedPeer {
             remote: member.remote,
             history: member.history,
             retry_peer: fubst::serde::Trailing(None),
+            unbound_generation: fubst::serde::Trailing(None),
         }
     }
 }
@@ -123,7 +124,18 @@ impl PersistedPeer {
     }
 
     pub fn bound_copy_candidate(&self, body: &AddInstance) -> bool {
+        self.unbound_generation.0.is_none() && self.observed_copy_candidate(body)
+    }
+
+    pub fn observed_copy_candidate(&self, body: &AddInstance) -> bool {
         self.retry_peer.0.is_some() && self.copy_election_member(body)
+    }
+
+    pub fn matches_observation_generation(&self, generation: &GenerationNumber) -> bool {
+        self.unbound_generation
+            .0
+            .as_ref()
+            .is_none_or(|g| g == generation)
     }
 
     pub fn copy_election_member(&self, body: &AddInstance) -> bool {
@@ -141,17 +153,17 @@ impl PersistedPeer {
             return false;
         }
         let round = membership::recovery_round(body.unit.previous, body.unit.current);
-        if let Some(bound) = self.retry_peer.0.as_deref() {
+        if let Some(peer) = self.retry_peer.0.as_deref() {
             return round == 1
                 && local.current_role == NativeReplicaRole::Primary
                 && self.remote.current_role == NativeReplicaRole::None
                 && !self.remote.up
                 && !body.unit.previous.older_than(self.history.epoch)
-                && bound.previous_role == NativeReplicaRole::None
-                && bound.current_role == NativeReplicaRole::Primary
-                && bound.node.instance > self.remote.node.instance
-                && self.remote.instance.checked_add(1) == Some(bound.instance)
-                && primary::recovery::valid_recovery_peer(&self.remote, bound);
+                && peer.previous_role == NativeReplicaRole::None
+                && peer.current_role == NativeReplicaRole::Primary
+                && peer.node.instance > self.remote.node.instance
+                && self.remote.instance.checked_add(1) == Some(peer.instance)
+                && primary::recovery::valid_recovery_peer(&self.remote, peer);
         }
         round == 2
             && matches!(
@@ -180,7 +192,7 @@ impl PersistedPeer {
             .retry_peer
             .0
             .as_deref()
-            .filter(|_| self.copy_election_member(body))
+            .filter(|_| self.bound_copy_candidate(body))
             .ok_or(Failure::Admission("missing bound copy retry"))?;
         let mut body = body.clone();
         let mut member = self.membership();
@@ -421,14 +433,22 @@ impl RestartBinding {
         } = observed;
         let interrupted = interrupted_secondary(ready);
         let election = peer.copy_election_member(ready);
-        let bound = peer.retry_peer.0.is_some();
+        let before_retry = peer.retry_peer.0.is_some();
         // The same E1 row is possible on either side of FM issuance. A
         // missing request alone cannot distinguish those two cases.
-        let retry_confirmed = match (bound, rejoin_promotion, unissued_copy_retry) {
+        let retry_confirmed = match (before_retry, rejoin_promotion, unissued_copy_retry) {
             (false, _, None) => true,
-            (true, Some(_), None) => election,
+            (true, Some(_), None) => election && peer.unbound_generation.0.is_none(),
             (true, None, Some((fm, unit))) => {
-                election && rejoin_activation.is_none() && fm == &self.fm && unit == &ready.unit
+                election
+                    && rejoin_activation.is_none()
+                    && fm == &self.fm
+                    && unit == &ready.unit
+                    && peer
+                        .unbound_generation
+                        .0
+                        .as_ref()
+                        .is_none_or(|g| g.owner == fm.source.id && g.older_than(&fm.generation))
             }
             _ => false,
         };
@@ -456,7 +476,7 @@ impl RestartBinding {
             };
             Some((body, config.replicas.0[0].clone()))
         } else if let Some(request) = rejoin_promotion {
-            if bound {
+            if before_retry {
                 let (body, retry) = peer.copy_retry_record(ready, request)?;
                 Some((body, retry.remote))
             } else {
@@ -479,7 +499,7 @@ impl RestartBinding {
         } else {
             None
         };
-        let mut prior = (interrupted || bound).then(|| {
+        let mut prior = (interrupted || before_retry).then(|| {
             let mut old = ready.replica.clone();
             if interrupted {
                 old.previous_role = NativeReplicaRole::None;

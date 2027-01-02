@@ -2,8 +2,16 @@ use super::*;
 use interrupted::{receive_inventory, send_inventory};
 
 #[derive(Clone, Copy, PartialEq)]
+pub(super) enum Bindings {
+    Neither,
+    CandidateOnly,
+    FormerOnly,
+    Both,
+}
+
+#[derive(Clone, Copy, PartialEq)]
 pub(super) enum Cut {
-    BeforeRetryIssue,
+    BeforeRetryIssue(Bindings),
     BeforeRetryCommit,
     AfterRetryCommit,
     CandidateStatus,
@@ -14,8 +22,19 @@ pub(super) enum Cut {
 }
 
 impl Cut {
-    fn bound_watch(self) -> bool {
-        self == Self::BeforeRetryIssue || self.tracked_retry()
+    fn unissued(self) -> bool {
+        matches!(self, Self::BeforeRetryIssue(_))
+    }
+
+    fn candidate_unbound(self) -> bool {
+        matches!(
+            self,
+            Self::BeforeRetryIssue(Bindings::Neither | Bindings::FormerOnly)
+        )
+    }
+
+    fn early_watch(self) -> bool {
+        self.unissued() || self.tracked_retry()
     }
 
     fn tracked_retry(self) -> bool {
@@ -23,26 +42,46 @@ impl Cut {
     }
 
     fn missed_query(self) -> bool {
-        self.bound_watch() || matches!(self, Self::CandidateStatus | Self::BeforeQuery)
+        self.early_watch() || matches!(self, Self::CandidateStatus | Self::BeforeQuery)
     }
+}
+
+async fn before_issue(copy: Stop, bindings: Bindings) {
+    lose_primary(
+        copy,
+        RecoveryOrder::LoseRedirect(Cut::BeforeRetryIssue(bindings)),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn candidate_lost_before_partial_copy_peer_binding() {
+    before_issue(Stop::MidPartialCopy, Bindings::Neither).await;
+}
+
+#[tokio::test]
+async fn candidate_lost_before_full_copy_peer_binding() {
+    before_issue(Stop::MidFullCopy, Bindings::Neither).await;
+}
+
+#[tokio::test]
+async fn candidate_lost_after_candidate_only_peer_binding() {
+    before_issue(Stop::MidPartialCopy, Bindings::CandidateOnly).await;
+}
+
+#[tokio::test]
+async fn candidate_lost_after_former_primary_only_peer_binding() {
+    before_issue(Stop::MidFullCopy, Bindings::FormerOnly).await;
 }
 
 #[tokio::test]
 async fn candidate_node_lost_before_partial_copy_retry_issue() {
-    lose_primary(
-        Stop::MidPartialCopy,
-        RecoveryOrder::LoseRedirect(Cut::BeforeRetryIssue),
-    )
-    .await;
+    before_issue(Stop::MidPartialCopy, Bindings::Both).await;
 }
 
 #[tokio::test]
 async fn candidate_node_lost_before_full_copy_retry_issue() {
-    lose_primary(
-        Stop::MidFullCopy,
-        RecoveryOrder::LoseRedirect(Cut::BeforeRetryIssue),
-    )
-    .await;
+    before_issue(Stop::MidFullCopy, Bindings::Both).await;
 }
 
 #[tokio::test]
@@ -187,7 +226,7 @@ pub(super) async fn sender(
         for_fm_replica: false,
     };
     let commit = serde_json::from_slice(&read(root, "commit").await).unwrap();
-    read(root, "resume").await;
+    let unbound = read(root, "resume").await == b"inventory-only";
     let (mut node, _) = reopen(start, root, id, &header, commit).await;
     assert!(node.pending_copy_election_report().is_err());
     header.number.generation += 1;
@@ -196,9 +235,27 @@ pub(super) async fn sender(
     let remote = receive_inventory(root, "former-report", &header).await;
     let peer = &remote.units.0[0].replicas.0[0].description.node;
     assert!(node.bound_copy_election_report().is_err());
-    node.bind_persisted_recovery_peer(peer, &remote).unwrap();
-    let report = node.bound_copy_election_report().unwrap();
-    publish(root, "bound-watch", serde_json::to_vec(&report).unwrap());
+    let report = if unbound {
+        let mut wrong = remote.clone();
+        wrong.upload = 0;
+        assert!(node.unbound_copy_election_report(peer, &wrong).is_err());
+        let mut wrong = remote.clone();
+        wrong.units.0[0].replicas.0[1].description.instance += 1;
+        assert!(node.unbound_copy_election_report(peer, &wrong).is_err());
+        let report = node.unbound_copy_election_report(peer, &remote).unwrap();
+        assert!(node.bound_copy_election_report().is_err());
+        let premature = retry_intent(&remote.units.0[0], &local.units.0[0]);
+        assert!(node
+            .reconfigure_from_fm(premature, &fm.source, &header)
+            .is_err());
+        assert!(drive(&mut node).is_empty());
+        report
+    } else {
+        node.bind_persisted_recovery_peer(peer, &remote).unwrap();
+        assert!(node.unbound_copy_election_report(peer, &remote).is_err());
+        node.bound_copy_election_report().unwrap()
+    };
+    publish(root, "election-watch", serde_json::to_vec(&report).unwrap());
     let retry: DoReconfiguration = from_slice(&read(root, "retry").await).unwrap();
     assert!(node.pending_copy_election_report().is_err());
     let paused = root
@@ -350,7 +407,12 @@ pub(super) async fn interrupt(
     header: &mut GenerationHeader,
     cut: Cut,
 ) -> ((PersistedStartup, Store), Redirect) {
-    publish(root, "resume", vec![]);
+    let resume = if cut.candidate_unbound() {
+        b"inventory-only".to_vec()
+    } else {
+        vec![]
+    };
+    publish(root, "resume", resume);
     header.number.generation += 1;
     let local = upload_pair_inventory(p, fm_election.id.guid.0, header).await;
     send_inventory(root, "former-report", &local, header);
@@ -358,7 +420,12 @@ pub(super) async fn interrupt(
     let b = &remote.units.0[0];
     assert_eq!(b.unit, *fm_election);
     let previous = b.replicas.0[0].description.node.clone();
-    p.bind_persisted_recovery_peer(&previous, &remote).unwrap();
+    if !matches!(
+        cut,
+        Cut::BeforeRetryIssue(Bindings::Neither | Bindings::CandidateOnly)
+    ) {
+        p.bind_persisted_recovery_peer(&previous, &remote).unwrap();
+    }
     let retry = retry_intent(&local.units.0[0], b);
     let mut down = binding();
     down.local.instance += 2;
@@ -371,8 +438,8 @@ pub(super) async fn interrupt(
         PersistedNodeWatch::observe(opts, child.status(), down.clone(), report).unwrap()
     };
     let mut untracked = None;
-    let bound = if cut.bound_watch() {
-        let bytes = read(root, "bound-watch").await;
+    let early = if cut.early_watch() {
+        let bytes = read(root, "election-watch").await;
         let mut watch = observe(&bytes);
         assert_eq!(watch.ready().unit, b.unit);
         untracked = Some(observe(&bytes));
@@ -384,6 +451,8 @@ pub(super) async fn interrupt(
         assert!(watch.track_promotion(&down.fm, &wrong).is_err());
         if cut.tracked_retry() {
             watch.track_promotion(&down.fm, &retry).unwrap();
+        } else if cut.candidate_unbound() {
+            assert!(watch.track_promotion(&down.fm, &retry).is_err());
         }
         Some(watch)
     } else {
@@ -397,10 +466,10 @@ pub(super) async fn interrupt(
             publish(root, "withhold-retry-observation", vec![]);
         }
     }
-    if cut != Cut::BeforeRetryIssue {
+    if !cut.unissued() {
         publish(root, "retry", to_vec(&retry).unwrap());
     }
-    let (query, status) = if cut.bound_watch() || cut == Cut::CandidateStatus {
+    let (query, status) = if cut.early_watch() || cut == Cut::CandidateStatus {
         (None, PeerStatus::Undelivered)
     } else {
         let query: GetLsn = from_slice(&read(root, "query").await).unwrap();
@@ -408,9 +477,9 @@ pub(super) async fn interrupt(
         let status = peer_status(p, &previous, &query, header, cut).await;
         (Some(query), status)
     };
-    let mut watch = if let Some(bound) = bound {
+    let mut watch = if let Some(early) = early {
         match cut {
-            Cut::BeforeRetryIssue => assert!(!root.join("retry").exists()),
+            Cut::BeforeRetryIssue(_) => assert!(!root.join("retry").exists()),
             Cut::BeforeRetryCommit => {
                 read(root, "retry-queued").await;
             }
@@ -419,7 +488,7 @@ pub(super) async fn interrupt(
             }
             _ => unreachable!(),
         }
-        bound
+        early
     } else {
         let watch = observe(&read(root, "query-watch").await);
         assert_eq!(watch.ready().unit, retry.configuration.unit);
@@ -459,7 +528,7 @@ pub(super) async fn interrupt(
     let previous_fm = down.fm.clone();
     header.number.generation += 1;
     down.fm.generation = header.number.clone();
-    if cut == Cut::BeforeRetryIssue {
+    if cut.unissued() {
         assert!(watch
             .confirm_unissued_copy_retry(&down, &retry.configuration.unit)
             .is_err());
@@ -513,7 +582,7 @@ pub(super) async fn interrupt(
         start,
         Redirect {
             cut,
-            watch: cut.bound_watch().then(|| Box::new(watch)),
+            watch: cut.early_watch().then(|| Box::new(watch)),
             retry,
             query,
             status,
@@ -548,7 +617,7 @@ impl Redirect {
         } else {
             assert_eq!(a.units.0[0].unit, attempted.unit);
         }
-        let unissued = self.cut == Cut::BeforeRetryIssue;
+        let unissued = self.cut.unissued();
         let issued = self.cut == Cut::BeforeRetryCommit;
         if unissued || issued {
             assert_eq!(b.units.0[0].unit, self.watch.as_ref().unwrap().ready().unit);

@@ -47,9 +47,10 @@ impl PersistedNodeWatch {
             }
             h::local::Profile::PersistedStatefulPair => {
                 inventory.peer.0.as_ref().is_some_and(|peer| {
-                    ra::ready_persisted_pair(&inventory.ready)
-                        || ra::interrupted_secondary(&inventory.ready)
-                        || peer.copy_election_member(&inventory.ready)
+                    peer.matches_observation_generation(&inventory.generation)
+                        && (ra::ready_persisted_pair(&inventory.ready)
+                            || ra::interrupted_secondary(&inventory.ready)
+                            || peer.copy_election_member(&inventory.ready))
                 })
             }
             _ => false,
@@ -125,7 +126,7 @@ impl PersistedNodeWatch {
             || !self
                 .peer
                 .as_ref()
-                .is_some_and(|peer| peer.bound_copy_candidate(&self.ready))
+                .is_some_and(|peer| peer.observed_copy_candidate(&self.ready))
         {
             return Err(Error::Unsupported);
         }
@@ -248,11 +249,12 @@ pub struct PersistedStartup {
     activation: Activation,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Observation {
+#[derive(Clone, Copy)]
+enum Observation<'a> {
     Ready,
     Reopening,
     Building,
+    UnboundCopyElection(&'a NodeInstance, &'a ra::LfumInventory),
     BoundCopyElection,
     PendingCopyElection,
     Redirect,
@@ -430,6 +432,17 @@ impl Node {
         self.report_persisted(Observation::BoundCopyElection)
     }
 
+    /// Validate the former Primary's authenticated inventory without
+    /// installing a peer route or enabling an election request.
+    pub fn unbound_copy_election_report(
+        &mut self,
+        source: &NodeInstance,
+        inventory: &ra::LfumInventory,
+    ) -> Result<PersistedNodeReport> {
+        self.check_pair_owner()?;
+        self.report_persisted(Observation::UnboundCopyElection(source, inventory))
+    }
+
     /// Pin the committed PC-only candidate while waiting for local status
     /// or the peer's GetLSNReply. Neither result is part of the observation.
     pub fn pending_copy_election_report(&self) -> Result<PersistedNodeReport> {
@@ -439,11 +452,12 @@ impl Node {
         self.report_persisted(Observation::PendingCopyElection)
     }
 
-    fn report_persisted(&self, observation: Observation) -> Result<PersistedNodeReport> {
+    fn report_persisted(&self, observation: Observation<'_>) -> Result<PersistedNodeReport> {
         let reopening = matches!(
             observation,
             Observation::Reopening
                 | Observation::Redirect
+                | Observation::UnboundCopyElection(..)
                 | Observation::BoundCopyElection
                 | Observation::PendingCopyElection
         );
@@ -487,6 +501,9 @@ impl Node {
                     .then(|| match observation {
                         Observation::Reopening => state.interrupted_secondary_peer(),
                         Observation::Building => state.building_primary_peer(),
+                        Observation::UnboundCopyElection(source, inventory) => self
+                            .ra
+                            .unbound_copy_election_peer(&state.body, source, inventory),
                         Observation::BoundCopyElection => {
                             self.ra.bound_copy_election_peer(&state.body)
                         }
