@@ -4914,11 +4914,15 @@ impl Ledger {
                 service: expected.service.clone(),
                 replica: body.replica.clone(),
             })?;
-            if let Some(target) = self
-                .placements
-                .iter_mut()
-                .find(|p| p.launch.node == body.replica.node && p.restart_inventory.is_some())
-            {
+            // NodeDown must match the accepted Idle, including its endpoint,
+            // even for a volatile replacement without restart inventory.
+            if let Some(target) = self.placements.iter_mut().find(|p| {
+                p.launch.node == body.replica.node
+                    && (p.restart_inventory.is_some()
+                        || (p.launch.profile == crate::ServiceProfile::StatefulThree
+                            && p.observed_unit.as_ref() == Some(&expected.unit)
+                            && p.observed_replica.as_ref() == Some(&expected.replica)))
+            }) {
                 target.observed_replica = Some(body.replica.clone());
             }
         }

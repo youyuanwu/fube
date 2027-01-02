@@ -1134,8 +1134,8 @@ in both histories, retaining its assigned Node and replica identities.
 | A.2 process exit | Required removal behavior on B |
 |---|---|
 | Provider copy held after successful Open | Cancel the outstanding build without a success reply. Retry the same `RemoveReplica` to complete removal. |
-| Successful `AddReplicaReply` received but not applied by FM | Use the original InBuild descriptor. A late Add result cannot revive A.2. |
-| Ready Idle accepted by FM before admission | Use the accepted Ready descriptor and endpoint. Do not remove a voter. |
+| Successful `AddReplicaReply` received but not applied by FM | FM marks the original InBuild lifetime Dropped/down without adopting the endpoint. A late Add result cannot revive A.2. |
+| Ready Idle accepted by FM before admission | FM marks the accepted lifetime Dropped/down, retaining its endpoint. Do not remove a voter. |
 
 1. Fence A.2's assignment against admission. If admission already won or
    its outcome is uncertain, stop: a missing final reply does not restore
@@ -1167,9 +1167,11 @@ interrupt both R12 Primary histories at three points:
 
 | FM loss | Before either survivor receives `GenerationUpdate` |
 |---|---|
-| Copy cancelled, no RAP removal result | After the fresh proposal, call `retry_pending_removal_after_peer_exit(binding, closed, &placement, &request)` on B. This retries only the committed local RAP work. |
-| Removal callback in progress | Let that invocation finish. The Primary is not inventory-ready just because the target is marked Dropped. |
+| Copy cancelled, no RAP removal result | Preserve InDrop for inventory. After activation the successor retries the pending `RemoveReplica` as in [R25](#r25-fm-owned-repair-retirement). |
+| Removal callback in progress | Let that invocation finish in this case, then reconcile its held result. |
 | Successful `RemoveReplicaReply` queued but unsent | Keep the original action. Neither reconnection nor an LFUM ACK authorizes delivery. |
+
+For a completed removal with an unsent result:
 
 1. Wait for both `inventory_ready()` checks and drain peer input. Require
    the successful RAP result and exactly one held reply matching the opened
@@ -1179,7 +1181,7 @@ interrupt both R12 Primary histories at three points:
    original loss. The [logical owner](../../crates/libs/fube-node/src/control/controlled/logical/replay.rs)
    checks the closed binding, unchanged survivor, earlier loss, later Idle
    incarnation and FM and RAP operations. Retry the exact `RemoveReplica`
-   on the candidate link. Substituting InBuild for Ready fences the candidate
+   on the candidate link. Substituting InBuild for Dropped fences the candidate
    and preserves the result for a later round.
 3. Activation supersedes the original only with the applied retry's matching
    result. `replace_peer_after_fencing` remains busy while that result is
@@ -1203,7 +1205,7 @@ still advances by one round.
 
 Replaying the predecessor's exit receipt cannot fence the current process.
 An old Ready reply cannot admit the newer Idle, and a retired binding cannot
-authorize its local retry or result replay. Require one repair Idle at E,
+authorize its result replay. Require one repair Idle at E,
 strictly advancing Node and replica identities, and the same two voters
 through both removals. Only a separate admission of A.4 advances to E+1.
 Transfer the Primary to A.4, read the acknowledged state and commit another
@@ -1234,9 +1236,9 @@ permission to invoke the after-exit APIs.
 
 `ControlEvent::Written` retires the action, not the FM's pending removal.
 The [process cases](../../crates/tools/fube-cluster/src/node/report_tests/controlled/logical/process/retirement.rs)
-lose the FM before it reads the InBuild removal reply or after it reads
-the Ready-Idle removal reply but before accepting it. Both Primary histories
-retain the fenced A.2 placement and the two voters at E.
+lose the FM before it reads the removal reply for an unaccepted Add or
+after it reads the reply for an accepted Add but before accepting removal.
+Both Primary histories retain the fenced A.2 placement and the two voters at E.
 
 1. Reconcile both inventories. The drained Primary has no held result to
    authorize or supersede. Activate it directly; the old action ID cannot
@@ -1306,30 +1308,18 @@ histories.
 
 ## R19. Failed RAP removal during FM takeover
 
-This case uses the earlier InBuild or Ready removal request. For an FM
-that has already marked a volatile Idle Dropped/down on NodeDown, use
-[R23](#r23-fm-retry-of-a-pending-idle-removal) instead.
-
-The Primary marks the repair Idle Dropped **before** calling RAP. A
-nonzero removal result leaves that descriptor in the Primary's inventory
-and emits no `RemoveReplicaReply`. Even when the command queues drain,
-`LogicalNode::inventory_ready()` remains false. Do not send either
-survivor a `GenerationUpdate`.
-
-After confirming physical exit and negotiating a fresh proposal, use
-`retry_pending_removal_after_peer_exit` with the exact original request
-and closed binding. The host explicitly retries the local RAP operation,
-not the FM command. Failure leaves the same removal pending. Only RAP
-success removes the descriptor and supplies the held result for
-[R13 reconciliation](#r13-fm-takeover-during-repair-idle-retirement).
+The Primary starts InDrop **before** calling RAP. A nonzero result
+leaves that descriptor in inventory and emits no `RemoveReplicaReply`.
+Reconcile the pending removal as in [R23](#r23-fm-retry-of-a-pending-idle-removal).
+Only the activated successor retries the exact FM request. Only RAP
+success removes the descriptor and produces the reply.
 
 The [process cases](../../crates/tools/fube-cluster/src/node/report_tests/controlled/logical/process/retirement.rs)
-fail removal before FM loss for an InBuild request and after the successor
-proposal for a Ready request, under both Primary histories. They hold the
-retry to verify that inventory stays blocked and the original FM operation
-is unchanged. [Executor cases](../../crates/libs/fube-ra/tests/entity/repair_idle.rs)
-exercise repeated errors, a changed replica instance and a late retry
-after success.
+fail removal before FM loss for an unaccepted Add and after the successor
+proposal for an accepted Add, under both Primary histories. They hold the
+retry to verify that a fresh FM operation owns the same removal and no
+success is offered. [Executor cases](../../crates/libs/fube-ra/tests/entity/repair_idle.rs)
+exercise repeated errors, changed lifetimes and cached success.
 
 ## R20. FM takeover before the first repair Idle removal
 
@@ -1348,9 +1338,8 @@ and without prior FM acceptance of the Add reply.
    cannot revive the fenced destination, start admission or authorize
    replacement.
 3. The successor explicitly cancels the build and sends the first removal
-   in its own generation. Use the [FM ledger's descriptor](../../crates/tools/fube-cluster/src/fm.rs):
-   the original InBuild request if Add was not accepted, or the accepted
-   Ready descriptor including its endpoint otherwise. Require the matching
+   in its own generation. Use the [FM ledger's pending Dropped descriptor](../../crates/tools/fube-cluster/src/fm/node_lifecycle.rs):
+   it contains the endpoint only if FM had accepted the Add. Require the matching
    Dropped reply before continuing R12 replacement and admission.
 
 This case requires the earlier Add reply to have been written. It does
@@ -1448,6 +1437,26 @@ success for a replica no longer up and InBuild.
 The [process cases](../../crates/tools/fube-cluster/src/node/report_tests/controlled/logical/process/retirement/takeover.rs)
 exercise activation during and after RAP removal and route loss immediately
 after submission under both Primary histories.
+
+## R25. FM-owned repair retirement
+
+All volatile 3/2 retirement cases now use the pending removal from the
+[FM catalog](../../crates/tools/fube-cluster/src/fm/node_lifecycle.rs).
+NodeDown clears the non-member role and marks the exact lifetime
+Dropped/down. If FM accepted the Add, it retains the Ready endpoint;
+otherwise the removal request does not acquire one from LFUM. RAP still
+uses the opened Idle known to the Primary.
+
+For [R13 cancellation](#r13-fm-takeover-during-repair-idle-retirement),
+[R14 repeated loss](#r14-repeated-repair-idle-failure) and
+[R19 errors](#r19-failed-rap-removal-during-fm-takeover), follow the
+[R23 InDrop path](#r23-fm-retry-of-a-pending-idle-removal). There is no
+host-local retry command. After inventory reconciliation and activation,
+the successor sends the exact pending `RemoveReplica` in its own generation.
+Each retry of unfinished work has a fresh FM operation. If successful RAP
+completion won the race, RA replies from the cached result instead of
+repeating removal. Neither path permits a stale lifetime to complete a
+later repair at the same epoch.
 
 ## Downstream integration: Kuberic
 

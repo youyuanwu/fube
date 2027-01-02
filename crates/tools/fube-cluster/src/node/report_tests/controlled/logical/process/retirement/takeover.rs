@@ -10,7 +10,12 @@ pub(super) async fn recover_before_removal(
     build: &AddReplica,
     stage: Build,
 ) -> Result<()> {
-    let (closed, old) = exited;
+    let old = &exited.1;
+    if stage == Build::Copying {
+        // The app can enter the copy barrier before the Node collects the
+        // build send receipt. Drain control work without releasing copy.
+        pump(primary, voter, |p, _| p.owner.pending().drained).await?;
+    }
     let state = primary.owner.control().snapshot().committed.unwrap();
     let idle = state.remote_idle(&old.node).unwrap();
     assert!(idle.removal.is_none());
@@ -45,11 +50,6 @@ pub(super) async fn recover_before_removal(
         voter.owner.control().generation_state().receive,
         prior.number
     );
-    // No removal was applied by the old FM. A local retry cannot create one.
-    assert!(primary
-        .owner
-        .retry_pending_removal_after_peer_exit(primary.fm_id, *closed, old, build)
-        .is_err());
     reconcile_inventories(primary, voter, survivors, Some(reported)).await?;
     if stage == Build::Unsent {
         assert_eq!(primary.owner.pending().actions, before.actions);
@@ -84,26 +84,59 @@ pub(super) async fn retry_in_drop(
 ) -> Result<()> {
     // The first successor lost its route after cancellation. The next
     // successor's native retry reaches RAP but fails before removal.
-    recover_in_drop(primary, voter, survivors, exited, remove).await?;
-    begin_removal(
+    recover_in_drop(
         primary,
         voter,
-        Removal::ErrorBeforeProposal,
+        survivors,
         &exited.1,
         remove,
+        Removal::Cancelled,
     )
     .await?;
-    fail_removal(primary, voter, &exited.1, remove).await?;
-    recover_in_drop(primary, voter, survivors, exited, remove).await?;
+    retry_pending_drop(
+        primary,
+        voter,
+        survivors,
+        exited,
+        remove,
+        Removal::ErrorBeforeProposal,
+    )
+    .await
+}
+
+pub(super) async fn retry_pending_drop(
+    primary: &mut Participant,
+    voter: &mut Participant,
+    survivors: &Configuration,
+    exited: &(BindingId, Placement),
+    remove: &RemoveReplica,
+    cut: Removal,
+) -> Result<()> {
+    let operation = begin_removal(primary, voter, cut, &exited.1, remove).await?;
+    recover_in_drop(primary, voter, survivors, &exited.1, remove, cut).await?;
     primary
         .input(remove_replica_message(remove, &primary.launch.generation).map_err(err)?)
         .await?;
+    if !cut.fails() {
+        return Ok(());
+    }
     let work = primary.work();
     pump(primary, voter, |_, _| {
         fs::read_to_string(work.join("local-idle-removal-retry.held"))
             .is_ok_and(|id| id == exited.1.replica.to_string())
     })
     .await?;
+    let retry = primary.owner.control().snapshot().committed.unwrap();
+    let pending = retry.pending_repair_removal().unwrap();
+    assert!(pending.fm_operation.unwrap() > operation.unwrap());
+    assert_eq!(pending.fm_request.as_deref(), Some(remove));
+    assert_eq!(pending.result, None);
+    assert!(primary
+        .owner
+        .control()
+        .pending_fm_replies()
+        .next()
+        .is_none());
     assert!(primary.traffic.idle_removals.is_empty());
     fs::write(work.join("local-idle-removal-retry.release"), b"finish").map_err(err)
 }
@@ -112,9 +145,26 @@ async fn recover_in_drop(
     primary: &mut Participant,
     voter: &mut Participant,
     survivors: &Configuration,
-    (closed, old): &(BindingId, Placement),
+    old: &Placement,
     remove: &RemoveReplica,
+    cut: Removal,
 ) -> Result<()> {
+    let prior = primary.launch.generation.number.clone();
+    if cut == Removal::ErrorBeforeProposal {
+        fail_removal(primary, voter, old, remove).await?;
+    }
+    primary.reconnect().await?;
+    voter.reconnect().await?;
+    assert_eq!(primary.launch.generation, voter.launch.generation);
+    if cut == Removal::ErrorAfterProposal {
+        fail_removal(primary, voter, old, remove).await?;
+    }
+    pump(primary, voter, |p, v| {
+        p.owner.inventory_ready() && v.owner.inventory_ready()
+    })
+    .await?;
+    assert_eq!(primary.owner.control().generation_state().receive, prior);
+    assert_eq!(voter.owner.control().generation_state().receive, prior);
     let state = primary.owner.control().snapshot().committed.unwrap();
     let pending = state.pending_repair_removal().unwrap();
     assert_eq!(pending.fm_request.as_deref(), Some(remove));
@@ -122,16 +172,6 @@ async fn recover_in_drop(
     let mut reported = pending.replica.clone();
     assert_eq!(reported.state, NativeReplicaState::Dropped);
     reported.up = false;
-    primary.reconnect().await?;
-    voter.reconnect().await?;
-    pump(primary, voter, |p, v| {
-        p.owner.inventory_ready() && v.owner.inventory_ready()
-    })
-    .await?;
-    assert!(primary
-        .owner
-        .retry_pending_removal_after_peer_exit(primary.fm_id, *closed, old, remove)
-        .is_err());
     reconcile_inventories(primary, voter, survivors, Some(reported)).await?;
     primary.owner.activate_fm(primary.fm_id)?;
     assert_eq!(
@@ -311,8 +351,7 @@ pub(super) async fn recover_removal(
     remove: &RemoveReplica,
     expected: &RemoveReplicaReply,
 ) -> Result<()> {
-    let (closed, old) = exited;
-    let operation = begin_removal(primary, voter, cut, old, remove).await?;
+    begin_removal(primary, voter, cut, &exited.1, remove).await?;
     if matches!(cut, Removal::Written | Removal::Received) {
         Box::pin(recover_written(
             primary, voter, cut, exited, remove, expected,
@@ -332,16 +371,12 @@ pub(super) async fn recover_removal(
             .await?;
     }
     let prior = primary.launch.generation.clone();
-    reconnect_during_removal(
-        primary,
-        voter,
-        cut,
-        exited,
-        predecessor.0,
-        remove,
-        operation,
-    )
-    .await?;
+    primary.reconnect().await?;
+    voter.reconnect().await?;
+    assert_eq!(primary.launch.generation, voter.launch.generation);
+    if cut == Removal::Removing {
+        fs::write(primary.work().join("local-idle-removal.release"), b"finish").map_err(err)?;
+    }
     pump(primary, voter, |p, v| {
         p.owner.inventory_ready()
             && v.owner.inventory_ready()
@@ -351,10 +386,6 @@ pub(super) async fn recover_removal(
                 .any(|r| r.matches_remove_replica(expected))
     })
     .await?;
-    assert!(primary
-        .owner
-        .retry_pending_removal_after_peer_exit(primary.fm_id, *closed, old, remove)
-        .is_err());
     assert_eq!(
         primary.owner.control().generation_state().receive,
         prior.number
@@ -436,74 +467,6 @@ async fn begin_removal(
         );
     }
     Ok(removal.fm_operation)
-}
-
-async fn reconnect_during_removal(
-    primary: &mut Participant,
-    voter: &mut Participant,
-    cut: Removal,
-    (closed, old): &(BindingId, Placement),
-    predecessor: BindingId,
-    remove: &RemoveReplica,
-    operation: Option<u64>,
-) -> Result<()> {
-    let work = primary.work();
-    let previous_fm = primary.fm_id;
-    if cut == Removal::ErrorBeforeProposal {
-        fail_removal(primary, voter, old, remove).await?;
-    }
-    primary.reconnect().await?;
-    voter.reconnect().await?;
-    assert_eq!(primary.launch.generation, voter.launch.generation);
-    if cut == Removal::ErrorAfterProposal {
-        fail_removal(primary, voter, old, remove).await?;
-    }
-    if cut == Removal::Cancelled || cut.fails() {
-        let mut changed = remove.clone();
-        changed.replica.state = if remove.replica.state == NativeReplicaState::Ready {
-            NativeReplicaState::InBuild
-        } else {
-            NativeReplicaState::Ready
-        };
-        for (fm, peer, request) in [
-            (previous_fm, *closed, remove),
-            (primary.fm_id, predecessor, remove),
-            (primary.fm_id, primary.peer_id, remove),
-            (primary.fm_id, *closed, &changed),
-        ] {
-            assert!(primary
-                .owner
-                .retry_pending_removal_after_peer_exit(fm, peer, old, request)
-                .is_err());
-        }
-        primary
-            .owner
-            .retry_pending_removal_after_peer_exit(primary.fm_id, *closed, old, remove)?;
-        if cut.fails() {
-            pump(primary, voter, |_, _| {
-                fs::read_to_string(work.join("local-idle-removal-retry.held"))
-                    .is_ok_and(|id| id == old.replica.to_string())
-            })
-            .await?;
-            let retry = primary.owner.control().snapshot().committed.unwrap();
-            let pending = retry.pending_repair_removal().unwrap();
-            assert_eq!(pending.fm_operation, operation);
-            assert_eq!(pending.fm_request.as_deref(), Some(remove));
-            assert_eq!(pending.result, None);
-            assert!(!primary.owner.inventory_ready());
-            assert!(primary
-                .owner
-                .control()
-                .pending_fm_replies()
-                .next()
-                .is_none());
-            fs::write(work.join("local-idle-removal-retry.release"), b"finish").map_err(err)?;
-        }
-    } else if cut == Removal::Removing {
-        assert!(!primary.owner.inventory_ready());
-        fs::write(work.join("local-idle-removal.release"), b"finish").map_err(err)?;
-    }
-    Ok(())
 }
 
 async fn replay_removal(
@@ -589,7 +552,10 @@ async fn fail_removal(
         .replicas
         .0
         .contains(&failed.replica));
-    assert!(!primary.owner.inventory_ready());
+    assert_eq!(
+        primary.owner.inventory_ready(),
+        primary.owner.route().1 == RoutePhase::Negotiating
+    );
     assert!(primary
         .owner
         .control()
@@ -610,10 +576,11 @@ async fn reject_changed_removal(
     remove: &RemoveReplica,
     before: &[PendingAction],
 ) -> Result<()> {
-    // InBuild could have started removal, but cannot replace a retained
-    // Ready request, even for the same incarnation.
-    assert_eq!(remove.replica.state, NativeReplicaState::Ready);
+    // The original Add descriptor cannot replace the FM's retained down request.
+    assert_eq!(remove.replica.state, NativeReplicaState::Dropped);
     let mut changed = remove.clone();
+    changed.replica.current_role = NativeReplicaRole::Idle;
+    changed.replica.up = true;
     changed.replica.state = NativeReplicaState::InBuild;
     changed.replica.replication_endpoint.clear();
     let message = remove_replica_message(&changed, &primary.launch.generation).map_err(err)?;

@@ -478,7 +478,7 @@ pub(super) fn selected_peer<'a>(
                 .map_err(|_| Failure::Admission("invalid remote descriptor"))?;
             Some(body.node)
         }
-        Kind::AddReplica { .. } | Kind::RemoveReplica { .. } | Kind::RetryPendingRemoval => {
+        Kind::AddReplica { .. } | Kind::RemoveReplica { .. } => {
             let body: AddInstance = from_slice(&work.bytes)
                 .map_err(|_| Failure::Admission("invalid remote control"))?;
             Some(body.replica.node)
@@ -1473,27 +1473,6 @@ impl EntityState {
             .then_some(removal)
         })
     }
-}
-
-pub(super) fn retry_pending_removal(
-    work: &Submission,
-    current: Option<&EntityState>,
-    admission: &Admission,
-    peer: Option<&NodeInstance>,
-) -> Result<Transition> {
-    let body: RemoveReplica =
-        from_slice(&work.bytes).map_err(|_| Failure::Admission("invalid removal retry"))?;
-    let pending = current
-        .and_then(EntityState::pending_repair_removal)
-        .and_then(|r| r.fm_request.as_deref());
-    // A late RAP completion may have won after the host requested the retry.
-    if pending != Some(&body)
-        || peer != Some(&body.replica.node)
-        || body.replica.state == NativeReplicaState::Dropped
-    {
-        return Ok(Transition::ignored(Disposition::IgnoredStale));
-    }
-    start_removal(current, admission, peer)
 }
 
 pub(super) fn remove_from_fm(

@@ -1874,17 +1874,18 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R11. Persisted Node restart | [R11a-b](#r11a-b-persisted-singleton-node-loss) recover a stable 1/1 Primary. [R11c](#r11c-persisted-secondary-node-loss) rejoins a configured 2/1 Secondary. [R11d](#r11d-persisted-primary-node-loss) promotes the surviving Secondary and rebuilds the former Primary. | [R11e](#r11e-interrupted-persisted-startup) covers abandoned startup and a second singleton process loss. [R11f](#r11f-interrupted-secondary-rejoin) covers a second Secondary loss during Partial or Full copy and before Activate delivery. The supervisor and FM must survive. |
 | R12. [Failed repair Idle retirement](#r12-failed-repair-idle-retirement) | A fresh FM Add replaces a removed repair Idle on the same Node ID in volatile 3/2. | [Both Primary histories](ExternalRaDispatch.md#r12-failed-repair-idle-retirement) retain the two voters and their epoch until separate admission. |
 | R13. [FM takeover during repair Idle retirement](#r13-fm-takeover-during-repair-idle-retirement) | Recover the original removal after cancellation, during RAP removal or with an unsent success. | [Logical takeover](ExternalRaDispatch.md#r13-fm-takeover-during-repair-idle-retirement) requires the exact fenced Idle and two live voters. |
-| R14. [Repeated repair Idle failure](ExternalRaDispatch.md#r14-repeated-repair-idle-failure) | Two replacements exit before admission at the same epoch, each with FM takeover. | [Executor coverage](../../crates/libs/fube-ra/tests/entity/repair_idle.rs) rejects the previous Idle's local retry and late RAP success while the next removal is pending. |
+| R14. [Repeated repair Idle failure](ExternalRaDispatch.md#r14-repeated-repair-idle-failure) | Two replacements exit before admission at the same epoch, each with FM takeover. | [Executor coverage](../../crates/libs/fube-ra/tests/entity/repair_idle.rs) rejects the previous Idle's FM retry and late RAP success while the next removal is pending. |
 | R15. [Repair Idle link loss without exit proof](ExternalRaDispatch.md#r15-repair-idle-link-loss-without-exit-proof) | Both links close during copy or after Ready while the Node and application remain live. | The cluster rejects incomplete exit evidence. Physical fencing remains a host responsibility, not an RA inference. |
 | R16. [Written removal reply without FM acceptance](ExternalRaDispatch.md#r16-written-removal-reply-without-fm-acceptance) | Retry a completed removal on a drained Primary and recover again if the regenerated reply is unsent. | `RemoteRemoval` keeps the successful RAP operation distinct from the FM retry ticket. |
 | R17. [Interrupted removal retry before activation](ExternalRaDispatch.md#r17-interrupted-removal-retry-before-activation) | Recover two unsent removal results across candidate revocation before or after retry execution. | Require the revoked candidate's applied command and a fresh exact retry. Matching reply bodies alone cannot authorize recovery. |
 | R18. [Repeated removal retries before activation](ExternalRaDispatch.md#r18-repeated-removal-retries-before-activation) | Recover repeated interruptions of the same removal while one reply slot remains. | Require the entire proven FIFO prefix. A full queue blocks further takeover without discarding any result. |
-| R19. [Failed RAP removal during FM takeover](ExternalRaDispatch.md#r19-failed-rap-removal-during-fm-takeover) | Explicitly retry the retained removal after a RAP error before or during negotiation. | A Dropped descriptor alone cannot release the inventory barrier. Require successful removal before R13 replay. |
+| R19. [Failed RAP removal during FM takeover](ExternalRaDispatch.md#r19-failed-rap-removal-during-fm-takeover) | Reconcile InDrop after a RAP error before or during negotiation. | Only the activated FM retries the pending removal. Dropped inventory is not success. |
 | R20. [FM takeover before the first repair Idle removal](ExternalRaDispatch.md#r20-fm-takeover-before-the-first-repair-idle-removal) | Reconcile a drained Primary's Ready Idle with the two surviving voters after physical exit. | The successor uses the FM's Add acceptance record, not inventory readiness, to choose the first removal descriptor. |
 | R21. [Unsent Add reply after repair Idle exit](ExternalRaDispatch.md#r21-unsent-add-reply-after-repair-idle-exit) | Reconcile the held Add result for the exact fenced Idle. | R24 replaces the original synthetic Add retry with FM-directed removal. |
 | R22. [FM takeover during unfinished repair copy](ExternalRaDispatch.md#r22-fm-takeover-during-unfinished-repair-copy) | Report the opened InBuild Idle in LFUM without cancelling copy. | Only the active successor's `RemoveReplica` starts RAP cleanup. A cancelled callback is not removal success. |
 | R23. [FM retry of a pending Idle removal](ExternalRaDispatch.md#r23-fm-retry-of-a-pending-idle-removal) | Report InDrop as Dropped/down after cancellation or RAP error, then retry the pending FM removal. | The FM's down descriptor identifies the lifetime; the Primary retains the opened RAP endpoint. Inventory is not a removal ACK. |
 | R24. [FM removal instead of Add replay](ExternalRaDispatch.md#r24-fm-removal-instead-of-add-replay) | The successor sends `RemoveReplica` for a down repair Idle with a held Add success. | Committed removal makes the Add obsolete. A delayed Add cannot admit the Idle or acknowledge removal. |
+| R25. [FM-owned repair retirement](ExternalRaDispatch.md#r25-fm-owned-repair-retirement) | Use the FM's pending Dropped/down request across all volatile 3/2 retirement cases. | A fresh FM command retries unfinished RAP work. No host-local retry is needed. |
 
 For each increment, port native state-machine cases with the same starting
 state, inputs, timers, committed state and outgoing actions. Use a scripted
@@ -3924,11 +3925,11 @@ admission through catch-up and the final reply. See the
 
 RAP may cancel a running build without replying to the first removal.
 Waiting for a reply before inventory then blocks the successor indefinitely.
-The host can explicitly retry the [pending local removal](../../crates/libs/fube-ra/src/peer.rs)
-after a fresh proposal, without injecting an old FM message or raising the
-receive generation. RA rechecks the retained FM request and original peer
-at execution. A late completion wins over the retry; the local command
-cannot initiate removal or generate a cached FM reply.
+Report InDrop as Dropped/down while keeping removal pending. After the
+generation exchange and activation, the successor FM retries the exact
+`RemoveReplica`. [RA](../../crates/libs/fube-ra/src/peer.rs) rechecks the
+retained request and peer at execution. A late successful completion wins
+over the retry, which then returns the cached result.
 
 `RemoteRemoval` retains the applied FM operation independently of the RAP
 completion and the successor's replay ticket. The [takeover cases](ExternalRaDispatch.md#r13-fm-takeover-during-repair-idle-retirement)

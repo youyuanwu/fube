@@ -195,7 +195,6 @@ enum Work {
     BuildIdle(PartitionId),
     Built(ra::BuildCompletion),
     RemoveIdle(PartitionId),
-    RetryPendingRemoval(Box<RemoveReplica>),
     Removed(ra::RemovalCompletion),
     PeerIdle(PartitionId, Replica),
     PeerCreate(Arc<CreateReplica>, NodeInstance, GenerationHeader),
@@ -2255,10 +2254,6 @@ impl Node {
             generation.clone(),
         ))
     }
-    pub(crate) fn retry_pending_removal(&mut self, body: &RemoveReplica) -> Result<()> {
-        self.enqueue(Work::RetryPendingRemoval(Box::new(body.clone())))?;
-        Ok(())
-    }
     fn admit_remote_control(
         &self,
         body: &AddInstance,
@@ -2647,7 +2642,6 @@ impl Node {
                 generation: generation.clone(),
             },
             Work::RemoveIdle(unit) => ra::Command::RemoveRemoteIdle(unit.clone()),
-            Work::RetryPendingRemoval(body) => ra::Command::RetryPendingRemoval(body.clone()),
             Work::Removed(event) => ra::Command::CompleteRemoval(Box::new(event.clone())),
             Work::PeerIdle(unit, replica) => ra::Command::CreateRemoteIdle {
                 unit: unit.clone(),

@@ -87,37 +87,6 @@ impl LogicalNode {
             .any(|p| p.id == id && p.closed() && p.link.remote() == &old.node)
     }
 
-    /// After confirming physical exit and committing the exact loss, the host
-    /// may retry the original RAP work after cancellation or a RAP error.
-    /// This neither admits successor FM input nor authorizes result replay.
-    pub fn retry_pending_removal_after_peer_exit(
-        &mut self,
-        binding: BindingId,
-        closed: BindingId,
-        predecessor: &Placement,
-        request: &RemoveReplica,
-    ) -> Result<()> {
-        if self.phase != RoutePhase::Negotiating
-            || self.inner.fm.id != binding
-            || self.inner.node.generation_state().proposed != self.session().generation
-            || !self.recovery_ready(Some(closed))
-            || !self.closed_peer(closed, predecessor)
-            || self.inner.pending_fm_replies().next().is_some()
-        {
-            return Err("pending removal requires a fresh proposal and fenced peer".into());
-        }
-        self.check_route()?;
-        let snapshot = self.inner.snapshot();
-        if snapshot.fenced
-            || !snapshot
-                .committed
-                .is_some_and(|state| self.matches_pending_removal(&state, predecessor, request))
-        {
-            return Err("expected the exact pending repair removal".into());
-        }
-        self.inner.node.retry_pending_removal(request).map_err(err)
-    }
-
     /// After the host's inventory probe, allow one native retry for this
     /// specific unsent result. This does not submit, retire or offer anything.
     pub fn authorize_replay(&mut self, binding: BindingId, held: ActionId) -> Result<()> {

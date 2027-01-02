@@ -106,20 +106,6 @@ impl LogicalNode {
             && self.repair_survivors(state, old, Some(&opened.replica))
     }
 
-    pub(super) fn matches_pending_removal(
-        &self,
-        state: &ra::EntityState,
-        predecessor: &Placement,
-        request: &RemoveReplica,
-    ) -> bool {
-        request.replica.state != NativeReplicaState::Dropped
-            && self.repair_removal(state, predecessor).is_some_and(|m| {
-                state.pending_repair_removal() == Some(m)
-                    && m.fm_request.as_deref() == Some(request)
-                    && m.fm_operation == self.inner.node.applied_intent.map(|(_, op)| op)
-            })
-    }
-
     fn repair_removal<'a>(
         &self,
         state: &'a ra::EntityState,
