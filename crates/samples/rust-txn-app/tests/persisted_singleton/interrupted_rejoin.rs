@@ -351,7 +351,7 @@ async fn activate_replacement(
     let id = request.configuration.unit.id.guid.0;
     node.activate_replica_from_peer(request.clone(), primary, header)
         .unwrap();
-    if root.join("data/hold-activation").exists() {
+    if root.join("hold-activation").exists() {
         drive_until(node, |n| {
             n.activation()
                 .logs()
@@ -429,6 +429,7 @@ pub(super) async fn interrupt(
     commit: i64,
 ) -> (PersistedNodeWatch, Option<ActivateReply>) {
     if cut == Stop::Secondary {
+        publish(root, "hold-activation", vec![]);
         fs::write(root.join("data/hold-activation"), []).unwrap();
     }
     publish(root, "commit", serde_json::to_vec(&commit).unwrap());

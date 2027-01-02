@@ -119,6 +119,14 @@ impl EntityState {
     }
 
     pub fn persisted_pair_peer(&self) -> Result<PersistedPeer> {
+        self.checked_pair_peer(false)
+    }
+
+    pub(in crate::entity) fn primary_loss_peer(&self) -> Result<PersistedPeer> {
+        self.checked_pair_peer(true)
+    }
+
+    fn checked_pair_peer(&self, primary_loss: bool) -> Result<PersistedPeer> {
         let invalid = || Failure::Admission("expected stable persisted pair");
         if !ready_persisted_pair(&self.body)
             || self.phase != Phase::Ready
@@ -131,6 +139,8 @@ impl EntityState {
         }
         let expected = match self.pair_recovery_stage() {
             None => NativeReplicaState::Ready,
+            // Pending Activate is evidence for supersession, not a stable report.
+            Some(PairRecoveryStage::Secondary) if primary_loss => NativeReplicaState::Ready,
             Some(PairRecoveryStage::Refresh) if self.rejoining_secondary() => {
                 NativeReplicaState::Ready
             }

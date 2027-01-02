@@ -223,8 +223,13 @@ impl IStatefulServiceReplica for Replica {
                 && self.work.join("hold-activation").is_file()
             {
                 println!("LOCAL_TXN_ACTIVATION_HELD");
-                tokio::time::sleep(TIMEOUT * 2).await;
-                return Err(Error::Timeout);
+                tokio::time::timeout(TIMEOUT * 2, async {
+                    while self.work.join("hold-activation").is_file() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .map_err(|_| Error::Timeout)?;
             }
             if role != ReplicaRole::Primary {
                 route.dispose_pending()?;

@@ -420,10 +420,17 @@ promotion, bind the former Primary's new instance before forwarding
 its creation or activation replies.
 
 For [R11k](RustRaPort.md#r11k-primary-loss-before-activatereply-acceptance),
-capture the Primary watch while it awaits `ActivateReply`. Its InBuild
-peer is eligible only when the surviving Secondary has completed that
-activation. Keep InBuild in the FM promotion request and the former
-Primary's old inventory, not in the promoted replica's live state.
+capture the Primary watch while it awaits `ActivateReply`. The surviving
+Secondary has completed activation. Keep InBuild in the FM promotion
+request and the former Primary's old inventory, not in the promoted
+replica's live state.
+
+For [R11l](RustRaPort.md#r11l-primary-loss-during-secondary-activation),
+use the same InBuild watch while the Secondary's committed Activate is
+still awaiting RAP. Do not substitute a stable Secondary report. After
+fencing, deliver the new FM reconfiguration without waiting for a peer
+reply. Retry that intent if the role callback kept RAP busy. Only status
+for the new epoch can start catch-up.
 
 ### Persisted pair host replacement
 

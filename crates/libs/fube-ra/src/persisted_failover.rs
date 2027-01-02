@@ -142,11 +142,11 @@ impl Executor {
     ) -> Result<()> {
         let mut view = lock(&self.shared.view);
         let state = owner(&view, old.unit.id.guid.0)?;
-        let other = state.persisted_pair_peer()?;
+        let other = state.primary_loss_peer()?;
         let local = &state.body.replica;
         let pair_matches = match &view.recovery_peer {
             Some(binding) => {
-                // A completed local Activate can precede the Primary's receipt
+                // A committed local Activate can precede the Primary's receipt
                 // of ActivateReply. Only the reported state may differ.
                 let mut reported = local.clone();
                 if peer.remote.state == InBuild {
@@ -155,7 +155,7 @@ impl Executor {
                 // The rejoining Secondary learned the Primary from LFUM,
                 // which carries endpoints and identity but no live progress.
                 view.stats.effects == 0
-                    && binding.activated_rejoin(state, &fm.generation)
+                    && binding.matches_rejoin_activation(state, &fm.generation, peer.remote.state)
                     && other.remote == without_progress(old.replica.clone())
                     && peer.remote == reported
             }
@@ -460,7 +460,7 @@ pub(super) fn transition(
                     || from_slice::<DoReconfiguration>(&work.bytes).ok().as_ref()
                         != Some(&loss.intent)
                     || state.body != loss.survivor
-                    || state.persisted_pair_peer().ok().as_ref() != Some(&loss.predecessor)
+                    || state.primary_loss_peer().ok().as_ref() != Some(&loss.predecessor)
                 {
                     return Some(stale());
                 }
@@ -489,6 +489,12 @@ pub(super) fn transition(
                 if state.persisted_failover_pending() =>
             {
                 return Some(persisted_primary::transition(work, state, admission));
+            }
+            Kind::CompleteConfiguration(_) | Kind::RetryConfiguration
+                if state.pair_recovery.is_some() =>
+            {
+                // The peer is fenced but the FM may not have sent the new epoch yet.
+                return Some(stale());
             }
             Kind::AddReplica { .. }
                 if state.persisted_failover_complete()
