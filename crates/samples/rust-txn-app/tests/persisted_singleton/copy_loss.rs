@@ -118,6 +118,7 @@ async fn lose_primary(cut: Stop, order: RecoveryOrder) {
     previous.fm = down.fm.clone();
     let mut next = previous.clone();
     next.fm.generation.generation += 1;
+    let mut fm_election = None;
     let start = if let Some((mut node, store)) = live {
         p.cleanup().unwrap();
         let intent = loss_intent(&node.snapshot(id).committed.unwrap());
@@ -151,6 +152,7 @@ async fn lose_primary(cut: Stop, order: RecoveryOrder) {
             p.cleanup().unwrap();
             secondary.track_promotion(&previous.fm, &intent).unwrap();
             if matches!(order, RecoveryOrder::LoseRedirect(_)) {
+                fm_election = Some(intent.configuration.unit);
                 publish(root, "redirect", vec![]);
                 send_status(root, "primary-down", p.status());
                 read(root, "candidate-retired").await;
@@ -193,8 +195,15 @@ async fn lose_primary(cut: Stop, order: RecoveryOrder) {
     let (mut primary, p_address) = reopen(p_start, &first.0, id, &header, commit).await;
     let ((s_start, s_store), interrupted_redirect) = match order {
         RecoveryOrder::LoseRedirect(cut) => {
-            let (start, redirect) =
-                redirect::interrupt(&mut primary, &mut s, root, id, &mut header, cut).await;
+            let (start, redirect) = redirect::interrupt(
+                &mut primary,
+                &mut s,
+                root,
+                &fm_election.expect("tracked failed election"),
+                &mut header,
+                cut,
+            )
+            .await;
             (start, Some(redirect))
         }
         _ => (start.expect("fenced candidate"), None),

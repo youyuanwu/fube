@@ -1874,7 +1874,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R11. Persisted Node restart | [R11a-b](#r11a-b-persisted-singleton-node-loss) recover a stable 1/1 Primary. [R11c](#r11c-persisted-secondary-node-loss) rejoins a configured 2/1 Secondary. [R11d](#r11d-persisted-primary-node-loss) promotes the surviving Secondary and rebuilds the former Primary. | [R11e](#r11e-interrupted-persisted-startup) covers abandoned startup and a second singleton process loss. The supervisor and FM must survive. |
 | R11. Interrupted rejoin | [R11f](#r11f-interrupted-secondary-rejoin) covers copy and pre-Activate loss. [R11g](#r11g-secondary-loss-during-rejoin-activation), [R11h](#r11h-secondary-loss-before-activatereply-acceptance) and [R11i](#r11i-secondary-loss-during-primary-refresh) cover Secondary loss during role change, with a withheld reply and during Primary refresh. | Primary loss during [refresh](#r11j-primary-loss-during-rejoin-refresh), [with a withheld reply](#r11k-primary-loss-before-activatereply-acceptance), [during the Secondary callback](#r11l-primary-loss-during-secondary-activation), [before Activate delivery](#r11m-primary-loss-before-activate-delivery) or [during copy](#r11n-primary-loss-during-unfinished-rejoin-copy). Recover the failed election after [app loss](#r11o-recovery-after-the-copy-election-faults) or [candidate Node loss](#r11p-candidate-node-loss-during-the-copy-election). |
 | R11. Interrupted redirect | [R11q](#r11q-redirect-sender-node-loss) recovers the sender after it commits `ChangeConfiguration` at E/E2. Earlier losses cover a [withheld reply](#r11r-candidate-node-loss-before-getlsnreply-acceptance), [pending peer status](#r11s-candidate-node-loss-during-peer-status), [undelivered query](#r11t-candidate-node-loss-before-getlsn-delivery) and [pending local status](#r11u-candidate-node-loss-during-local-status). | Keep the former Primary open. At E/E3, FM selects it only after a committed redirect; otherwise retry the returning candidate first. |
-| R11. Interrupted election retry | [R11v](#r11v-candidate-node-loss-at-retry-commit) distinguishes the issued FM epoch from the candidate's committed epoch. | Preserve the exact E/E1 or E/E2 row. Never reuse the issued E2 epoch for the next candidate. |
+| R11. Interrupted election retry | [R11v](#r11v-candidate-node-loss-at-retry-commit) covers an issued retry. [R11w](#r11w-candidate-node-loss-before-retry-issuance) covers loss before issuance. | Preserve the exact E/E1 or E/E2 row. Only explicit FM confirmation that E2 was never issued permits E2 for the replacement. |
 | R12. [Failed repair Idle retirement](#r12-failed-repair-idle-retirement) | A fresh FM Add replaces a removed repair Idle on the same Node ID in volatile 3/2. | [Both Primary histories](ExternalRaDispatch.md#r12-failed-repair-idle-retirement) retain the two voters and their epoch until separate admission. |
 | R13. [FM takeover during repair Idle retirement](#r13-fm-takeover-during-repair-idle-retirement) | Recover the original removal after cancellation, during RAP removal or with an unsent success. | [Logical takeover](ExternalRaDispatch.md#r13-fm-takeover-during-repair-idle-retirement) requires the exact fenced Idle and two live voters. |
 | R14. [Repeated repair Idle failure](ExternalRaDispatch.md#r14-repeated-repair-idle-failure) | Two replacements exit before admission at the same epoch, each with FM takeover. | [Executor coverage](../../crates/libs/fube-ra/tests/entity/repair_idle.rs) rejects the previous Idle's FM retry and late RAP success while the next removal is pending. |
@@ -4244,8 +4244,32 @@ The [process cases](../../crates/samples/rust-txn-app/tests/persisted_singleton/
 kill B with the retry queued before RA submission for Partial and Full
 copy. A Full copy case also withholds the post-commit observation.
 They reject an untracked watch, changed peer and skipped epoch, restore
-the original versions and replicate a new write. Loss before FM issues
-the retry, loss of A and repeated interruptions remain separate.
+the original versions and replicate a new write.
+
+#### R11w. Candidate Node loss before retry issuance
+
+B dies after binding the reopened A but before FM issues the retry.
+The E/E1 row is identical to the queued-command case in R11v. Neither
+that row nor the absence of a tracked request proves that E2 is unused.
+OpenSF FM `ReconfigPrimary` advances the epoch when it changes the
+configuration, not when a peer binds or a new Node generation starts.
+
+1. Retain the bound E1 watch. After retiring B, require the surviving FM
+   to confirm its exact E/E1 unit in the newer restart session. A tracked
+   retry and this confirmation are mutually exclusive. Reopen only the
+   original E/E1 row; a committed E/E2 row must reject the confirmation.
+2. Match the same historical and live A instances and both B increments
+   as in R11v. Rebind from fresh acknowledged inventories without starting
+   any work. A remains at stable E.
+3. Only the new FM request naming the replacement can issue E/E2. Reject
+   a request for the fenced B or a jump to E/E3. Collect fresh status on
+   both replicas, redirect to A and finish recovery at E/E3 as in R11o.
+
+The [process cases](../../crates/samples/rust-txn-app/tests/persisted_singleton/copy_redirect.rs)
+kill the bound candidate before dispatch for Partial and Full copy.
+They distinguish unissued, queued and committed retries, verify the
+original versions and replicate another write. Loss before peer binding,
+loss of A and repeated interruptions remain separate.
 
 #### R12. Failed repair Idle retirement
 

@@ -122,6 +122,10 @@ impl PersistedPeer {
         body.replica.current_role == NativeReplicaRole::Secondary && self.copy_election_member(body)
     }
 
+    pub fn bound_copy_candidate(&self, body: &AddInstance) -> bool {
+        self.retry_peer.0.is_some() && self.copy_election_member(body)
+    }
+
     pub fn copy_election_member(&self, body: &AddInstance) -> bool {
         let local = &body.replica;
         if !valid_persisted_replica(body, 2)
@@ -389,6 +393,7 @@ impl RestartBinding {
                 peer,
                 rejoin_activation: None,
                 rejoin_promotion: None,
+                unissued_copy_retry: None,
             },
             now_ticks,
             node,
@@ -412,14 +417,25 @@ impl RestartBinding {
             peer,
             rejoin_activation,
             rejoin_promotion,
+            unissued_copy_retry,
         } = observed;
         let interrupted = interrupted_secondary(ready);
         let election = peer.copy_election_member(ready);
         let bound = peer.retry_peer.0.is_some();
+        // The same E1 row is possible on either side of FM issuance. A
+        // missing request alone cannot distinguish those two cases.
+        let retry_confirmed = match (bound, rejoin_promotion, unissued_copy_retry) {
+            (false, _, None) => true,
+            (true, Some(_), None) => election,
+            (true, None, Some((fm, unit))) => {
+                election && rejoin_activation.is_none() && fm == &self.fm && unit == &ready.unit
+            }
+            _ => false,
+        };
         if settings.max_entities != 1
             || ready.replica.node != self.local
             || !settings.persisted_pair
-            || (bound && (!election || rejoin_promotion.is_none()))
+            || !retry_confirmed
             || (rejoin_activation.is_some() && rejoin_promotion.is_some())
             || !(ready_persisted_pair(ready) || interrupted || election)
         {

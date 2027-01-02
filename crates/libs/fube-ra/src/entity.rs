@@ -199,6 +199,7 @@ pub struct ObservedMember<'a> {
     pub peer: &'a PersistedPeer,
     pub rejoin_activation: Option<&'a Activate>,
     pub rejoin_promotion: Option<&'a DoReconfiguration>,
+    pub unissued_copy_retry: Option<(&'a FmSession, &'a FailoverUnit)>,
 }
 
 pub fn valid_persisted_pair_open(body: &AddInstance) -> bool {

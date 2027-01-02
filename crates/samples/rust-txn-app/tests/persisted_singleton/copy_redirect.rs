@@ -3,6 +3,7 @@ use interrupted::{receive_inventory, send_inventory};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Cut {
+    BeforeRetryIssue,
     BeforeRetryCommit,
     AfterRetryCommit,
     CandidateStatus,
@@ -13,13 +14,35 @@ pub(super) enum Cut {
 }
 
 impl Cut {
+    fn bound_watch(self) -> bool {
+        self == Self::BeforeRetryIssue || self.tracked_retry()
+    }
+
     fn tracked_retry(self) -> bool {
         matches!(self, Self::BeforeRetryCommit | Self::AfterRetryCommit)
     }
 
     fn missed_query(self) -> bool {
-        self.tracked_retry() || matches!(self, Self::CandidateStatus | Self::BeforeQuery)
+        self.bound_watch() || matches!(self, Self::CandidateStatus | Self::BeforeQuery)
     }
+}
+
+#[tokio::test]
+async fn candidate_node_lost_before_partial_copy_retry_issue() {
+    lose_primary(
+        Stop::MidPartialCopy,
+        RecoveryOrder::LoseRedirect(Cut::BeforeRetryIssue),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn candidate_node_lost_before_full_copy_retry_issue() {
+    lose_primary(
+        Stop::MidFullCopy,
+        RecoveryOrder::LoseRedirect(Cut::BeforeRetryIssue),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -323,16 +346,17 @@ pub(super) async fn interrupt(
     p: &mut Node,
     child: &mut OwnedApp,
     root: &Path,
-    id: ra::EntityId,
+    fm_election: &FailoverUnit,
     header: &mut GenerationHeader,
     cut: Cut,
 ) -> ((PersistedStartup, Store), Redirect) {
     publish(root, "resume", vec![]);
     header.number.generation += 1;
-    let local = upload_pair_inventory(p, id, header).await;
+    let local = upload_pair_inventory(p, fm_election.id.guid.0, header).await;
     send_inventory(root, "former-report", &local, header);
     let remote = receive_inventory(root, "candidate-report", header).await;
     let b = &remote.units.0[0];
+    assert_eq!(b.unit, *fm_election);
     let previous = b.replicas.0[0].description.node.clone();
     p.bind_persisted_recovery_peer(&previous, &remote).unwrap();
     let retry = retry_intent(&local.units.0[0], b);
@@ -347,7 +371,7 @@ pub(super) async fn interrupt(
         PersistedNodeWatch::observe(opts, child.status(), down.clone(), report).unwrap()
     };
     let mut untracked = None;
-    let tracked = if cut.tracked_retry() {
+    let bound = if cut.bound_watch() {
         let bytes = read(root, "bound-watch").await;
         let mut watch = observe(&bytes);
         assert_eq!(watch.ready().unit, b.unit);
@@ -358,7 +382,9 @@ pub(super) async fn interrupt(
         let mut wrong = retry.clone();
         wrong.configuration.unit.current.configuration += 0x1_0000_0001;
         assert!(watch.track_promotion(&down.fm, &wrong).is_err());
-        watch.track_promotion(&down.fm, &retry).unwrap();
+        if cut.tracked_retry() {
+            watch.track_promotion(&down.fm, &retry).unwrap();
+        }
         Some(watch)
     } else {
         None
@@ -371,8 +397,10 @@ pub(super) async fn interrupt(
             publish(root, "withhold-retry-observation", vec![]);
         }
     }
-    publish(root, "retry", to_vec(&retry).unwrap());
-    let (query, status) = if cut.tracked_retry() || cut == Cut::CandidateStatus {
+    if cut != Cut::BeforeRetryIssue {
+        publish(root, "retry", to_vec(&retry).unwrap());
+    }
+    let (query, status) = if cut.bound_watch() || cut == Cut::CandidateStatus {
         (None, PeerStatus::Undelivered)
     } else {
         let query: GetLsn = from_slice(&read(root, "query").await).unwrap();
@@ -380,14 +408,18 @@ pub(super) async fn interrupt(
         let status = peer_status(p, &previous, &query, header, cut).await;
         (Some(query), status)
     };
-    let mut watch = if let Some(tracked) = tracked {
-        let marker = if cut == Cut::BeforeRetryCommit {
-            "retry-queued"
-        } else {
-            "retry-committed"
-        };
-        read(root, marker).await;
-        tracked
+    let mut watch = if let Some(bound) = bound {
+        match cut {
+            Cut::BeforeRetryIssue => assert!(!root.join("retry").exists()),
+            Cut::BeforeRetryCommit => {
+                read(root, "retry-queued").await;
+            }
+            Cut::AfterRetryCommit => {
+                read(root, "retry-committed").await;
+            }
+            _ => unreachable!(),
+        }
+        bound
     } else {
         let watch = observe(&read(root, "query-watch").await);
         assert_eq!(watch.ready().unit, retry.configuration.unit);
@@ -424,13 +456,49 @@ pub(super) async fn interrupt(
         try_fenced(root, child, &mut watch, &down).await,
         Err(Error::Unsupported)
     ));
+    let previous_fm = down.fm.clone();
     header.number.generation += 1;
     down.fm.generation = header.number.clone();
+    if cut == Cut::BeforeRetryIssue {
+        assert!(watch
+            .confirm_unissued_copy_retry(&down, &retry.configuration.unit)
+            .is_err());
+        let mut stale = down.clone();
+        stale.fm = previous_fm.clone();
+        assert!(watch
+            .confirm_unissued_copy_retry(&stale, fm_election)
+            .is_err());
+        watch
+            .confirm_unissued_copy_retry(&down, fm_election)
+            .unwrap();
+        assert!(watch.track_promotion(&previous_fm, &retry).is_err());
+        let mut other = down.clone();
+        other.fm.generation.generation += 1;
+        assert!(matches!(
+            try_fenced(root, child, &mut watch, &other).await,
+            Err(Error::Unsupported)
+        ));
+    } else if cut.tracked_retry() {
+        assert!(watch
+            .confirm_unissued_copy_retry(&down, fm_election)
+            .is_err());
+    }
     if let Some(mut untracked) = untracked {
         assert!(matches!(
             try_fenced(root, child, &mut untracked, &down).await,
             Err(Error::Ra(ra::Failure::Unsupported(_)))
         ));
+        if cut == Cut::AfterRetryCommit {
+            untracked
+                .confirm_unissued_copy_retry(&down, fm_election)
+                .unwrap();
+            assert!(matches!(
+                try_fenced(root, child, &mut untracked, &down).await,
+                Err(Error::Ra(ra::Failure::Admission(
+                    "persisted predecessor mismatch"
+                )))
+            ));
+        }
     }
     if let Some(mut stale) = stale {
         assert!(matches!(
@@ -445,7 +513,7 @@ pub(super) async fn interrupt(
         start,
         Redirect {
             cut,
-            watch: cut.tracked_retry().then(|| Box::new(watch)),
+            watch: cut.bound_watch().then(|| Box::new(watch)),
             retry,
             query,
             status,
@@ -480,7 +548,9 @@ impl Redirect {
         } else {
             assert_eq!(a.units.0[0].unit, attempted.unit);
         }
-        if self.cut == Cut::BeforeRetryCommit {
+        let unissued = self.cut == Cut::BeforeRetryIssue;
+        let issued = self.cut == Cut::BeforeRetryCommit;
+        if unissued || issued {
             assert_eq!(b.units.0[0].unit, self.watch.as_ref().unwrap().ready().unit);
             assert!(!b.units.0[0].replicas.0[1].description.up);
         } else {
@@ -507,12 +577,12 @@ impl Redirect {
         };
         assert!(wrong_cut(p, old, &secondary.node, &b).is_err());
         assert!(wrong_cut(s, old, &primary.node, &a).is_err());
-        let issued = self.cut == Cut::BeforeRetryCommit;
         if let Some(watch) = &self.watch {
-            if issued {
+            if issued || unissued {
                 assert!(normal(p, old, &secondary.node, &b).is_err());
                 assert!(normal(s, old, &primary.node, &a).is_err());
-            } else {
+            }
+            if !issued {
                 assert!(p
                     .bind_persisted_issued_retry(watch, &secondary.node, &b)
                     .is_err());
@@ -520,9 +590,19 @@ impl Redirect {
                     .bind_persisted_issued_retry(watch, &primary.node, &a)
                     .is_err());
             }
+            if !unissued {
+                assert!(p
+                    .bind_persisted_unissued_retry(watch, &secondary.node, &b)
+                    .is_err());
+                assert!(s
+                    .bind_persisted_unissued_retry(watch, &primary.node, &a)
+                    .is_err());
+            }
         }
         let bind = |node: &mut Node, source: &NodeInstance, inventory: &ra::LfumInventory| {
-            if issued {
+            if unissued {
+                node.bind_persisted_unissued_retry(self.watch.as_ref().unwrap(), source, inventory)
+            } else if issued {
                 node.bind_persisted_issued_retry(self.watch.as_ref().unwrap(), source, inventory)
             } else {
                 normal(node, old, source, inventory)
@@ -630,7 +710,11 @@ impl Redirect {
         };
         let mut intent = DoReconfiguration::default();
         let config = &mut intent.configuration;
-        config.unit = self.retry.configuration.unit;
+        config.unit = if unissued {
+            b.units.0[0].unit.clone()
+        } else {
+            self.retry.configuration.unit
+        };
         config.unit.current.configuration += 0x1_0000_0001;
         config.service = self.retry.configuration.service;
         config.replicas.0 = vec![chosen, secondary.clone()];
@@ -639,7 +723,7 @@ impl Redirect {
             r.replication_endpoint.clear();
         }
         if pending {
-            // An outstanding E2 query is not a redirect. FM must retry B.
+            // No redirect: FM must retry B at the first unissued epoch.
             config.replicas.0[1].current_role = NativeReplicaRole::Secondary;
             assert!(p
                 .reconfigure_from_fm(intent.clone(), &a.source, header)
@@ -651,6 +735,12 @@ impl Redirect {
                     .is_err());
                 retry.configuration.unit.current.configuration += 0x1_0000_0001;
             }
+            if unissued {
+                let mut skipped = retry.clone();
+                skipped.configuration.unit.current.configuration += 0x1_0000_0001;
+                assert!(s.reconfigure_from_fm(skipped, &a.source, header).is_err());
+            }
+            assert_eq!(retry.configuration.unit, intent.configuration.unit);
             let mut stale = retry.clone();
             stale.configuration.unit = b.units.0[0].unit.clone();
             assert!(s.reconfigure_from_fm(stale, &a.source, header).is_err());

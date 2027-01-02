@@ -22,6 +22,7 @@ struct NodeInventory {
 pub struct PersistedNodeWatch {
     ready: AddInstance,
     promotion: Option<Box<DoReconfiguration>>,
+    unissued_copy_retry: Option<ra::FmSession>,
     rejoin_activation: Option<Box<Activate>>,
     peer: Option<ra::PersistedPeer>,
     binding: ra::RestartBinding,
@@ -68,6 +69,7 @@ impl PersistedNodeWatch {
         Ok(Self {
             ready: inventory.ready,
             promotion: None,
+            unissued_copy_retry: None,
             rejoin_activation: None,
             peer: inventory.peer.0,
             binding,
@@ -89,6 +91,7 @@ impl PersistedNodeWatch {
         request: &DoReconfiguration,
     ) -> Result<()> {
         if *fm != self.binding.fm
+            || self.unissued_copy_retry.is_some()
             || self.rejoin_activation.is_some()
             || self.promotion.as_deref().is_some_and(|old| old != request)
         {
@@ -107,6 +110,29 @@ impl PersistedNodeWatch {
         Ok(())
     }
 
+    /// After retiring the candidate, the surviving FM explicitly confirms
+    /// its current unit. An absent promotion receipt is not this evidence.
+    pub fn confirm_unissued_copy_retry(
+        &mut self,
+        down: &ra::RestartBinding,
+        unit: &FailoverUnit,
+    ) -> Result<()> {
+        self.check_down(down)?;
+        if unit != &self.ready.unit
+            || down.fm.generation.owner != down.fm.source.id
+            || self.promotion.is_some()
+            || self.rejoin_activation.is_some()
+            || !self
+                .peer
+                .as_ref()
+                .is_some_and(|peer| peer.bound_copy_candidate(&self.ready))
+        {
+            return Err(Error::Unsupported);
+        }
+        self.unissued_copy_retry = Some(down.fm.clone());
+        Ok(())
+    }
+
     /// Pin the authenticated Primary's Activate before delivery, not its result.
     pub fn track_rejoin_activation(
         &mut self,
@@ -118,6 +144,7 @@ impl PersistedNodeWatch {
             return Err(Error::Unsupported);
         };
         if self.promotion.is_some()
+            || self.unissued_copy_retry.is_some()
             || primary.node != *source
             || header.for_fm_replica
             || header.number != self.binding.fm.generation
@@ -138,6 +165,10 @@ impl PersistedNodeWatch {
             peer: self.peer.as_ref().ok_or(Error::Unsupported)?,
             rejoin_activation: self.rejoin_activation.as_deref(),
             rejoin_promotion: self.promotion.as_deref(),
+            unissued_copy_retry: self
+                .unissued_copy_retry
+                .as_ref()
+                .map(|fm| (fm, &self.ready.unit)),
         })
     }
 
@@ -145,6 +176,10 @@ impl PersistedNodeWatch {
         if down.local != self.binding.local
             || down.deployment != self.binding.deployment
             || down.fm.source != self.binding.fm.source
+            || self
+                .unissued_copy_retry
+                .as_ref()
+                .is_some_and(|fm| fm != &down.fm)
             || down.fm.generation.older_than(&self.binding.fm.generation)
             || ((ra::reopening_singleton(&self.ready)
                 || ra::interrupted_secondary(&self.ready)
@@ -311,6 +346,20 @@ impl Node {
         }
         self.ra
             .bind_persisted_issued_retry(watch.observed_member()?, source, inventory)?;
+        Ok(())
+    }
+
+    /// Rebind at the FM-confirmed E1 epoch. Only a fresh FM request can
+    /// issue E2, and it must name the replacement candidate.
+    pub fn bind_persisted_unissued_retry(
+        &mut self,
+        watch: &PersistedNodeWatch,
+        source: &NodeInstance,
+        inventory: &ra::LfumInventory,
+    ) -> Result<()> {
+        self.check_pair_owner()?;
+        self.ra
+            .bind_persisted_unissued_retry(watch.observed_member()?, source, inventory)?;
         Ok(())
     }
 

@@ -514,6 +514,14 @@ uploads, use `bind_persisted_issued_retry` with the watch on both Nodes
 if the replacement reports E/E1. For E/E2 use `bind_persisted_copy_retry`
 as in R11u. Do not replace the stored epoch with the tracked one.
 
+For [R11w](RustRaPort.md#r11w-candidate-node-loss-before-retry-issuance),
+keep the same bound watch. If FM never issued the retry, call
+`confirm_unissued_copy_retry` with the retired Node's new restart binding
+and FM's retained E/E1 unit before `prepare_after_node_down`. Do not
+infer this decision from a missing receipt. After both fresh uploads,
+use `bind_persisted_unissued_retry` on each Node with that watch. Issue
+E/E2 only for the replacement candidate.
+
 ### Persisted pair host replacement
 
 After stable P/S admission, [R8g](RustRaPort.md#r8g-configured-pair-app-host-crashes)

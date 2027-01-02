@@ -9,7 +9,7 @@ use StandbyPrimaryAction as Work;
 enum CopyRound<'a> {
     Redirect,
     Retry,
-    Issued(ObservedMember<'a>),
+    Bound(ObservedMember<'a>),
 }
 
 pub(in crate::entity::replica_upload::standby) fn valid_recovery_peer(
@@ -442,11 +442,42 @@ impl Executor {
         source: &NodeInstance,
         inventory: &LfumInventory,
     ) -> Result<()> {
+        if watch.rejoin_promotion.is_none() || watch.unissued_copy_retry.is_some() {
+            return Err(Failure::Admission("missing issued copy retry"));
+        }
         self.bind_copy_round(
             &watch.local.replica.node,
             source,
             inventory,
-            CopyRound::Issued(watch),
+            CopyRound::Bound(watch),
+        )
+    }
+
+    pub fn bind_persisted_unissued_retry(
+        &self,
+        watch: ObservedMember<'_>,
+        source: &NodeInstance,
+        inventory: &LfumInventory,
+    ) -> Result<()> {
+        let Some((fm, unit)) = watch.unissued_copy_retry else {
+            return Err(Failure::Admission("missing FM copy retry confirmation"));
+        };
+        if watch.rejoin_promotion.is_some()
+            || fm.source != inventory.source
+            || fm.generation.owner != fm.source.id
+            || !fm.generation.older_than(&inventory.generation)
+            || unit != &watch.local.unit
+            || !watch.peer.bound_copy_candidate(watch.local)
+        {
+            return Err(Failure::Admission(
+                "inconsistent FM copy retry confirmation",
+            ));
+        }
+        self.bind_copy_round(
+            &watch.local.replica.node,
+            source,
+            inventory,
+            CopyRound::Bound(watch),
         )
     }
 
@@ -543,10 +574,9 @@ impl Executor {
             expected.replication_endpoint.clear();
             live.previous_role == Primary && expected == *old
         };
-        let fence = if let CopyRound::Issued(watch) = round {
-            // B's E1 row still lists A's Down predecessor. Only the watch
-            // taken after binding knows which live A was in the E2 request.
-            let issued = watch.rejoin_promotion.ok_or_else(invalid)?;
+        let fence = if let CopyRound::Bound(watch) = round {
+            // B's E1 row lists A's Down predecessor. The watch identifies
+            // the live A; the surviving FM determines whether E2 was issued.
             if !missed
                 || watch.rejoin_activation.is_some()
                 || watch.local.unit != *election
@@ -557,8 +587,12 @@ impl Executor {
             {
                 return Err(invalid());
             }
-            watch.peer.validate_copy_retry(watch.local, issued)?;
-            issued.configuration.unit.current
+            if let Some(issued) = watch.rejoin_promotion {
+                watch.peer.validate_copy_retry(watch.local, issued)?;
+                issued.configuration.unit.current
+            } else {
+                election.current
+            }
         } else {
             let mut stripped = live.clone();
             stripped.replication_endpoint.clear();
