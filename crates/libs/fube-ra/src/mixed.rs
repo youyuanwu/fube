@@ -32,10 +32,12 @@ impl StandbyDiscovery {
     /// local incarnation and FM, with disjoint FT identities and store keys.
     pub fn with_volatile(self, executor: &mut Executor) -> Result<MixedDiscovery<'_>> {
         if self.activation.is_some()
-            || self
-                .units
-                .values()
-                .any(|u| u.rebuild.is_some() || u.build.is_some() || u.membership.is_some())
+            || self.units.values().any(|u| {
+                u.rebuild.is_some()
+                    || u.build.is_some()
+                    || u.membership.is_some()
+                    || u.quorum.is_some()
+            })
         {
             return Err(Failure::Admission(
                 "mixed startup requires unregistered singleton inventory",

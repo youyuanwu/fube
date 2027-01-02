@@ -1,9 +1,101 @@
-//! A configured peer survives local host loss, including during S/S rebuild.
+//! Configured peers survive local host loss, including during S/S rebuild.
 use super::*;
+use fubst::serde::ObjectArray;
 use NativeReplicaRole::{Idle, Primary, Secondary};
 use NativeReplicaState::{InBuild, Ready, StandBy};
 
 const PRIMARY_STEP: i64 = 0x1_0000_0001;
+
+// Stable 3/2 is deliberately not a pair with an optional extra voter.
+// Pair recovery and its single-peer history proofs must never consume it.
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct QuorumMembership {
+    remotes: ObjectArray<Vec<Replica>>,
+    history: ReplicaDeactivationInfo,
+}
+
+pub(super) fn quorum_profile(body: &AddInstance) -> bool {
+    body.service.persisted
+        && body.service.stateful
+        && body.service.partitions == 1
+        && body.unit.consistency.kind == NativePartitionKind::Singleton
+        && body.service.target == 3
+        && body.service.minimum == 2
+        && body.unit.target == 3
+        && body.unit.minimum == 2
+        && body.unit.previous == Epoch::default()
+        && body.replica.previous_role == NativeReplicaRole::None
+        && matches!(body.replica.current_role, Primary | Secondary)
+}
+
+impl QuorumMembership {
+    pub(super) fn validate(&self, body: &AddInstance, phase: Phase) -> Result<()> {
+        let invalid = Failure::Admission("invalid stable persisted 3/2 membership");
+        let [first, second] = self.remotes.0.as_slice() else {
+            return Err(invalid);
+        };
+        let local = &body.replica;
+        let members = [local, first, second];
+        if !quorum_profile(body)
+            || !rebuild::valid_history(&self.history, body.unit.current)
+            || self.history.epoch.primary() != body.unit.current.primary()
+            || !matches!(
+                (phase, local.state, local.up),
+                (Phase::Ready, Ready, true)
+                    | (Phase::Ready, StandBy, false)
+                    | (Phase::Opening, StandBy, true)
+            )
+            || self.remotes.0.iter().any(|r| !r.up || r.state != Ready)
+            || members.iter().filter(|r| r.current_role == Primary).count() != 1
+            || members.iter().enumerate().any(|(i, r)| {
+                r.node.instance == 0
+                    || r.id < 0
+                    || r.instance < 0
+                    || r.previous_role != NativeReplicaRole::None
+                    || !matches!(r.current_role, Primary | Secondary)
+                    || (r.current_role != Primary && !r.service_endpoint.is_empty())
+                    || members[..i]
+                        .iter()
+                        .any(|other| other.node.id == r.node.id || other.id == r.id)
+            })
+        {
+            return Err(invalid);
+        }
+        Ok(())
+    }
+
+    pub(super) fn clear_remote_runtime(&mut self) {
+        self.remotes.0.iter_mut().for_each(clear_runtime);
+    }
+
+    pub(super) fn append_report(&self, info: &mut FailoverUnitInfo) {
+        info.replicas
+            .0
+            .extend(self.remotes.0.iter().map(|r| ReplicaInfo {
+                description: r.clone(),
+                intermediate_role: NativeReplicaRole::None,
+            }));
+    }
+
+    pub(super) fn matches_report(&self, info: &FailoverUnitInfo, owner: &Replica) -> bool {
+        matches!(info.replicas.0.as_slice(), [local, remotes @ ..]
+            if info.intermediate == Epoch::default()
+                && !info.local_deleted
+                && !info.report_from_primary
+                && local.description.previous_role == owner.previous_role
+                && local.description.current_role == owner.current_role
+                && local.intermediate_role == NativeReplicaRole::None
+                && remotes.iter().all(|r| r.intermediate_role == NativeReplicaRole::None)
+                && remotes.iter().map(|r| &r.description).eq(&self.remotes.0))
+    }
+}
+
+fn clear_runtime(replica: &mut Replica) {
+    replica.first_lsn = -1;
+    replica.last_lsn = -1;
+    replica.service_endpoint.clear();
+    replica.replication_endpoint.clear();
+}
 
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Membership {
@@ -227,10 +319,7 @@ impl Membership {
     }
 
     pub(super) fn clear_remote_runtime(&mut self) {
-        self.remote.first_lsn = -1;
-        self.remote.last_lsn = -1;
-        self.remote.service_endpoint.clear();
-        self.remote.replication_endpoint.clear();
+        clear_runtime(&mut self.remote);
     }
 
     fn role(&self, replica: &Replica) -> NativeReplicaRole {

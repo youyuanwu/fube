@@ -451,8 +451,9 @@ entry point rejects stores carrying the R5b node record.
 1. Enumerate `ra/entity/v1` once. Validate the entire bounded snapshot
    before writing anything: canonical format 2, [destination format 3](#r7c-persisted-idle-and-secondary-rebuild),
    [Primary format 4](#r7e-persisted-primary-idle-build),
-   [membership format 5](#r7g-persisted-secondary-admission) or
-   [unconfirmed peer history format 6](#r7k-unequal-deactivation-histories), exact lowercase FT key,
+   [membership format 5](#r7g-persisted-secondary-admission),
+   [unconfirmed peer history format 6](#r7k-unequal-deactivation-histories) or
+   [stable 3/2 format 7](#r28-persisted-three-replica-recovery), exact lowercase FT key,
    matching partition and node IDs, strictly older stored node instances,
    lifecycle consistency and supported service profiles. No native database
    import, unknown format, FM-service FT or deployed persisted reopen.
@@ -474,6 +475,7 @@ entry point rejects stores carrying the R5b node record.
 | Open persisted 2/1 rebuild destination | Down StandBy. Preserve local roles, epochs and deactivation history, not the old peer binding or pending callbacks. |
 | Open persisted 2/1 sole Primary | Down StandBy. Preserve the local epoch and deactivation history. Clear the remote Idle, peer binding and outstanding build/removal work. |
 | Open persisted 2/1 admission, stable pair or pair recovery | Down StandBy. Keep both members, committed PC/IC/CC and deactivation history for reporting. Clear runtime progress, endpoints and outstanding work. |
+| Stable persisted 3/2 membership | Down StandBy. Keep the three configured identities, CC roles and local deactivation history. Neither saved peer is a live route or vote. |
 | Persisted drop-implying close | Down `InDrop`. Preserve the local deletion bit. Activation resumes Drop or ForceDelete, not reopen. |
 
 Use `submit_stored_reopen` and `submit_stored_delete` with the existing
@@ -1891,6 +1893,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R25. [FM-owned repair retirement](ExternalRaDispatch.md#r25-fm-owned-repair-retirement) | Use the FM's pending Dropped/down request across all volatile 3/2 retirement cases. | A fresh FM command retries unfinished RAP work. No host-local retry is needed. |
 | R26. [Idempotent Idle removal](#r26-idempotent-idle-removal) | Echo the incoming descriptor when the Idle is absent, including after successful RAP removal. | Validate the original RAP result and each retry echo by operation, not by equality of successive replies. |
 | R27. [Redirect before dispatch](#r27-redirect-before-dispatch) | R27a aligns volatile failover with SF. R27b allows logical handover after a drained recommendation. | R27c covers both survivor orders and real unequal progress across FM route loss. Kuberic owns the accepted decision. |
+| R28. [Persisted three-replica recovery](#r28-persisted-three-replica-recovery) | R28a covers stable 3/2 storage and StandBy inventory only. | Live admission, failover, rejoin and repeated loss remain planned. |
 
 For each increment, port native state-machine cases with the same starting
 state, inputs, timers, committed state and outgoing actions. Use a scripted
@@ -4430,6 +4433,54 @@ A has exited, B recommended C at E1, and FM accepted E2 before C received
    Verify B catches up and participates in the next write without reopening.
    Kuberic owns the accepted decision, exit proof, comparison of both
    histories and dispatch barrier. Neither LFUM nor its ACK is a vote.
+
+#### R28. Persisted three-replica recovery
+
+Start with a stable persisted A/B/C configuration, target 3, minimum 2.
+After A exits, FM can propose B or C, not a one-member configuration.
+OpenSF `fm/ReconfigurationTask.cpp:204-249,323-353` starts a new PC
+from the stable CC and removes down members only above minimum. During
+an existing reconfiguration it retains PC instead. For the first loss:
+
+| Configuration | Members | Read quorum | Write quorum |
+|---|---|---|---|
+| PC | A, B, C | 2 | 2 |
+| CC | B, C | 1 | 2 |
+
+These are configuration counts, not service sizes
+(`fm/FailoverUnitConfiguration.h:64-68`, `fm/FailoverUnit.cpp:1579-1591`).
+The two surviving responses are necessary for PC even though one meets
+the CC read threshold. The 2/1 single-survivor path in
+[`persisted_failover.rs`](../../crates/libs/fube-ra/src/persisted_failover.rs)
+cannot authorize this transition.
+
+1. **R28a: stable storage and StandBy inventory.** OpenSF
+   `ra/FailoverUnit.h:566-577` persists the replica list and one local
+   deactivation history. `ra/FailoverUnit.cpp:3962-3998,4015-4118,5592-5608`
+   and `ra/Replica.cpp:233-270` distinguish configured peers from Idles
+   and the saved Down lifetime from the proposed reopen. Fube format 7
+   stores the local aggregate, two configured remotes and local history.
+   Accept only a stable P/S/S CC, no PC or IC. Clear runtime evidence on
+   load and preserve the full vector across reopen, report and ACK.
+   Formats 5/6 and their pair-specific interruption proofs stay separate.
+   This is the discovery model, not live admission or permission to promote.
+2. **R28b: live admission (planned).** Use explicit FM builds and
+   reconfiguration to admit two copied Idles. Require committed membership
+   at each owner, then prove a write with a real two-member quorum. Do not
+   infer membership from copy completion or a saved descriptor.
+3. **R28c: first Primary loss (planned).** Fence A and bind both survivors.
+   Use fresh local status and peer `GetLSN`, independent PC/CC counts,
+   and deactivation history before comparing progress. SF takes the newest
+   primary epoch among replicas at or beyond their catch-up LSN and removes
+   older epochs (`ra/FailoverUnit.cpp:1990-2026,2094-2158,2178-2200,2971-3056`).
+   Exercise unequal progress and redirect, then require catch-up, PC
+   deactivation, activation and End before reporting completion.
+4. **R28d: return (planned).** Reopen A as StandBy. Only explicit FM intent
+   may rejoin it by partial or full copy. Require activation before counting
+   A as a Ready voter; do not reuse its old endpoint or progress.
+5. **R28e: qualification (planned).** With only one survivor, prove no
+   ordinary promotion or successful write. Repeat loss after restoring
+   three members and verify acknowledged data against the latest CC.
 
 #### Action inventory and ownership
 

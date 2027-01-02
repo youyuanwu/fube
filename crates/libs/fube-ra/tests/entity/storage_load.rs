@@ -2,6 +2,8 @@
 use super::*;
 use fube_ra_store::{Record, RecordId};
 
+#[path = "storage_load/quorum.rs"]
+mod quorum;
 #[path = "storage_load/restart.rs"]
 mod restart;
 

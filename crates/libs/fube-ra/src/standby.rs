@@ -8,6 +8,7 @@ mod mixed;
 mod storage_load;
 pub use mixed::MixedDiscovery;
 pub(in crate::entity) use storage_load::encode_live_pair;
+use storage_load::Fixed;
 #[path = "standby_delete.rs"]
 mod delete;
 pub use delete::{StandbyDelete, StandbyDeleteStage};
@@ -24,7 +25,7 @@ mod live_recovery;
 mod membership;
 pub(in crate::entity) use live_recovery::{PairBinding, PairRecovery};
 pub(in crate::entity) use membership::admit_idle;
-use membership::Membership;
+use membership::{Membership, QuorumMembership};
 #[path = "standby_build.rs"]
 mod build;
 pub(in crate::entity) use build::valid_idle;
@@ -138,6 +139,7 @@ struct Standby {
     build: Option<Box<build::State>>,
     rebuild: Option<Box<rebuild::State>>,
     membership: Option<Box<Membership>>,
+    quorum: Option<Box<QuorumMembership>>,
 }
 
 impl Standby {
@@ -157,6 +159,7 @@ impl Standby {
             build: None,
             rebuild: None,
             membership: None,
+            quorum: None,
         }
     }
 
@@ -191,6 +194,8 @@ impl Standby {
         });
         if let Some(membership) = &self.membership {
             membership.append_report(&mut info);
+        } else if let Some(quorum) = &self.quorum {
+            quorum.append_report(&mut info);
         }
         let mut report = ReplicaUp::default();
         report.replicas.0.push(info);
@@ -255,7 +260,7 @@ impl StandbyDiscovery {
             store,
             records
                 .into_iter()
-                .map(|(key, body, load)| (key, body, load, None)),
+                .map(|(key, body, load)| (key, body, Fixed::Open(load))),
             settings,
         )
     }
@@ -265,7 +270,7 @@ impl StandbyDiscovery {
         owner: FmSession,
         node: NodeDescription,
         store: Arc<dyn KeyValueStore>,
-        records: impl IntoIterator<Item = (RecordId, AddInstance, StandbyLoad, Option<Box<Membership>>)>,
+        records: impl IntoIterator<Item = (RecordId, AddInstance, Fixed)>,
         settings: Settings,
     ) -> Result<Self> {
         settings.validate()?;
@@ -276,10 +281,22 @@ impl StandbyDiscovery {
         let mut units = BTreeMap::new();
         let mut bytes = 0;
         let mut keys = BTreeSet::new();
-        for (key, mut body, load, membership) in records {
+        for (key, mut body, fixed) in records {
             if units.len() == settings.max_entities {
                 return Err(Failure::Capacity);
             }
+            let load = match &fixed {
+                Fixed::Closed { deleted } => {
+                    let id = body.unit.id.guid.0;
+                    units.insert(
+                        id,
+                        Standby::restored(key, body, delete::State::closed(*deleted)),
+                    );
+                    continue;
+                }
+                Fixed::Open(load) => *load,
+                Fixed::Member(_) | Fixed::Quorum(_) => StandbyLoad::StandBy,
+            };
             let expected = match load {
                 StandbyLoad::StandBy
                 | StandbyLoad::Rebuild { .. }
@@ -337,15 +354,25 @@ impl StandbyDiscovery {
                 });
             }
             let mut ft = Standby::restored(key, body, delete::State::restore(load));
-            if let Some(membership) = membership {
-                membership.validate(&ft.body)?;
-                ft.membership = Some(membership);
-            } else if ft.body.service.target == 2
-                && ft.body.replica.current_role == NativeReplicaRole::Primary
-            {
-                ft.build = build::restore(&ft.body, load)?;
-            } else {
-                ft.rebuild = rebuild::restore(&ft.body, load)?;
+            match fixed {
+                Fixed::Member(member) => {
+                    member.validate(&ft.body)?;
+                    ft.membership = Some(member);
+                }
+                Fixed::Quorum(quorum) => {
+                    quorum.validate(&ft.body, Phase::Ready)?;
+                    ft.quorum = Some(quorum);
+                }
+                Fixed::Open(StandbyLoad::InDrop { .. }) if membership::quorum_profile(&ft.body) => {
+                }
+                Fixed::Open(_)
+                    if ft.body.service.target == 2
+                        && ft.body.replica.current_role == NativeReplicaRole::Primary =>
+                {
+                    ft.build = build::restore(&ft.body, load)?;
+                }
+                Fixed::Open(_) => ft.rebuild = rebuild::restore(&ft.body, load)?,
+                Fixed::Closed { .. } => unreachable!(),
             }
             units.insert(id, ft);
         }

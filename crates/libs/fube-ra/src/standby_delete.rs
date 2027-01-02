@@ -194,13 +194,17 @@ impl StandbyDiscovery {
             .chain(reply.dropped.0.iter().map(|i| (true, i)))
         {
             let id = info.unit.id.guid.0;
-            if !seen.insert(id) || info.replicas.0.is_empty() || info.replicas.0.len() > 2 {
+            if !seen.insert(id) || info.replicas.0.is_empty() || info.replicas.0.len() > 3 {
                 return Err(Failure::Admission("invalid replica reply group"));
             }
             let Some(unit) = self.units.get(&id) else {
                 continue;
             };
-            if let Some(member) = &unit.membership {
+            if let Some(quorum) = &unit.quorum {
+                if !quorum.matches_report(info, &unit.body.replica) {
+                    return Err(Failure::Admission("mismatched persisted quorum ACK"));
+                }
+            } else if let Some(member) = &unit.membership {
                 if !member.matches_report(info, &unit.body.replica) {
                     return Err(Failure::Admission("mismatched persisted membership ACK"));
                 }
@@ -380,6 +384,7 @@ impl StandbyDiscovery {
             unit.primary = primary::State::default();
             unit.build = None;
             unit.membership = None;
+            unit.quorum = None;
             unit.rebuild = None;
             if !update.stage.closing() {
                 unit.registration.lost();

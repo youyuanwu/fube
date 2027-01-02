@@ -117,6 +117,9 @@ impl StandbyDiscovery {
         let Some(ft) = self.units.get_mut(&id) else {
             return Ok(Disposition::IgnoredStale);
         };
+        if ft.quorum.is_some() {
+            return Err(Failure::Unsupported("persisted 3/2 promotion is gated"));
+        }
         if ft.delete.started()
             || ft.restarting
             || !matches!(ft.reopen, Reopen::Open)
