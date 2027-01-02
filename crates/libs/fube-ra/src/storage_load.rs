@@ -13,7 +13,7 @@ enum Predecessor<'a> {
     Reserved(&'a Record, u64),
     InterruptedSecondary {
         idle: &'a Record,
-        activated: Option<&'a Record>,
+        changed: Option<(&'a Record, NativeReplicaState)>,
         observed: &'a mut Replica,
     },
     Interrupted(&'a SingletonRecovery),
@@ -489,7 +489,9 @@ fn fixup(
     replica.service_endpoint.clear();
     replica.replication_endpoint.clear();
     if let Some(mut member) = membership {
-        if matches!(observed, Some(Predecessor::InterruptedSecondary { .. })) {
+        if matches!(observed, Some(Predecessor::InterruptedSecondary { .. }))
+            && replica.current_role == NativeReplicaRole::Idle
+        {
             // S/I with PC == CC is a temporary build role, not a new
             // configuration. Reopen the original voter without a vote.
             body.unit.previous = Epoch::default();
@@ -595,14 +597,14 @@ impl StandbyDiscovery {
                 Predecessor::Reserved(row, instance) => previous == *instance && record == *row,
                 Predecessor::InterruptedSecondary {
                     idle,
-                    activated,
+                    changed,
                     observed,
                 } => {
                     // Keep the pre-fixup evidence, not the reopened StandBy state.
                     if previous != observed.node.instance {
                         false
-                    } else if Some(record) == *activated {
-                        observed.state = NativeReplicaState::Ready;
+                    } else if let Some((_, state)) = changed.filter(|(row, _)| *row == record) {
+                        observed.state = state;
                         true
                     } else {
                         record == *idle

@@ -86,10 +86,17 @@ impl PersistedNodeWatch {
         fm: &ra::FmSession,
         request: &DoReconfiguration,
     ) -> Result<()> {
-        if *fm != self.binding.fm || self.promotion.as_deref().is_some_and(|old| old != request) {
+        if *fm != self.binding.fm
+            || self.rejoin_activation.is_some()
+            || self.promotion.as_deref().is_some_and(|old| old != request)
+        {
             return Err(Error::Unsupported);
         }
-        ra::validate_reopen_promotion(&self.ready, request)?;
+        if let Some(peer) = &self.peer {
+            peer.validate_rejoin_promotion(&self.ready, request)?;
+        } else {
+            ra::validate_reopen_promotion(&self.ready, request)?;
+        }
         self.promotion = Some(Box::new(request.clone()));
         Ok(())
     }
@@ -104,7 +111,8 @@ impl PersistedNodeWatch {
         let [primary, _] = request.configuration.replicas.0.as_slice() else {
             return Err(Error::Unsupported);
         };
-        if primary.node != *source
+        if self.promotion.is_some()
+            || primary.node != *source
             || header.for_fm_replica
             || header.number != self.binding.fm.generation
         {
@@ -150,6 +158,7 @@ impl PersistedNodeWatch {
                 local: &self.ready,
                 peer,
                 rejoin_activation: self.rejoin_activation.as_deref(),
+                rejoin_promotion: self.promotion.as_deref(),
             };
             down.open_observed_member(path, observed, now_ticks, description, settings)
                 .await?

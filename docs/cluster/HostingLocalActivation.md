@@ -460,6 +460,15 @@ with the former Primary up in PC only. A `ChangeConfiguration` selecting
 the former Primary requires another explicit FM command and fresh
 progress on both replicas.
 
+For [R11p](RustRaPort.md#r11p-candidate-node-loss-during-the-copy-election),
+retain the opened Idle watch **before** candidate Node loss. After
+fencing the Primary, call `track_promotion` with the current FM session
+and exact failover request before dispatch. If the candidate Node dies,
+fence its Node and application too, then use `prepare_after_node_down`
+with a newer FM generation. The store distinguishes an unchanged Idle
+from a committed election. Only the latter preserves the higher epoch
+and requires the R11o retry. Neither watch grants a vote.
+
 ### Persisted pair host replacement
 
 After stable P/S admission, [R8g](RustRaPort.md#r8g-configured-pair-app-host-crashes)

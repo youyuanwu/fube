@@ -196,6 +196,7 @@ pub struct ObservedMember<'a> {
     pub local: &'a AddInstance,
     pub peer: &'a PersistedPeer,
     pub rejoin_activation: Option<&'a Activate>,
+    pub rejoin_promotion: Option<&'a DoReconfiguration>,
 }
 
 pub fn valid_persisted_pair_open(body: &AddInstance) -> bool {

@@ -1,5 +1,6 @@
 use super::*;
 use crate::crash::rebuild;
+use fube_local_host::process::ProcessStatus;
 use interrupted::read;
 
 #[tokio::test]
@@ -10,6 +11,24 @@ async fn failed_partial_copy_election_redirects_to_the_returning_primary() {
 #[tokio::test]
 async fn failed_full_copy_election_redirects_to_the_returning_primary() {
     lose_primary(Stop::MidFullCopy, RecoveryOrder::ElectionFirst).await;
+}
+
+#[tokio::test]
+async fn candidate_node_lost_after_partial_copy_election_fault() {
+    if let Some(root) = std::env::var_os(CHILD) {
+        return candidate_process(&PathBuf::from(root)).await;
+    }
+    lose_primary(Stop::MidPartialCopy, RecoveryOrder::LoseCandidate).await;
+}
+
+#[tokio::test]
+async fn candidate_node_lost_after_full_copy_election_fault() {
+    lose_primary(Stop::MidFullCopy, RecoveryOrder::LoseCandidate).await;
+}
+
+#[tokio::test]
+async fn candidate_node_lost_before_tracked_election_delivery() {
+    lose_primary(Stop::MidFullCopy, RecoveryOrder::BeforeDelivery).await;
 }
 
 #[tokio::test]
@@ -24,17 +43,28 @@ async fn both_owners_reopen_after_primary_loss_during_full_copy() {
 
 enum RecoveryOrder {
     ElectionFirst,
+    LoseCandidate,
+    BeforeDelivery,
     FenceBoth,
 }
 
 async fn lose_primary(cut: Stop, order: RecoveryOrder) {
     let full = cut == Stop::MidFullCopy;
-    let elect = matches!(order, RecoveryOrder::ElectionFirst);
+    let elect = matches!(
+        order,
+        RecoveryOrder::ElectionFirst | RecoveryOrder::LoseCandidate
+    );
     let first = Fixture::new(2);
     let second = Fixture::with_arguments(2, "--local-restart --retain-prefix");
     let root = &second.0;
     let mut p = launch_primary(&first.0, Some(root));
-    let mut s = launch(root, !elect);
+    let mut s = match order {
+        RecoveryOrder::LoseCandidate | RecoveryOrder::BeforeDelivery => launch_test(
+            root,
+            "crash::rejoin::failover::copy_loss::candidate_node_lost_after_partial_copy_election_fault",
+        ),
+        _ => launch(root, !elect),
+    };
     let report = serde_json::from_slice(&read(&first.0, "primary").await).unwrap();
     let mut down = singleton_binding();
     let original =
@@ -63,7 +93,7 @@ async fn lose_primary(cut: Stop, order: RecoveryOrder) {
     )
     .await;
     publish(root, "commit", serde_json::to_vec(&commit).unwrap());
-    let live = if elect {
+    let live = if matches!(order, RecoveryOrder::ElectionFirst) {
         Some(interrupted::reopen_destination(root, &mut s).await)
     } else {
         None
@@ -84,7 +114,8 @@ async fn lose_primary(cut: Stop, order: RecoveryOrder) {
     next.fm.generation.generation += 1;
     let (s_start, s_store) = if let Some((mut node, store)) = live {
         p.cleanup().unwrap();
-        failed_status(&mut node, &primary, &p, &down).await;
+        let intent = loss_intent(&node.snapshot(id).committed.unwrap());
+        failed_status(&mut node, &primary, p.status(), &down, intent).await;
         kill_host(&node);
         drive_until(&mut node, |n| {
             n.activation().process_status().unwrap().exit_observed && n.execution_quiescent()
@@ -109,12 +140,46 @@ async fn lose_primary(cut: Stop, order: RecoveryOrder) {
         .await
         .unwrap()
     } else {
-        let report = serde_json::from_slice(&read(root, "replacement").await).unwrap();
-        let mut opts = options(root);
-        opts.node.as_mut().unwrap().instance = previous.local.instance;
-        let mut secondary =
-            PersistedNodeWatch::observe(opts, s.status(), previous, report).unwrap();
-        p.cleanup().unwrap();
+        let report = read(root, "replacement").await;
+        let observe = || {
+            let mut opts = options(root);
+            opts.node.as_mut().unwrap().instance = previous.local.instance;
+            PersistedNodeWatch::observe(
+                opts,
+                s.status(),
+                previous.clone(),
+                serde_json::from_slice(&report).unwrap(),
+            )
+            .unwrap()
+        };
+        let mut secondary = observe();
+        if !matches!(order, RecoveryOrder::FenceBoth) {
+            publish(root, "primary-root", serde_json::to_vec(&first.0).unwrap());
+            send_status(root, "primary-live", p.status());
+            let intent: DoReconfiguration = from_slice(&read(root, "election").await).unwrap();
+            let mut wrong = intent.clone();
+            wrong.configuration.unit.current.configuration += 0x1_0000_0001;
+            assert!(secondary.track_promotion(&previous.fm, &wrong).is_err());
+            let mut wrong = intent.clone();
+            wrong.configuration.replicas.0[1].up = true;
+            assert!(secondary.track_promotion(&previous.fm, &wrong).is_err());
+            assert!(secondary.track_promotion(&next.fm, &intent).is_err());
+            p.cleanup().unwrap();
+            secondary.track_promotion(&previous.fm, &intent).unwrap();
+            if elect {
+                let mut untracked = observe();
+                send_status(root, "primary-down", p.status());
+                assert_eq!(read(root, "failed-status").await, to_vec(&intent).unwrap());
+                assert!(matches!(
+                    try_fenced(root, &mut s, &mut untracked, &next).await,
+                    Err(Error::Ra(ra::Failure::Admission(
+                        "persisted predecessor mismatch"
+                    )))
+                ));
+            }
+        } else {
+            p.cleanup().unwrap();
+        }
         fenced(root, &mut s, &mut secondary, &next).await
     };
     down.fm = next.fm;
@@ -180,21 +245,81 @@ async fn lose_primary(cut: Stop, order: RecoveryOrder) {
     );
 }
 
+// Forward the supervisor's actual process receipts. The candidate independently
+// observes the live Primary and verifies both process groups after its exit.
+fn send_status(root: &Path, name: &str, s: ProcessStatus) {
+    let receipt = (
+        s.pid,
+        s.termination_requested,
+        s.exit_observed,
+        s.cleanup_forced,
+        s.group_drained,
+        s.reaped,
+        s.dropped_log_records,
+    );
+    publish(root, name, serde_json::to_vec(&receipt).unwrap());
+}
+
+async fn receive_status(root: &Path, name: &str) -> ProcessStatus {
+    let (
+        pid,
+        termination_requested,
+        exit_observed,
+        cleanup_forced,
+        group_drained,
+        reaped,
+        dropped_log_records,
+    ) = serde_json::from_slice(&read(root, name).await).unwrap();
+    ProcessStatus {
+        pid,
+        termination_requested,
+        exit_observed,
+        cleanup_forced,
+        group_drained,
+        reaped,
+        dropped_log_records,
+    }
+}
+
+async fn candidate_process(root: &Path) {
+    let mut original = launch(root, false);
+    let (mut node, _store) = interrupted::reopen_destination(root, &mut original).await;
+    let first: PathBuf = serde_json::from_slice(&read(root, "primary-root").await).unwrap();
+    let report = serde_json::from_slice(&read(&first, "building-primary").await).unwrap();
+    let mut down = singleton_binding();
+    down.fm.generation.generation += 1;
+    let watch = PersistedNodeWatch::observe(
+        primary_options(&first),
+        receive_status(root, "primary-live").await,
+        down.clone(),
+        report,
+    )
+    .unwrap();
+    let id = watch.ready().unit.id.guid.0;
+    let intent = loss_intent(&node.snapshot(id).committed.unwrap());
+    publish(root, "election", to_vec(&intent).unwrap());
+    let status = receive_status(root, "primary-down").await;
+    failed_status(&mut node, &watch, status, &down, intent.clone()).await;
+    publish(root, "failed-status", to_vec(&intent).unwrap());
+    tokio::time::sleep(WAIT).await;
+    panic!("candidate Node was not terminated");
+}
+
 async fn failed_status(
     node: &mut Node,
     watch: &PersistedNodeWatch,
-    child: &OwnedApp,
+    status: ProcessStatus,
     down: &ra::RestartBinding,
+    intent: DoReconfiguration,
 ) {
     let id = watch.ready().unit.id.guid.0;
-    let intent = loss_intent(&node.snapshot(id).committed.unwrap());
     let header = GenerationHeader {
         number: down.fm.generation.clone(),
         for_fm_replica: false,
     };
     let until = Instant::now() + WAIT;
     loop {
-        match node.bind_persisted_primary_loss(watch, child.status(), down) {
+        match node.bind_persisted_primary_loss(watch, status, down) {
             Ok(()) => break,
             Err(Error::Activation(fube_hosting::local::LocalError::Busy))
                 if Instant::now() < until =>

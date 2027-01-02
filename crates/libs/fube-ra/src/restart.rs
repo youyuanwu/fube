@@ -310,6 +310,7 @@ impl RestartBinding {
                 local: ready,
                 peer,
                 rejoin_activation: None,
+                rejoin_promotion: None,
             },
             now_ticks,
             node,
@@ -318,8 +319,8 @@ impl RestartBinding {
         .await
     }
 
-    /// An issued same-CC Activate may or may not have committed before loss.
-    /// A committed Activate permits a Ready report from the surviving Primary.
+    /// An issued Activate or failover may or may not have committed before loss.
+    /// Only the exact corresponding durable record can advance the observation.
     pub async fn open_observed_member(
         &self,
         path: impl AsRef<Path>,
@@ -332,11 +333,13 @@ impl RestartBinding {
             local: ready,
             peer,
             rejoin_activation,
+            rejoin_promotion,
         } = observed;
         let interrupted = interrupted_secondary(ready);
         if settings.max_entities != 1
             || ready.replica.node != self.local
             || !settings.persisted_pair
+            || (rejoin_activation.is_some() && rejoin_promotion.is_some())
             || !(ready_persisted_pair(ready) || interrupted)
         {
             return Err(Failure::Unsupported("expected a stable persisted replica"));
@@ -351,7 +354,7 @@ impl RestartBinding {
             key: entity_key(ready.unit.id.guid.0),
             value: encode_membership(ready, Phase::Ready, &member)?,
         };
-        let activated = if let Some(request) = rejoin_activation {
+        let alternate = if let Some(request) = rejoin_activation {
             peer.validate_rejoin_activation(ready, request)?;
             let config = &request.configuration;
             let body = AddInstance {
@@ -359,14 +362,26 @@ impl RestartBinding {
                 service: config.service.clone(),
                 replica: config.replicas.0[1].clone(),
             };
+            Some((body, &config.replicas.0[0]))
+        } else if let Some(request) = rejoin_promotion {
+            peer.validate_rejoin_promotion(ready, request)?;
+            let mut body = ready.clone();
+            body.unit = request.configuration.unit.clone();
+            body.replica.current_role = NativeReplicaRole::Primary;
+            Some((body, &request.configuration.replicas.0[1]))
+        } else {
+            None
+        };
+        let changed = if let Some((body, remote)) = alternate {
             let member = Membership {
-                remote: config.replicas.0[0].clone(),
+                remote: remote.clone(),
                 ..member
             };
-            Some(Record {
+            let record = Record {
                 key: expected.key.clone(),
                 value: encode_membership(&body, Phase::Ready, &member)?,
-            })
+            };
+            Some((record, body.replica.state))
         } else {
             None
         };
@@ -379,7 +394,7 @@ impl RestartBinding {
         let predecessor = if let Some(observed) = prior.as_deref_mut() {
             Predecessor::InterruptedSecondary {
                 idle: &expected,
-                activated: activated.as_ref(),
+                changed: changed.as_ref().map(|(row, state)| (row, *state)),
                 observed,
             }
         } else {

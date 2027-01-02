@@ -1872,7 +1872,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R9. [Logical FM transport](ExternalRaDispatch.md#r9-logical-fm-transport) | [R9a-b](ExternalRaDispatch.md#r9a-b-typed-operations-on-configured-links) complete the configured FM, bootstrap and peer contract and native fixture checks. [R9c-d](ExternalRaDispatch.md#r9c-d-independent-progress-and-route-authority) cover bounded receipt scheduling and opt-in ordinary FM route recovery. | [R9e](ExternalRaDispatch.md#r9e-completed-copy-with-an-unsent-result) and [R9f-g](ExternalRaDispatch.md#r9f-g-later-recovery-cases) complete the live volatile scope: exact replacement build and late End replay, coordinated transfer and 3/2 failover with peer links intact. No implicit resend, FM discovery or Node restart. |
 | R10. [Replay after peer exit](#r10-replay-after-peer-exit) | R10a-c implement fenced replay, peer replacement and attach-before-start for the logical profile. | [R10d](ExternalRaDispatch.md#r10d-qualify-physical-loss) covers abrupt Primary or Secondary Node process loss, two embedded logical survivors, fresh Idle rebuild, admission and transfer to the replacement. |
 | R11. Persisted Node restart | [R11a-b](#r11a-b-persisted-singleton-node-loss) recover a stable 1/1 Primary. [R11c](#r11c-persisted-secondary-node-loss) rejoins a configured 2/1 Secondary. [R11d](#r11d-persisted-primary-node-loss) promotes the surviving Secondary and rebuilds the former Primary. | [R11e](#r11e-interrupted-persisted-startup) covers abandoned startup and a second singleton process loss. The supervisor and FM must survive. |
-| R11. Interrupted rejoin | [R11f](#r11f-interrupted-secondary-rejoin) covers copy and pre-Activate loss. [R11g](#r11g-secondary-loss-during-rejoin-activation), [R11h](#r11h-secondary-loss-before-activatereply-acceptance) and [R11i](#r11i-secondary-loss-during-primary-refresh) cover Secondary loss during role change, with a withheld reply and during Primary refresh. | Primary loss during [refresh](#r11j-primary-loss-during-rejoin-refresh), [with a withheld reply](#r11k-primary-loss-before-activatereply-acceptance), [during the Secondary callback](#r11l-primary-loss-during-secondary-activation), [before Activate delivery](#r11m-primary-loss-before-activate-delivery) or [during copy](#r11n-primary-loss-during-unfinished-rejoin-copy). [R11o](#r11o-recovery-after-the-copy-election-faults) recovers after the failed election. |
+| R11. Interrupted rejoin | [R11f](#r11f-interrupted-secondary-rejoin) covers copy and pre-Activate loss. [R11g](#r11g-secondary-loss-during-rejoin-activation), [R11h](#r11h-secondary-loss-before-activatereply-acceptance) and [R11i](#r11i-secondary-loss-during-primary-refresh) cover Secondary loss during role change, with a withheld reply and during Primary refresh. | Primary loss during [refresh](#r11j-primary-loss-during-rejoin-refresh), [with a withheld reply](#r11k-primary-loss-before-activatereply-acceptance), [during the Secondary callback](#r11l-primary-loss-during-secondary-activation), [before Activate delivery](#r11m-primary-loss-before-activate-delivery) or [during copy](#r11n-primary-loss-during-unfinished-rejoin-copy). Recover the failed election after [app loss](#r11o-recovery-after-the-copy-election-faults) or [candidate Node loss](#r11p-candidate-node-loss-during-the-copy-election). |
 | R12. [Failed repair Idle retirement](#r12-failed-repair-idle-retirement) | A fresh FM Add replaces a removed repair Idle on the same Node ID in volatile 3/2. | [Both Primary histories](ExternalRaDispatch.md#r12-failed-repair-idle-retirement) retain the two voters and their epoch until separate admission. |
 | R13. [FM takeover during repair Idle retirement](#r13-fm-takeover-during-repair-idle-retirement) | Recover the original removal after cancellation, during RAP removal or with an unsent success. | [Logical takeover](ExternalRaDispatch.md#r13-fm-takeover-during-repair-idle-retirement) requires the exact fenced Idle and two live voters. |
 | R14. [Repeated repair Idle failure](ExternalRaDispatch.md#r14-repeated-repair-idle-failure) | Two replacements exit before admission at the same epoch, each with FM takeover. | [Executor coverage](../../crates/libs/fube-ra/tests/entity/repair_idle.rs) rejects the previous Idle's FM retry and late RAP success while the next removal is pending. |
@@ -4065,8 +4065,35 @@ retire B's application after the failed status or transient Restart,
 then verify the exact Down StandBy record before reopening. They use
 the real Partial and Full copy tails, reject a non-winning LSN and replay
 the frozen redirect. Verify the original commit versions, completed copy
-and a new replicated write. This does not cover a second Node crash
-during the failed election, a missing store or declared data loss.
+and a new replicated write.
+
+#### R11p. Candidate Node loss during the copy election
+
+The candidate Node can die without retiring its application or committing
+Down StandBy. Before dispatch, the supervisor records the exact FM
+`DoReconfiguration` against the opened S/I watch. Use the same identity-only
+S/P InBuild and P/N Down vector as live failover. Do not accept an Activate
+and a promotion as competing explanations for the same observation.
+
+After physical fencing and a newer FM generation, compare the entire
+record **before** LFUM fixup. OpenSF `FailoverUnit::UpdateStateOnLFUMLoad`
+and `Replica::UpdateStateOnLocalReplicaDown` reset runtime progress and
+mark the local replica Down StandBy without forgetting the configuration.
+
+* If the command was never dispatched, the original S/I row still has
+  PC equal to CC. Clear only those temporary build roles as in R11n.
+  Tracking alone cannot advance the epoch.
+* If status failed or transient Restart began, the exact S/P row retains
+  E/E1 and the Down PC Primary. An untracked Idle watch cannot reopen it.
+  Use the R11o inventory, redirect and rebuild sequence, not an election
+  from E. A later status success or another replica instance cannot match
+  this row.
+
+The [process cases](../../crates/samples/rust-txn-app/tests/persisted_singleton/copy_loss.rs)
+kill the candidate before dispatch or after the failed Partial or Full
+copy election. Both Nodes reopen Existing, recover the original dictionary
+versions and replicate a new write. A missing store, declared data loss
+and loss during the subsequent redirect are outside this case.
 
 #### R12. Failed repair Idle retirement
 

@@ -89,6 +89,48 @@ fn next_epoch(old: Epoch) -> Result<Epoch> {
     })
 }
 
+fn loss_intent(
+    unit: &FailoverUnit,
+    service: &Service,
+    candidate: &Replica,
+    former_primary: &Replica,
+) -> Result<DoReconfiguration> {
+    let mut intent = DoReconfiguration::default();
+    let config = &mut intent.configuration;
+    config.service = service.clone();
+    config.unit = unit.clone();
+    config.unit.previous = unit.current;
+    config.unit.current = next_epoch(unit.current)?;
+    let mut p = identity(candidate);
+    p.previous_role = Secondary;
+    p.current_role = Primary;
+    let mut down = identity(former_primary);
+    down.previous_role = Primary;
+    down.current_role = NativeReplicaRole::None;
+    down.up = false;
+    config.replicas.0 = vec![p, down];
+    Ok(intent)
+}
+
+impl PersistedPeer {
+    pub fn validate_rejoin_promotion(
+        &self,
+        idle: &AddInstance,
+        request: &DoReconfiguration,
+    ) -> Result<()> {
+        if !interrupted_secondary(idle)
+            || self.remote.current_role != Primary
+            || self.remote.previous_role != Primary
+            || !self.remote.up
+            || self.remote.state != Ready
+            || *request != loss_intent(&idle.unit, &idle.service, &idle.replica, &self.remote)?
+        {
+            return Err(Failure::Admission("unexpected rejoin promotion"));
+        }
+        Ok(())
+    }
+}
+
 impl EntityState {
     fn failover(&self) -> Option<&Reconfiguration> {
         self.reconfiguration.as_ref().filter(|r| {
@@ -186,20 +228,7 @@ impl Executor {
         {
             return Err(Failure::Admission("mismatched persisted Primary loss"));
         }
-        let mut intent = DoReconfiguration::default();
-        let config = &mut intent.configuration;
-        config.service = old.service.clone();
-        config.unit = old.unit.clone();
-        config.unit.previous = old.unit.current;
-        config.unit.current = next_epoch(old.unit.current)?;
-        let mut p = identity(&peer.remote);
-        p.previous_role = Secondary;
-        p.current_role = Primary;
-        let mut down = identity(&old.replica);
-        down.previous_role = Primary;
-        down.current_role = NativeReplicaRole::None;
-        down.up = false;
-        config.replicas.0 = vec![p, down];
+        let intent = loss_intent(&old.unit, &old.service, &peer.remote, &old.replica)?;
         let survivor = state.body.clone();
         view.persisted_failover = Some(Loss {
             intent,

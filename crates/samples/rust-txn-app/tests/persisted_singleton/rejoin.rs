@@ -287,17 +287,20 @@ async fn retry_unlaunched(
 }
 
 fn launch(root: &Path, replacement: bool) -> OwnedApp {
+    launch_test(
+        root,
+        if replacement {
+            "crash::rejoin::interrupted::secondary_lost_again_at_build"
+        } else {
+            "crash::rejoin::secondary_process_rejoins_the_surviving_primary"
+        },
+    )
+}
+
+fn launch_test(root: &Path, test: &str) -> OwnedApp {
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     command
-        .args([
-            "--exact",
-            if replacement {
-                "crash::rejoin::interrupted::secondary_lost_again_at_build"
-            } else {
-                "crash::rejoin::secondary_process_rejoins_the_surviving_primary"
-            },
-            "--nocapture",
-        ])
+        .args(["--exact", test, "--nocapture"])
         .env(CHILD, root);
     let mut child = None;
     OwnedApp::start(&mut child, command).unwrap();
@@ -310,6 +313,15 @@ async fn fenced(
     watch: &mut PersistedNodeWatch,
     down: &ra::RestartBinding,
 ) -> (PersistedStartup, Store) {
+    try_fenced(root, child, watch, down).await.unwrap()
+}
+
+async fn try_fenced(
+    root: &Path,
+    child: &mut OwnedApp,
+    watch: &mut PersistedNodeWatch,
+    down: &ra::RestartBinding,
+) -> Result<(PersistedStartup, Store), Error> {
     child.cleanup().unwrap();
     let until = Instant::now() + WAIT;
     loop {
@@ -324,13 +336,12 @@ async fn fenced(
             )
             .await
         {
-            Ok(pair) => return pair,
             Err(Error::Activation(fube_hosting::local::LocalError::Busy))
                 if Instant::now() < until =>
             {
                 tokio::time::sleep(Duration::from_millis(2)).await
             }
-            Err(error) => panic!("{error:?}"),
+            result => return result,
         }
     }
 }
