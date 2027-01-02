@@ -202,7 +202,7 @@ pub(super) fn check_interrupted_copy(
     })
 }
 
-async fn read(root: &Path, name: &str) -> Vec<u8> {
+pub(super) async fn read(root: &Path, name: &str) -> Vec<u8> {
     let until = Instant::now() + WAIT;
     while !root.join(name).exists() {
         assert!(Instant::now() < until, "waiting for {name}");
@@ -211,13 +211,15 @@ async fn read(root: &Path, name: &str) -> Vec<u8> {
     fs::read(root.join(name)).unwrap()
 }
 
-fn send_inventory(root: &Path, name: &str, inventory: &ra::LfumInventory) {
+fn send_inventory(
+    root: &Path,
+    name: &str,
+    inventory: &ra::LfumInventory,
+    header: &GenerationHeader,
+) {
     assert_eq!(inventory.owner, Owner::Fm);
     assert_eq!(inventory.source, binding().fm.source);
-    assert_eq!(
-        inventory.generation.generation,
-        binding().fm.generation.generation + 1
-    );
+    assert_eq!(inventory.generation, header.number);
     assert!(inventory.any_replica_found);
     assert_eq!(inventory.units.0.len(), 1);
     let unit = to_vec(&inventory.units.0[0]).unwrap();
@@ -288,25 +290,35 @@ async fn replacement(root: &Path) {
     }
     assert!(node.interrupted_secondary_report().is_err());
     header.number.generation += 1;
-    let inventory = upload_pair_inventory(&mut node, id, &header).await;
-    send_inventory(root, "secondary-lfum", &inventory);
-    let p = receive_inventory(root, "primary-lfum", &header).await;
+    rejoin_destination(&mut node, root, id, &header).await;
+    drive_until(&mut node, |_| false).await;
+}
+
+pub(super) async fn rejoin_destination(
+    node: &mut Node,
+    root: &Path,
+    id: ra::EntityId,
+    header: &GenerationHeader,
+) {
+    let inventory = upload_pair_inventory(node, id, header).await;
+    send_inventory(root, "secondary-lfum", &inventory, header);
+    let p = receive_inventory(root, "primary-lfum", header).await;
     let primary = &p.units.0[0].replicas.0[0].description.node;
     node.bind_persisted_rejoin(&binding().local, primary, &p)
         .unwrap();
     let create = from_slice(&read(root, "recreate").await).unwrap();
-    node.create_replica_from_peer(create, primary, &header)
+    node.create_replica_from_peer(create, primary, header)
         .unwrap();
     let until = Instant::now() + WAIT;
     loop {
-        for effect in drive(&mut node) {
+        for effect in drive(node) {
             if let ra::Effect::PeerCreateReplicaReply { body, .. } = effect {
                 assert!(node.persisted_node_report().is_err());
                 let report = node.interrupted_secondary_report().unwrap();
                 publish(root, "replacement", serde_json::to_vec(&report).unwrap());
                 publish(root, "recreated", to_vec(&body).unwrap());
-                if suffix.exists() {
-                    drive_until(&mut node, |n| {
+                if root.join("suffix").exists() {
+                    drive_until(node, |n| {
                         n.activation()
                             .logs()
                             .iter()
@@ -320,9 +332,8 @@ async fn replacement(root: &Path) {
                         .unwrap();
                     publish(root, "held", held.as_bytes().to_vec());
                 }
-                drive_until(&mut node, |_| root.join("reactivate").exists()).await;
-                activate_replacement(&mut node, root, primary, &header).await;
-                return drive_until(&mut node, |_| false).await;
+                drive_until(node, |_| root.join("reactivate").exists()).await;
+                return activate_replacement(node, root, primary, header).await;
             }
         }
         assert!(Instant::now() < until);
@@ -422,6 +433,60 @@ pub(super) async fn interrupt(
     }
     publish(root, "commit", serde_json::to_vec(&commit).unwrap());
     down.fm.generation.generation += 1;
+    let (watch, withheld) = rejoin_source(primary, root, down, cut, Some(child)).await;
+    let mut watch = watch.unwrap();
+    assert!(matches!(
+        watch
+            .prepare_after_node_down(
+                child.status(),
+                down,
+                &root.join("ra.sqlite"),
+                1,
+                Default::default(),
+                Default::default()
+            )
+            .await,
+        Err(Error::Unsupported)
+    ));
+    down.fm.generation.generation += 1;
+    (watch, withheld)
+}
+
+fn track_activation(
+    watch: &mut PersistedNodeWatch,
+    source: &NodeInstance,
+    header: &GenerationHeader,
+    body: &Activate,
+) {
+    let destination = &body.configuration.replicas.0[1].node;
+    assert!(watch
+        .track_rejoin_activation(destination, header, body)
+        .is_err());
+    let mut stale = header.clone();
+    stale.number.generation -= 1;
+    assert!(watch.track_rejoin_activation(source, &stale, body).is_err());
+    let mut wrong = body.clone();
+    wrong.deactivation.catchup_lsn += 1;
+    assert!(watch
+        .track_rejoin_activation(source, header, &wrong)
+        .is_err());
+    watch.track_rejoin_activation(source, header, body).unwrap();
+    let mut wrong = body.clone();
+    wrong.configuration.replicas.0[1]
+        .replication_endpoint
+        .clear();
+    assert!(watch
+        .track_rejoin_activation(source, header, &wrong)
+        .is_err());
+}
+
+pub(super) async fn rejoin_source(
+    primary: &mut Node,
+    root: &Path,
+    down: &mut ra::RestartBinding,
+    cut: Stop,
+    mut child: Option<&mut OwnedApp>,
+) -> (Option<PersistedNodeWatch>, Option<ActivateReply>) {
     let header = GenerationHeader {
         number: down.fm.generation.clone(),
         for_fm_replica: false,
@@ -430,7 +495,7 @@ pub(super) async fn interrupt(
     let id = s.units.0[0].unit.id.guid.0;
     let replica = &s.units.0[0].replicas.0[1].description;
     let p = pair_inventory(primary, id, &header).await;
-    send_inventory(root, "primary-lfum", &p);
+    send_inventory(root, "primary-lfum", &p, &header);
     primary
         .bind_persisted_rejoin(&down.local, &replica.node, &s)
         .unwrap();
@@ -446,24 +511,28 @@ pub(super) async fn interrupt(
     let mut retry = Instant::now() + Duration::from_millis(100);
     let mut watch = None;
     let mut withheld = None;
+    let mut created = false;
     'drive: loop {
-        assert!(
-            child.check_alive().is_ok() && Instant::now() < until,
-            "{:?}",
-            child.logs()
-        );
+        if let Some(child) = child.as_deref_mut() {
+            assert!(child.check_alive().is_ok(), "{:?}", child.logs());
+        }
+        assert!(Instant::now() < until, "{:?}", primary.activation().logs());
         for effect in drive(primary) {
             match effect {
-                ra::Effect::PeerCreateReplica { body, .. } if watch.is_none() => {
+                ra::Effect::PeerCreateReplica { body, .. } if !created => {
+                    created = true;
                     publish(root, "recreate", to_vec(&body).unwrap());
                     let reply = from_slice(&read(root, "recreated").await).unwrap();
-                    let report = serde_json::from_slice(&read(root, "replacement").await).unwrap();
-                    let mut opts = options(root);
-                    opts.node.as_mut().unwrap().instance = down.local.instance;
-                    watch = Some(
-                        PersistedNodeWatch::observe(opts, child.status(), down.clone(), report)
-                            .unwrap(),
-                    );
+                    if let Some(child) = child.as_deref() {
+                        let report =
+                            serde_json::from_slice(&read(root, "replacement").await).unwrap();
+                        let mut opts = options(root);
+                        opts.node.as_mut().unwrap().instance = down.local.instance;
+                        watch = Some(
+                            PersistedNodeWatch::observe(opts, child.status(), down.clone(), report)
+                                .unwrap(),
+                        );
+                    }
                     primary
                         .create_replica_reply_from_peer(reply, &down.local, &header)
                         .unwrap();
@@ -475,31 +544,10 @@ pub(super) async fn interrupt(
                         Stop::Copy | Stop::Secondary | Stop::Activated | Stop::Refresh
                     ) =>
                 {
-                    let watch = watch.as_mut().unwrap();
-                    let source = &p.units.0[0].replicas.0[0].description.node;
-                    assert!(watch
-                        .track_rejoin_activation(&down.local, &header, &body)
-                        .is_err());
-                    let mut stale = header.clone();
-                    stale.number.generation -= 1;
-                    assert!(watch
-                        .track_rejoin_activation(source, &stale, &body)
-                        .is_err());
-                    let mut wrong = (*body).clone();
-                    wrong.deactivation.catchup_lsn += 1;
-                    assert!(watch
-                        .track_rejoin_activation(source, &header, &wrong)
-                        .is_err());
-                    watch
-                        .track_rejoin_activation(source, &header, &body)
-                        .unwrap();
-                    let mut wrong = (*body).clone();
-                    wrong.configuration.replicas.0[1]
-                        .replication_endpoint
-                        .clear();
-                    assert!(watch
-                        .track_rejoin_activation(source, &header, &wrong)
-                        .is_err());
+                    if let Some(watch) = &mut watch {
+                        let source = &p.units.0[0].replicas.0[0].description.node;
+                        track_activation(watch, source, &header, &body);
+                    }
                     if cut == Stop::Copy {
                         break 'drive;
                     }
@@ -565,21 +613,6 @@ pub(super) async fn interrupt(
         }
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
-    let mut watch = watch.unwrap();
-    assert!(matches!(
-        watch
-            .prepare_after_node_down(
-                child.status(),
-                down,
-                &root.join("ra.sqlite"),
-                1,
-                Default::default(),
-                Default::default()
-            )
-            .await,
-        Err(Error::Unsupported)
-    ));
-    down.fm.generation.generation += 1;
     (watch, withheld)
 }
 

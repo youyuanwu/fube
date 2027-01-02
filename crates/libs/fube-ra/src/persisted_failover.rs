@@ -116,7 +116,6 @@ fn owner(view: &View, id: EntityId) -> Result<&EntityState> {
                 && !s.fenced
                 && view.node.activation.activated
                 && view.stats.outstanding == 0
-                && view.recovery_peer.is_none()
                 && view.persisted_return.is_none()
         })
         .and_then(|s| s.committed.as_deref())
@@ -125,7 +124,6 @@ fn owner(view: &View, id: EntityId) -> Result<&EntityState> {
                 && s.body.replica.up
                 && s.runtime.is_some()
                 && s.usage.is_some()
-                && s.pair_recovery.is_none()
                 && s.reconfiguration
                     .as_ref()
                     .is_none_or(|r| r.stage == Complete)
@@ -146,6 +144,16 @@ impl Executor {
         let state = owner(&view, old.unit.id.guid.0)?;
         let other = state.persisted_pair_peer()?;
         let local = &state.body.replica;
+        let primary_matches = match &view.recovery_peer {
+            Some(binding) => {
+                // The rejoining Secondary learned the Primary from LFUM,
+                // which carries endpoints and identity but no live progress.
+                view.stats.effects == 0
+                    && binding.activated_rejoin(state, &fm.generation)
+                    && other.remote == without_progress(old.replica.clone())
+            }
+            None => state.pair_recovery.is_none() && other.remote == old.replica,
+        };
         if !self.shared.settings.persisted_pair
             || view.persisted_failover.is_some()
             || !ready_persisted_pair(old)
@@ -154,7 +162,7 @@ impl Executor {
             || state.body.unit != old.unit
             || state.body.service != old.service
             || other.history != peer.history
-            || other.remote != old.replica
+            || !primary_matches
             || peer.remote != *local
             || fm.source != self.shared.fm_authority.source()
             || fm.generation != view.generations.receive
@@ -183,6 +191,7 @@ impl Executor {
             survivor,
             predecessor: other,
         });
+        view.recovery_peer = None;
         view.peers.clear();
         Ok(())
     }
@@ -209,6 +218,8 @@ impl Executor {
         let state = owner(&view, unit.unit.id.guid.0)?;
         let local = &state.body.replica;
         if !self.shared.settings.persisted_pair
+            || view.recovery_peer.is_some()
+            || state.pair_recovery.is_some()
             || !view.peers.is_empty()
             || view.lfum_sequence == 0
             || view.generations.upload_pending
@@ -342,6 +353,29 @@ impl Executor {
             })
     }
 
+    /// A reopened Secondary can become the Primary. Its former peer now
+    /// replies on the bound return route, not the retired recovery round.
+    pub fn accepts_return_reply(
+        &self,
+        reply: &AddInstanceReply,
+        source: &NodeInstance,
+        generation: &GenerationHeader,
+    ) -> bool {
+        let view = lock(&self.shared.view);
+        view.persisted_failover.is_some()
+            && !generation.for_fm_replica
+            && generation.number == view.generations.receive
+            && view.persisted_return.as_ref().is_some_and(|r| {
+                let target = &r.idle.replica;
+                r.generation == generation.number
+                    && r.idle.unit.id == reply.unit.id
+                    && target.node == *source
+                    && reply.replica.node == *source
+                    && target.id == reply.replica.id
+                    && target.instance == reply.replica.instance
+            })
+    }
+
     pub fn accepts_return_target(&self, request: &AddReplica) -> bool {
         let view = lock(&self.shared.view);
         view.persisted_failover.is_none()
@@ -425,6 +459,7 @@ pub(super) fn transition(
                 body.replica.previous_role = Secondary;
                 body.replica.current_role = Primary;
                 state.peer_creation = None;
+                state.pair_recovery = None;
                 let history = &loss.predecessor.history;
                 state.primary_deactivation = Some((history.epoch, history.catchup_lsn));
                 state.reconfiguration = Some(Reconfiguration {

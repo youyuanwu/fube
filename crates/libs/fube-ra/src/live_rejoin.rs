@@ -36,6 +36,22 @@ impl Rejoin {
 }
 
 impl PairBinding {
+    pub(in crate::entity) fn activated_rejoin(
+        &self,
+        state: &EntityState,
+        generation: &GenerationNumber,
+    ) -> bool {
+        self.rejoin
+            && !self.candidate
+            && self.active(state, generation)
+            && state.pair_recovery.as_ref().is_some_and(|round| {
+                round.generation == *generation
+                    && matches!(&round.work, Round::Active(request)
+                        if state.persisted_membership() == Some(&request.configuration)
+                            && request.configuration.replicas.0[0] == self.peer)
+            })
+    }
+
     pub(in crate::entity::replica_upload::standby) fn matches_prior_rejoin(
         &self,
         state: &EntityState,

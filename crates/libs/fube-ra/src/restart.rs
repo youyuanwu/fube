@@ -124,7 +124,9 @@ impl EntityState {
             .filter(|_| {
                 ready_persisted_pair(&self.body)
                     && self.phase == Phase::Ready
-                    && self.pair_recovery_stage().is_none()
+                    && (self.pair_recovery_stage().is_none()
+                        || (self.rejoining_secondary()
+                            && self.pair_recovery_stage() == Some(PairRecoveryStage::Refresh)))
                     && self
                         .reconfiguration
                         .as_ref()

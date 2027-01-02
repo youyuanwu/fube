@@ -410,6 +410,15 @@ inventories with `bind_persisted_return` on each side, then build and
 admit the Idle under explicit FM control. Unlike R11c, the returning
 replica no longer belongs to the current configuration.
 
+For [R11j](RustRaPort.md#r11j-primary-loss-during-rejoin-refresh),
+refresh the Primary watch after it commits the rejoined Secondary as
+Ready. `persisted_node_report` can capture that membership while the
+RAP refresh is pending. The previous report cannot identify the new
+Secondary. Use the same physical fencing and explicit FM failover as
+R11d; the survivor must have completed its own activation. After
+promotion, bind the former Primary's new instance before forwarding
+its creation or activation replies.
+
 ### Persisted pair host replacement
 
 After stable P/S admission, [R8g](RustRaPort.md#r8g-configured-pair-app-host-crashes)
