@@ -475,7 +475,16 @@ impl RestartBinding {
                 Some(Predecessor::Retired(&expected)),
             )
             .await?;
-        Ok(PersistedReopen::new(store, discovery, id, false))
+        let (store, mut reopen) = PersistedReopen::new(store, discovery, id, false);
+        if previous.persisted_membership().is_some_and(|c| {
+            c.replicas
+                .0
+                .iter()
+                .any(|r| r.current_role == NativeReplicaRole::None && !r.up)
+        }) {
+            reopen.interrupted_rejoin = Some(Box::new(previous.body.replica.clone()));
+        }
+        Ok((store, reopen))
     }
 
     fn identity(&self) -> Result<store::Identity> {

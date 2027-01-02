@@ -58,6 +58,75 @@ fn stable_member(saved: &Replica, peer: &Replica) -> bool {
         && (saved.first_lsn, saved.last_lsn) == (-1, -1)
 }
 
+// The failed candidate reports [S/P, P/N Down] at E/E1. The former
+// Primary reports [N/P, N/S InBuild] at E. Both reports are local-first.
+fn failed_election_assignment(
+    view: &View,
+    state: &EntityState,
+    unit: &FailoverUnitInfo,
+    source: &NodeInstance,
+) -> Option<(Replica, bool, LiveHistory)> {
+    let [live, prior] = unit.replicas.0.as_slice() else {
+        return None;
+    };
+    let local = &state.body.replica;
+    let peer = &live.description;
+    let member = storage_load::live_membership(state).ok()?;
+    member.validate(&state.body).ok()?;
+    let mut observed = view.interrupted_rejoin.as_deref()?.clone();
+    let (former, candidate, saved_former, saved_candidate) = if view.former_primary {
+        if unit.unit != membership::recovery_unit(&state.body, false).ok()? {
+            return None;
+        }
+        observed.previous_role = Primary;
+        observed.current_role = NativeReplicaRole::None;
+        observed.up = false;
+        (local, peer, &prior.description, &member.remote)
+    } else {
+        let mut stable = state.body.unit.clone();
+        stable.current = stable.previous;
+        stable.previous = Epoch::default();
+        if unit.unit != stable || state.body.unit.previous.older_than(member.history.epoch) {
+            return None;
+        }
+        observed.previous_role = NativeReplicaRole::None;
+        observed.current_role = Secondary;
+        observed.state = InBuild;
+        observed.up = true;
+        (peer, local, &member.remote, &prior.description)
+    };
+    observed.first_lsn = -1;
+    observed.last_lsn = -1;
+    observed.service_endpoint.clear();
+    observed.replication_endpoint.clear();
+    if peer.node != *source
+        || observed != prior.description
+        || former.previous_role != NativeReplicaRole::None
+        || former.current_role != Primary
+        || candidate.previous_role != Secondary
+        || candidate.current_role != Primary
+        || saved_former.previous_role != Primary
+        || saved_former.current_role != NativeReplicaRole::None
+        || saved_former.up
+        || saved_former.state != Ready
+        || saved_candidate.previous_role != NativeReplicaRole::None
+        || saved_candidate.current_role != Secondary
+        || !saved_candidate.up
+        || saved_candidate.state != InBuild
+    {
+        return None;
+    }
+    for (current, saved) in [(former, saved_former), (candidate, saved_candidate)] {
+        if current.node.instance <= saved.node.instance
+            || !valid_recovery_peer(saved, current)
+            || saved.instance.checked_add(1) != Some(current.instance)
+        {
+            return None;
+        }
+    }
+    Some((peer.clone(), !view.former_primary, LiveHistory::Shared))
+}
+
 // Both owners were fenced in the unchanged CC. Only the old Primary
 // recorded its peer InBuild; neither StandBy can supply a saved vote.
 fn interrupted_copy_assignment(
@@ -78,17 +147,11 @@ fn interrupted_copy_assignment(
     } else {
         (&p.description, &s.description)
     };
-    if view.lfum_sequence == 0
-        || view.stats.effects != 0
-        || view.generations.upload_pending
-        || view.generations.receive != view.generations.send
-        || unit.unit != state.body.unit
+    if unit.unit != state.body.unit
         || unit.unit.previous != Epoch::default()
-        || unit.intermediate != Epoch::default()
-        || [p, s].iter().any(|r| {
-            r.intermediate_role != NativeReplicaRole::None
-                || r.description.previous_role != NativeReplicaRole::None
-        })
+        || [p, s]
+            .iter()
+            .any(|r| r.description.previous_role != NativeReplicaRole::None)
         || p.description.current_role != Primary
         || s.description.current_role != Secondary
         || peer.node != *source
@@ -243,12 +306,33 @@ impl Executor {
         {
             return Err(Failure::Admission("inconsistent persisted recovery pair"));
         }
+        let mut failed_election = None;
         let (peer, candidate, history) =
             if view.former_primary || view.interrupted_rejoin.is_some() {
-                if inventory.upload == 0 {
+                if inventory.upload == 0
+                    || view.lfum_sequence == 0
+                    || view.stats.effects != 0
+                    || view.generations.upload_pending
+                    || view.generations.receive != view.generations.send
+                    || unit.intermediate != Epoch::default()
+                    || unit
+                        .replicas
+                        .0
+                        .iter()
+                        .any(|r| r.intermediate_role != NativeReplicaRole::None)
+                {
                     return Err(Failure::Admission("missing interrupted copy inventory"));
                 }
-                interrupted_copy_assignment(&view, state, unit, source)
+                if unit.unit == state.body.unit {
+                    interrupted_copy_assignment(&view, state, unit, source)
+                } else {
+                    failed_election = Some(if view.former_primary {
+                        unit.unit.current
+                    } else {
+                        state.body.unit.current
+                    });
+                    failed_election_assignment(&view, state, unit, source)
+                }
             } else {
                 live_assignment(state, unit, source)
             }
@@ -257,6 +341,7 @@ impl Executor {
             ))?;
         view.recovery_peer = Some(PairBinding {
             rejoin: false,
+            failed_election,
             local_instance: local.instance,
             peer,
             candidate,
@@ -387,6 +472,7 @@ impl Executor {
             return Err(invalid());
         }
         let binding = PairBinding {
+            failed_election: None,
             local_instance: local.instance,
             peer: if primary {
                 returning.clone()
@@ -558,6 +644,30 @@ pub(super) fn start(
     Ok(Disposition::Applied)
 }
 
+pub(in crate::entity::replica_upload::standby) fn prepare_failed_election(
+    body: &mut AddInstance,
+    member: &mut Membership,
+    peer: &Replica,
+    request: &DoReconfiguration,
+) -> Result<()> {
+    let config = &request.configuration;
+    let mut previous = peer.clone();
+    previous.previous_role = Primary;
+    previous.current_role = NativeReplicaRole::None;
+    if request.phase0_duration != i64::MAX
+        || config.replicas.0.len() != 2
+        || config.unit != membership::recovery_unit(body, true)?
+        || config.service != body.service
+        || !matches_intent(config, in_build(&body.replica, Primary), None)
+        || !matches_intent(config, previous.clone(), None)
+    {
+        return Err(Failure::Admission("unexpected failed election retry"));
+    }
+    body.unit = config.unit.clone();
+    member.remote = previous;
+    Ok(())
+}
+
 pub(in crate::entity::replica_upload::standby) fn prepare(
     body: &mut AddInstance,
     member: &mut Membership,
@@ -604,7 +714,11 @@ pub(in crate::entity::replica_upload::standby) fn action(
             remote.node.clone(),
             Box::new(membership::query(body, remote)),
         ),
-        Stage::Redirect { first, last } => {
+        Stage::Redirect {
+            first,
+            last,
+            attempted_role,
+        } => {
             // The local row reverted to PC; FM needs the attempted CC.
             let mut config = configuration();
             let members = &mut config.replicas.0;
@@ -613,7 +727,7 @@ pub(in crate::entity::replica_upload::standby) fn action(
                 members.swap(0, 1);
             }
             members[0].current_role = Primary;
-            members[1].current_role = Secondary;
+            members[1].current_role = attempted_role;
             members[1].first_lsn = first;
             members[1].last_lsn = last;
             for replica in members {
@@ -790,12 +904,21 @@ pub(in crate::entity::replica_upload::standby) fn select(
     // Both status replies met their own catch-up floor. OpenSF filters
     // older Primary epochs before comparing last LSNs.
     let same_epoch = peer_history.epoch.primary() == member.history.epoch.primary();
+    if member.remote.current_role == NativeReplicaRole::None
+        && (!same_epoch || expected.last_lsn <= last)
+    {
+        return Err(Failure::Admission(
+            "expected higher progress from the previous Primary",
+        ));
+    }
     let stage = if same_epoch && expected.last_lsn > last {
+        let attempted_role = member.remote.current_role;
         body.replica.current_role = body.replica.previous_role;
         member.remote.current_role = member.remote.previous_role;
         Stage::Redirect {
             first: expected.first_lsn,
             last: expected.last_lsn,
+            attempted_role,
         }
     } else {
         body.replica.state = InBuild;

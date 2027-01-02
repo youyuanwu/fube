@@ -15,6 +15,7 @@ use live_rejoin::Rejoin;
 
 pub(in crate::entity) struct PairBinding {
     pub(super) rejoin: bool,
+    pub(super) failed_election: Option<Epoch>,
     pub(super) local_instance: i64,
     pub(super) peer: Replica,
     pub(super) generation: GenerationNumber,
@@ -115,6 +116,10 @@ impl PairBinding {
         // GetLSN must match the reopened role (possibly S/I), or the
         // reverted PC role after redirect, not the proposed S/S vector.
         let mut peer = self.peer.clone();
+        if self.failed_election == Some(body.unit.current) && echo.is_none() {
+            recovery::prepare_failed_election(&mut body, &mut member, &peer, request)?;
+            return Ok((body, member, peer.current_role));
+        }
         recovery::prepare(&mut body, &mut member, &mut peer, echo, request)?;
         Ok((body, member, peer.current_role))
     }
@@ -140,6 +145,17 @@ impl PairBinding {
         }
         let mut body = (*state.body).clone();
         let mut member = storage_load::live_membership(state)?;
+        if let Some(failed) = self
+            .failed_election
+            .filter(|_| state.pair_recovery.is_none())
+        {
+            // Only the acknowledged S/P inventory can bridge the election
+            // the old Primary missed. The incoming GetLSN must be the next one.
+            body.unit.previous = body.unit.current;
+            body.unit.current = failed;
+            body.replica.previous_role = Primary;
+            member.remote.previous_role = Secondary;
+        }
         rebuild::prepare_query(&mut body, &mut member, &self.peer, request)?;
         Ok(Some((body, member)))
     }
@@ -205,7 +221,10 @@ impl EntityState {
         let member = storage_load::live_membership(self).ok()?;
         member.validate(&self.body).ok()?;
         if !member.remote.up {
-            return None;
+            return (self.down_standby()
+                && member.remote.current_role == NativeReplicaRole::None
+                && !self.body.unit.previous.older_than(member.history.epoch))
+            .then_some(member);
         }
         if self.body.unit.previous == Epoch::default() {
             return (member.remote.state == NativeReplicaState::Ready).then_some(member);

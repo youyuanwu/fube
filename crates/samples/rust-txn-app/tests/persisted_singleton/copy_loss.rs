@@ -3,12 +3,12 @@ use crate::crash::rebuild;
 use interrupted::read;
 
 #[tokio::test]
-async fn partial_copy_cannot_supply_failover_progress() {
+async fn failed_partial_copy_election_redirects_to_the_returning_primary() {
     lose_primary(Stop::MidPartialCopy, RecoveryOrder::ElectionFirst).await;
 }
 
 #[tokio::test]
-async fn full_copy_cannot_supply_failover_progress() {
+async fn failed_full_copy_election_redirects_to_the_returning_primary() {
     lose_primary(Stop::MidFullCopy, RecoveryOrder::ElectionFirst).await;
 }
 
@@ -77,7 +77,12 @@ async fn lose_primary(cut: Stop, order: RecoveryOrder) {
         read(root, "held").await,
         format!("12 {}", versions[&12]).as_bytes()
     );
-    if let Some((mut node, store)) = live {
+    let mut previous = binding();
+    previous.local.instance += 1;
+    previous.fm = down.fm.clone();
+    let mut next = previous.clone();
+    next.fm.generation.generation += 1;
+    let (s_start, s_store) = if let Some((mut node, store)) = live {
         p.cleanup().unwrap();
         failed_status(&mut node, &primary, &p, &down).await;
         kill_host(&node);
@@ -86,21 +91,34 @@ async fn lose_primary(cut: Stop, order: RecoveryOrder) {
         })
         .await;
         retire(&mut node, &store).await;
-        return;
-    }
-
-    let report = serde_json::from_slice(&read(root, "replacement").await).unwrap();
-    let mut previous = binding();
-    previous.local.instance += 1;
-    previous.fm = down.fm.clone();
-    let mut opts = options(root);
-    opts.node.as_mut().unwrap().instance = previous.local.instance;
-    let mut secondary =
-        PersistedNodeWatch::observe(opts, s.status(), previous.clone(), report).unwrap();
-    down.fm.generation.generation += 1;
-    previous.fm = down.fm.clone();
+        let saved = node.snapshot(id).committed.unwrap();
+        assert!(saved.down_standby(), "{saved:?}");
+        assert_eq!(saved.body.unit.previous, original.ready().unit.current);
+        assert_eq!(
+            saved.body.unit.current.configuration,
+            saved.body.unit.previous.configuration + 0x1_0000_0001
+        );
+        assert!(saved.persisted_membership().is_some(), "{saved:?}");
+        node.prepare_persisted_restart(
+            &next,
+            &root.join("ra.sqlite"),
+            22,
+            Default::default(),
+            Default::default(),
+        )
+        .await
+        .unwrap()
+    } else {
+        let report = serde_json::from_slice(&read(root, "replacement").await).unwrap();
+        let mut opts = options(root);
+        opts.node.as_mut().unwrap().instance = previous.local.instance;
+        let mut secondary =
+            PersistedNodeWatch::observe(opts, s.status(), previous, report).unwrap();
+        p.cleanup().unwrap();
+        fenced(root, &mut s, &mut secondary, &next).await
+    };
+    down.fm = next.fm;
     let (p_start, p_store) = fenced(&first.0, &mut p, &mut primary, &down).await;
-    let (s_start, s_store) = fenced(root, &mut s, &mut secondary, &previous).await;
     fs::remove_file(root.join("data/hold-copy-apply")).unwrap();
     let stream = Uuid::from_slice(&read(root, "original-stream").await).unwrap();
     let staged = interrupted::check_interrupted_copy(
@@ -126,7 +144,7 @@ async fn lose_primary(cut: Stop, order: RecoveryOrder) {
         assert_eq!(provider["replayed"]["12"], versions[&12]);
     }
     header.number.generation += 1;
-    restore_pair(&mut primary, &mut secondary, id, &header, commit).await;
+    restore_pair(&mut primary, &mut secondary, id, &header, commit, elect).await;
     activation::replicate(&p_address, &s_address, commit).await;
     let rows = &request(&s_address, "GET", "diagnostics").await["provider"]["rows"];
     for (key, &version) in &versions {
@@ -251,9 +269,11 @@ async fn restore_pair(
     id: ra::EntityId,
     header: &GenerationHeader,
     commit: i64,
+    elect: bool,
 ) {
     let p_report = upload_pair_inventory(p, id, header).await;
     let s_report = upload_pair_inventory(s, id, header).await;
+    assert_eq!(s_report.units.0[0].unit.previous != Epoch::default(), elect);
     let primary = p.snapshot(id).committed.unwrap();
     let secondary = s.snapshot(id).committed.unwrap();
     let mut wrong = p_report.clone();
@@ -266,16 +286,30 @@ async fn restore_pair(
     assert!(s
         .bind_persisted_recovery_peer(&primary.body.replica.node, &wrong)
         .is_err());
+    let (saved, live) = if elect { (1, 0) } else { (0, 1) };
     let mut wrong = s_report.clone();
-    wrong.units.0[0].replicas.0[0].description.node.instance -= 1;
+    wrong.units.0[0].replicas.0[saved].description.node.instance -= 1;
     assert!(p
         .bind_persisted_recovery_peer(&secondary.body.replica.node, &wrong)
         .is_err());
     let mut wrong = s_report.clone();
-    wrong.units.0[0].replicas.0[1].description.instance += 1;
+    wrong.units.0[0].replicas.0[live].description.instance += 1;
     assert!(p
         .bind_persisted_recovery_peer(&secondary.body.replica.node, &wrong)
         .is_err());
+    if elect {
+        for change in [
+            |u: &mut FailoverUnitInfo| u.unit.current.configuration += 0x1_0000_0001,
+            |u: &mut FailoverUnitInfo| u.unit.previous = Epoch::default(),
+            |u: &mut FailoverUnitInfo| u.replicas.0[1].description.up = true,
+        ] {
+            let mut wrong = s_report.clone();
+            change(&mut wrong.units.0[0]);
+            assert!(p
+                .bind_persisted_recovery_peer(&secondary.body.replica.node, &wrong)
+                .is_err());
+        }
+    }
     p.bind_persisted_recovery_peer(&secondary.body.replica.node, &s_report)
         .unwrap();
     s.bind_persisted_recovery_peer(&primary.body.replica.node, &p_report)
@@ -286,12 +320,52 @@ async fn restore_pair(
     config.unit.previous = config.unit.current;
     config.unit.current.configuration += 0x1_0000_0001;
     config.service = primary.body.service.clone();
-    for owner in [&primary, &secondary] {
+    for (owner, role) in [
+        (&primary, NativeReplicaRole::Primary),
+        (&secondary, NativeReplicaRole::Secondary),
+    ] {
         let mut r = owner.body.replica.clone();
-        r.previous_role = r.current_role;
+        r.current_role = role;
+        r.previous_role = role;
         r.replication_endpoint.clear();
         r.state = NativeReplicaState::InBuild;
         config.replicas.0.push(r);
+    }
+    if elect {
+        let source = &p.fm_session().source;
+        assert!(p
+            .reconfigure_from_fm(intent.clone(), source, header)
+            .is_err());
+        let mut retry = intent.clone();
+        assert_eq!(retry.configuration.unit, secondary.body.unit);
+        retry.configuration.unit.current.configuration += 0x1_0000_0001;
+        retry.configuration.replicas.0.swap(0, 1);
+        retry.configuration.replicas.0[0].current_role = NativeReplicaRole::Primary;
+        retry.configuration.replicas.0[1].current_role = NativeReplicaRole::None;
+        retry.configuration.replicas.0[1].state = NativeReplicaState::StandBy;
+        let mut stale = retry.clone();
+        stale.configuration.unit = secondary.body.unit.clone();
+        assert!(s.reconfigure_from_fm(stale, source, header).is_err());
+        let mut wrong = retry.clone();
+        wrong.configuration.replicas.0[1].current_role = NativeReplicaRole::Secondary;
+        assert!(s.reconfigure_from_fm(wrong, source, header).is_err());
+        let (_, _, Decision::Redirect(answer)) =
+            progress(s, p, &retry, header, commit, Progress::PreviousPrimary).await
+        else {
+            panic!("expected redirect to the complete former Primary")
+        };
+        assert_eq!(
+            s.snapshot(id).committed.unwrap().body.replica.current_role,
+            NativeReplicaRole::Secondary
+        );
+        intent.configuration.unit.current = retry.configuration.unit.current;
+        intent.configuration.unit.current.configuration += 0x1_0000_0001;
+        let chosen = &mut intent.configuration.replicas.0[0];
+        chosen.first_lsn = answer.replica.replica.first_lsn;
+        chosen.last_lsn = answer.replica.replica.last_lsn;
+        let mut wrong = intent.clone();
+        wrong.configuration.replicas.0[0].last_lsn += 1;
+        assert!(p.reconfigure_from_fm(wrong, source, header).is_err());
     }
     let (from_s, from_p, decision) =
         progress(p, s, &intent, header, commit, Progress::Select).await;

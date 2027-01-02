@@ -1342,6 +1342,7 @@ async fn rebuild(
 enum Progress {
     Interrupt,
     Redirect,
+    PreviousPrimary,
     Select,
 }
 
@@ -1359,7 +1360,7 @@ async fn progress(
     commit: i64,
     mode: Progress,
 ) -> (Ingress, Ingress, Decision) {
-    let redirect = mode == Progress::Redirect;
+    let redirect = matches!(mode, Progress::Redirect | Progress::PreviousPrimary);
     let config = &request.configuration;
     let id = config.unit.id.guid.0;
     let placement = |r: &Replica| Placement {
@@ -1395,7 +1396,7 @@ async fn progress(
     let mut steps = vec![];
     let mut change = None;
     let mut query = None;
-    let mut answer = None;
+    let mut answer: Option<Box<GetLsnReply>> = None;
     loop {
         for node in [&mut *p, &mut *s] {
             node.drive()
@@ -1422,6 +1423,11 @@ async fn progress(
                     let mut skipped = (*body).clone();
                     skipped.unit.current.configuration += 0x1_0000_0001;
                     assert!(s.get_lsn_from_peer(skipped, &p_node, header).is_err());
+                    if mode == Progress::PreviousPrimary {
+                        let mut stale = (*body).clone();
+                        stale.unit.current.configuration -= 0x1_0000_0001;
+                        assert!(s.get_lsn_from_peer(stale, &p_node, header).is_err());
+                    }
                     // The peer cannot reverse the query before this candidate
                     // has committed a redirect, even at the exact next epoch.
                     let mut reverse = (*body).clone();
@@ -1478,8 +1484,17 @@ async fn progress(
                     assert_eq!((local.first_lsn, local.last_lsn), (-1, -1));
                     assert_eq!(local.node, p_node);
                     assert_eq!(local.current_role, NativeReplicaRole::Primary);
-                    assert_eq!(peer.current_role, NativeReplicaRole::Secondary);
-                    assert_eq!(peer.last_lsn, commit + 1000);
+                    if mode == Progress::PreviousPrimary {
+                        let real = &answer.as_ref().unwrap().replica.replica;
+                        assert_eq!(peer.current_role, NativeReplicaRole::None);
+                        assert_eq!(
+                            (peer.first_lsn, peer.last_lsn),
+                            (real.first_lsn, real.last_lsn)
+                        );
+                    } else {
+                        assert_eq!(peer.current_role, NativeReplicaRole::Secondary);
+                        assert_eq!(peer.last_lsn, commit + 1000);
+                    }
                     assert_eq!(peer.node, s_node);
                     assert!(body
                         .replicas
@@ -1527,7 +1542,12 @@ async fn progress(
                         let token = p.get_lsn_reply_from_peer(stale, &s_node, header).unwrap();
                         activation::ignored(p, token).await;
                         let mut wrong = (*body).clone();
-                        if older {
+                        if mode == Progress::PreviousPrimary {
+                            assert!(!older);
+                            // No higher tail means no authority for this PC-only redirect.
+                            wrong.replica.replica.first_lsn = 0;
+                            wrong.replica.replica.last_lsn = catchup_lsn;
+                        } else if older {
                             wrong.deactivation = ReplicaDeactivationInfo { epoch, catchup_lsn };
                         } else if wrong.replica.replica.current_role == NativeReplicaRole::Idle {
                             // The proposed S/S vector is not the S/I StandBy's status.
@@ -1556,7 +1576,7 @@ async fn progress(
                         continue;
                     }
                     assert_eq!(answer.as_ref(), Some(&body));
-                    if redirect || older {
+                    if mode == Progress::Redirect || older {
                         // The same higher wire tail wins only on shared history.
                         body.replica.replica.last_lsn = commit + 1000;
                     }

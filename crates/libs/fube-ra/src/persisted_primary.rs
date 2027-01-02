@@ -81,10 +81,14 @@ impl EntityState {
                 && c.replicas.0.len() == 2
                 && c.replicas.0.iter().all(|r| {
                     r.current_role.is_active()
-                        || (self.persisted_failover_pending()
+                        // The PC-only peer survives the loss of the volatile
+                        // failover round, including Restart and host teardown.
+                        || (c.unit.previous != Epoch::default()
+                            && self.body.replica.previous_role == NativeReplicaRole::Secondary
+                            && self.body.replica.current_role == NativeReplicaRole::Primary
+                            && r.node != self.body.replica.node
                             && r.previous_role == NativeReplicaRole::Primary
-                            && r.current_role == NativeReplicaRole::None
-                            && !r.up)
+                            && r.current_role == NativeReplicaRole::None)
                         || (r.node == self.body.replica.node
                             && c.unit.previous != Epoch::default()
                             && r.previous_role.is_active()

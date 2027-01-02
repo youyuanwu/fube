@@ -450,6 +450,16 @@ After both StandBy uploads are acknowledged, use `bind_persisted_recovery_peer`
 on each side and the paired FM recovery below. Neither stored role
 authorizes a singleton promotion or a live peer route.
 
+If the failed candidate already committed the higher epoch, follow
+[R11o](RustRaPort.md#r11o-recovery-after-the-copy-election-faults).
+Retire its app host and executor and use `prepare_persisted_restart`
+with the committed Down StandBy. Do not reuse its pre-election Idle
+watch. Reopen the former Primary with the Build watch. After both
+uploads, bind the two fresh inventories and retry the failed candidate
+with the former Primary up in PC only. A `ChangeConfiguration` selecting
+the former Primary requires another explicit FM command and fresh
+progress on both replicas.
+
 ### Persisted pair host replacement
 
 After stable P/S admission, [R8g](RustRaPort.md#r8g-configured-pair-app-host-crashes)
