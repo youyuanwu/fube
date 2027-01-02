@@ -390,6 +390,9 @@ pub(crate) async fn run(
         PersistedNodeWatch::observe(options(root), child.status(), down.clone(), report).unwrap()
     };
     let (startup, store) = fenced(root, &mut child, &mut watch, &down).await;
+    if cut == Some(Stop::Secondary) {
+        fs::remove_file(root.join("data/hold-activation")).unwrap();
+    }
     let original_log = if cut.is_some() {
         Uuid::from_slice(&fs::read(root.join("original-stream")).unwrap()).unwrap()
     } else {

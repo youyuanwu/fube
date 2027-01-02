@@ -214,8 +214,18 @@ impl IStatefulServiceReplica for Replica {
 
     fn change_role(&self, role: ReplicaRole, _: Cancellation) -> ApiFuture<'_, String> {
         Box::pin(async move {
-            let server = self.server.lock().unwrap();
-            let route = &server.as_ref().ok_or(Error::Closed)?.route;
+            let route = {
+                let server = self.server.lock().unwrap();
+                server.as_ref().ok_or(Error::Closed)?.route.clone()
+            };
+            if route.local_restart
+                && role == ReplicaRole::ActiveSecondary
+                && self.work.join("hold-activation").is_file()
+            {
+                println!("LOCAL_TXN_ACTIVATION_HELD");
+                tokio::time::sleep(TIMEOUT * 2).await;
+                return Err(Error::Timeout);
+            }
             if role != ReplicaRole::Primary {
                 route.dispose_pending()?;
             }

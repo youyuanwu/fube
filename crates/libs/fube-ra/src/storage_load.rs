@@ -11,7 +11,7 @@ enum Predecessor<'a> {
     Retired(&'a Record),
     CrashedPrimary(&'a AddInstance),
     Reserved(&'a Record, u64),
-    InterruptedSecondary(&'a Record, u64),
+    InterruptedSecondary(&'a Record, Option<&'a Record>, u64),
     Interrupted(&'a SingletonRecovery),
 }
 
@@ -588,9 +588,9 @@ impl StandbyDiscovery {
             };
             let matches = match check {
                 Predecessor::Retired(row) => record == *row,
-                Predecessor::Reserved(row, instance)
-                | Predecessor::InterruptedSecondary(row, instance) => {
-                    previous == *instance && record == *row
+                Predecessor::Reserved(row, instance) => previous == *instance && record == *row,
+                Predecessor::InterruptedSecondary(idle, activated, instance) => {
+                    previous == *instance && (record == *idle || Some(record) == *activated)
                 }
                 Predecessor::CrashedPrimary(ready) => previous == ready.replica.node.instance,
                 Predecessor::Interrupted(recovery) => {

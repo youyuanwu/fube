@@ -22,6 +22,7 @@ struct NodeInventory {
 pub struct PersistedNodeWatch {
     ready: AddInstance,
     promotion: Option<Box<DoReconfiguration>>,
+    rejoin_activation: Option<Box<Activate>>,
     peer: Option<ra::PersistedPeer>,
     binding: ra::RestartBinding,
     host: PersistedHostWatch,
@@ -65,6 +66,7 @@ impl PersistedNodeWatch {
         Ok(Self {
             ready: inventory.ready,
             promotion: None,
+            rejoin_activation: None,
             peer: inventory.peer.0,
             binding,
             host: PersistedHostWatch::observe(options, process, report.host)?,
@@ -89,6 +91,30 @@ impl PersistedNodeWatch {
         }
         ra::validate_reopen_promotion(&self.ready, request)?;
         self.promotion = Some(Box::new(request.clone()));
+        Ok(())
+    }
+
+    /// Pin the authenticated Primary's Activate before delivery, not its result.
+    pub fn track_rejoin_activation(
+        &mut self,
+        source: &NodeInstance,
+        header: &GenerationHeader,
+        request: &Activate,
+    ) -> Result<()> {
+        let [primary, _] = request.configuration.replicas.0.as_slice() else {
+            return Err(Error::Unsupported);
+        };
+        if primary.node != *source
+            || header.for_fm_replica
+            || header.number != self.binding.fm.generation
+        {
+            return Err(Error::Unsupported);
+        }
+        self.peer
+            .as_ref()
+            .ok_or(Error::Unsupported)?
+            .validate_rejoin_activation(&self.ready, request)?;
+        self.rejoin_activation = Some(Box::new(request.clone()));
         Ok(())
     }
 
@@ -120,7 +146,12 @@ impl PersistedNodeWatch {
         self.host.fence(process)?;
         let (store, reopen) = if let Some(peer) = &self.peer {
             Node::limit_settings(&mut settings, h::local::Profile::PersistedStatefulPair);
-            down.open_crashed_member(path, &self.ready, peer, now_ticks, description, settings)
+            let observed = ra::ObservedMember {
+                local: &self.ready,
+                peer,
+                rejoin_activation: self.rejoin_activation.as_deref(),
+            };
+            down.open_observed_member(path, observed, now_ticks, description, settings)
                 .await?
         } else {
             Node::limit_settings(
@@ -227,8 +258,8 @@ impl Node {
         self.report_persisted(true)
     }
 
-    /// Pin an opened S/I owner before dispatching Activate. A changed
-    /// membership on disk invalidates this observation.
+    /// Pin an opened S/I owner before dispatching Activate. Only a tracked
+    /// same-CC Activate can account for a change on disk.
     pub fn interrupted_secondary_report(&self) -> Result<PersistedNodeReport> {
         if !self.persisted_pair() {
             return Err(Error::Unsupported);

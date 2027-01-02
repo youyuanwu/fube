@@ -379,6 +379,13 @@ against the same Primary's old InBuild member. The first FM `AddReplica`
 retires the previous Idle session; retry that exact Add after successful
 RAP removal to start the replacement. Do not remove the configured voter.
 
+For [R11g](RustRaPort.md#r11g-secondary-loss-during-rejoin-activation),
+call `PersistedNodeWatch::track_rejoin_activation` with the authenticated
+Primary, generation header and exact Activate **before** delivery. Keep
+the Idle watch through the role callback. Only the tracked configuration
+can explain a changed record; it is not an acknowledgment. After loss,
+follow the same fencing, StandBy and FM retry sequence as R11f.
+
 ### Persisted Primary Node loss
 
 For [R11d](RustRaPort.md#r11d-persisted-primary-node-loss), capture the

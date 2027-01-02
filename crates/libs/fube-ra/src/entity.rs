@@ -191,6 +191,13 @@ pub struct PersistedPeer {
     history: ReplicaDeactivationInfo,
 }
 
+/// Supervisor evidence frozen before a persisted Node is lost.
+pub struct ObservedMember<'a> {
+    pub local: &'a AddInstance,
+    pub peer: &'a PersistedPeer,
+    pub rejoin_activation: Option<&'a Activate>,
+}
+
 pub fn valid_persisted_pair_open(body: &AddInstance) -> bool {
     valid_persisted_open(body, 2)
         && matches!(

@@ -2,6 +2,34 @@
 use super::*;
 use NativeReplicaState::Ready;
 
+impl PersistedPeer {
+    pub fn validate_rejoin_activation(&self, idle: &AddInstance, request: &Activate) -> Result<()> {
+        if !interrupted_secondary(idle) {
+            return Err(Failure::Admission("expected an opened rejoin Idle"));
+        }
+        let config = Configuration {
+            unit: idle.unit.clone(),
+            service: idle.service.clone(),
+            replicas: fubst::serde::ObjectArray(vec![self.remote.clone(), idle.replica.clone()]),
+        };
+        if !matches_rejoin_activation(&config, &self.history, request) {
+            return Err(Failure::Admission("unexpected rejoin Activate"));
+        }
+        Ok(())
+    }
+}
+
+fn matches_rejoin_activation(
+    config: &Configuration,
+    history: &ReplicaDeactivationInfo,
+    request: &Activate,
+) -> bool {
+    let mut expected = reconfiguration::stable(config);
+    expected.replicas.0[1].current_role = Secondary;
+    expected.replicas.0[1].state = Ready;
+    request.configuration == expected && request.deactivation == *history
+}
+
 impl EntityState {
     pub(super) fn matches_new_history(
         confirmed: &Deactivate,
@@ -40,11 +68,7 @@ impl EntityState {
                 let Some(config) = self.configuration.as_ref() else {
                     return false;
                 };
-                let mut expected = reconfiguration::stable(config);
-                expected.replicas.0[1].current_role = Secondary;
-                expected.replicas.0[1].state = Ready;
-                request.configuration == expected
-                    && request.deactivation == build.request.deactivation
+                matches_rejoin_activation(config, &build.request.deactivation, request)
             }
             Some(Round::Confirmed(old)) => {
                 Self::matches_new_history(old, &request.configuration, &request.deactivation)

@@ -254,6 +254,35 @@ impl RestartBinding {
         node: NodeDescription,
         settings: Settings,
     ) -> Result<(store::Store, PersistedReopen)> {
+        self.open_observed_member(
+            path,
+            ObservedMember {
+                local: ready,
+                peer,
+                rejoin_activation: None,
+            },
+            now_ticks,
+            node,
+            settings,
+        )
+        .await
+    }
+
+    /// An issued same-CC Activate may or may not have committed before loss.
+    /// Neither outcome changes the Primary's outstanding InBuild description.
+    pub async fn open_observed_member(
+        &self,
+        path: impl AsRef<Path>,
+        observed: ObservedMember<'_>,
+        now_ticks: u64,
+        node: NodeDescription,
+        settings: Settings,
+    ) -> Result<(store::Store, PersistedReopen)> {
+        let ObservedMember {
+            local: ready,
+            peer,
+            rejoin_activation,
+        } = observed;
         let interrupted = interrupted_secondary(ready);
         if settings.max_entities != 1
             || ready.replica.node != self.local
@@ -268,13 +297,31 @@ impl RestartBinding {
             intermediate: Epoch::default(),
             unconfirmed_peer: None,
         };
-        member.validate(ready)?;
         let expected = Record {
             key: entity_key(ready.unit.id.guid.0),
             value: encode_membership(ready, Phase::Ready, &member)?,
         };
+        let activated = if let Some(request) = rejoin_activation {
+            peer.validate_rejoin_activation(ready, request)?;
+            let config = &request.configuration;
+            let body = AddInstance {
+                unit: config.unit.clone(),
+                service: config.service.clone(),
+                replica: config.replicas.0[1].clone(),
+            };
+            let member = Membership {
+                remote: config.replicas.0[0].clone(),
+                ..member
+            };
+            Some(Record {
+                key: expected.key.clone(),
+                value: encode_membership(&body, Phase::Ready, &member)?,
+            })
+        } else {
+            None
+        };
         let predecessor = if interrupted {
-            Predecessor::InterruptedSecondary(&expected, self.local.instance)
+            Predecessor::InterruptedSecondary(&expected, activated.as_ref(), self.local.instance)
         } else {
             Predecessor::Reserved(&expected, self.local.instance)
         };

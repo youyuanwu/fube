@@ -25,6 +25,11 @@ async fn secondary_lost_again_before_activate_delivery() {
     singleton(Scenario::Rejoin(Some(Stop::Copy))).await;
 }
 
+#[tokio::test]
+async fn secondary_lost_again_during_activation_callback() {
+    singleton(Scenario::Rejoin(Some(Stop::Secondary))).await;
+}
+
 pub(super) async fn write_suffix(
     root: &Path,
     primary: &str,
@@ -305,6 +310,26 @@ async fn replacement(root: &Path) {
                         .unwrap();
                     publish(root, "held", held.as_bytes().to_vec());
                 }
+                if root.join("data/hold-activation").exists() {
+                    let request: Activate = from_slice(&read(root, "reactivate").await).unwrap();
+                    node.activate_replica_from_peer(request.clone(), primary, &header)
+                        .unwrap();
+                    drive_until(&mut node, |n| {
+                        n.activation()
+                            .logs()
+                            .iter()
+                            .any(|line| line == "LOCAL_TXN_ACTIVATION_HELD")
+                    })
+                    .await;
+                    let state = node.snapshot(id).committed.unwrap();
+                    assert_eq!(
+                        state.pair_recovery_stage(),
+                        Some(ra::PairRecoveryStage::Secondary)
+                    );
+                    assert_eq!(state.persisted_membership(), Some(&request.configuration));
+                    assert!(node.persisted_node_report().is_err());
+                    publish(root, "activation-held", vec![]);
+                }
                 return drive_until(&mut node, |_| false).await;
             }
         }
@@ -321,6 +346,9 @@ pub(super) async fn interrupt(
     cut: Stop,
     commit: i64,
 ) -> PersistedNodeWatch {
+    if cut == Stop::Secondary {
+        fs::write(root.join("data/hold-activation"), []).unwrap();
+    }
     publish(root, "commit", serde_json::to_vec(&commit).unwrap());
     down.fm.generation.generation += 1;
     let header = GenerationHeader {
@@ -369,7 +397,49 @@ pub(super) async fn interrupt(
                         .unwrap();
                 }
                 ra::Effect::BuildIdle { .. } if cut == Stop::Build => break 'drive,
-                ra::Effect::PeerActivate { .. } if cut == Stop::Copy => break 'drive,
+                ra::Effect::PeerActivate { body, .. }
+                    if matches!(cut, Stop::Copy | Stop::Secondary) =>
+                {
+                    let watch = watch.as_mut().unwrap();
+                    let source = &p.units.0[0].replicas.0[0].description.node;
+                    assert!(watch
+                        .track_rejoin_activation(&down.local, &header, &body)
+                        .is_err());
+                    let mut stale = header.clone();
+                    stale.number.generation -= 1;
+                    assert!(watch
+                        .track_rejoin_activation(source, &stale, &body)
+                        .is_err());
+                    let mut wrong = (*body).clone();
+                    wrong.deactivation.catchup_lsn += 1;
+                    assert!(watch
+                        .track_rejoin_activation(source, &header, &wrong)
+                        .is_err());
+                    watch
+                        .track_rejoin_activation(source, &header, &body)
+                        .unwrap();
+                    let mut wrong = (*body).clone();
+                    wrong.configuration.replicas.0[1]
+                        .replication_endpoint
+                        .clear();
+                    assert!(watch
+                        .track_rejoin_activation(source, &header, &wrong)
+                        .is_err());
+                    if cut == Stop::Copy {
+                        break 'drive;
+                    }
+                    publish(root, "reactivate", to_vec(&body).unwrap());
+                    read(root, "activation-held").await;
+                    assert_eq!(
+                        primary
+                            .snapshot(id)
+                            .committed
+                            .unwrap()
+                            .pair_recovery_stage(),
+                        Some(ra::PairRecoveryStage::Activate)
+                    );
+                    break 'drive;
+                }
                 ra::Effect::PeerActivate { .. } => panic!("copy finished before interruption"),
                 ra::Effect::AddReplicaReply(_) => panic!("rejoin completed without activation"),
                 _ => {}
