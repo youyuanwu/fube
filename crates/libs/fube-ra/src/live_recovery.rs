@@ -117,7 +117,8 @@ impl PairBinding {
         let echo = match state.pair_recovery.as_ref().map(|r| &r.work) {
             None if self.candidate => None,
             Some(Round::Destination(Some(answer), history))
-                if *history != LiveHistory::PrimaryAdvanced =>
+                if *history != LiveHistory::PrimaryAdvanced
+                    && self.failed_election != Some(state.body.unit.current) =>
             {
                 Some(&answer.replica.replica)
             }
@@ -145,21 +146,27 @@ impl PairBinding {
         state: &EntityState,
         request: &GetLsn,
     ) -> Result<Option<(AddInstance, Membership)>> {
-        if self.rejoin
-            || state
-                .pair_recovery
-                .as_ref()
-                .is_some_and(|r| r.generation != self.generation)
-        {
+        if self.rejoin {
             return Err(Failure::Admission("not a recovery election"));
         }
-        match state.pair_recovery.as_ref().map(|r| &r.work) {
+        match state.pair_recovery.as_deref() {
             None if !self.candidate => {}
-            Some(Round::Candidate(_, Stage::Redirect { .. })) => {}
-            Some(Round::Destination(..))
-                if *request == membership::query(&state.body, &state.body.replica) =>
+            // Only the replacement candidate can supersede the old answer.
+            // Its query must advance CC below, never replay the frozen LSN.
+            Some(round) if round.generation != self.generation => {
+                if self.candidate
+                    || self.failed_election != Some(state.body.unit.current)
+                    || !round.generation.older_than(&self.generation)
+                    || !matches!(round.work, Round::Destination(Some(_), LiveHistory::Shared))
+                {
+                    return Err(Failure::Admission("stale recovery query"));
+                }
+            }
+            Some(round) if matches!(round.work, Round::Candidate(_, Stage::Redirect { .. })) => {}
+            Some(round)
+                if matches!(round.work, Round::Destination(..))
+                    && *request == membership::query(&state.body, &state.body.replica) =>
             {
-                // Replay the pending status or frozen answer without advancing CC.
                 return Ok(None);
             }
             _ => return Err(Failure::Admission("unexpected recovery query")),
@@ -214,6 +221,28 @@ impl View {
 }
 
 impl EntityState {
+    fn copy_election_peer(&self) -> Result<PersistedPeer> {
+        let member = storage_load::live_membership(self)?;
+        let peer = PersistedPeer {
+            remote: member.remote,
+            history: member.history,
+        };
+        if !peer.copy_election_member(&self.body) {
+            return Err(Failure::Admission("expected PC-only copy election"));
+        }
+        Ok(peer)
+    }
+
+    pub fn pending_copy_election_peer(&self) -> Result<PersistedPeer> {
+        if !matches!(
+            self.pair_recovery.as_ref().map(|r| &r.work),
+            Some(Round::Selecting(_, Primary, Stage::GetLsn { .. }))
+        ) {
+            return Err(Failure::Admission("expected outstanding PC-only GetLSN"));
+        }
+        self.copy_election_peer()
+    }
+
     pub fn redirected_secondary_peer(&self) -> Result<PersistedPeer> {
         if !matches!(
             self.pair_recovery.as_ref().map(|r| &r.work),
@@ -227,12 +256,7 @@ impl EntityState {
         ) {
             return Err(Failure::Admission("expected committed PC-only redirect"));
         }
-        let member = storage_load::live_membership(self)?;
-        member.validate(&self.body)?;
-        Ok(PersistedPeer {
-            remote: member.remote,
-            history: member.history,
-        })
+        self.copy_election_peer()
     }
 
     pub(super) fn install_pair_membership(&mut self, member: Membership) {

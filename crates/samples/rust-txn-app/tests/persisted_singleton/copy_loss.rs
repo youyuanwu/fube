@@ -47,7 +47,7 @@ async fn both_owners_reopen_after_primary_loss_during_full_copy() {
 enum RecoveryOrder {
     ElectionFirst,
     LoseCandidate,
-    LoseRedirect,
+    LoseRedirect(redirect::Cut),
     BeforeDelivery,
     FenceBoth,
 }
@@ -56,14 +56,16 @@ async fn lose_primary(cut: Stop, order: RecoveryOrder) {
     let full = cut == Stop::MidFullCopy;
     let elect = matches!(
         order,
-        RecoveryOrder::ElectionFirst | RecoveryOrder::LoseCandidate | RecoveryOrder::LoseRedirect
+        RecoveryOrder::ElectionFirst
+            | RecoveryOrder::LoseCandidate
+            | RecoveryOrder::LoseRedirect(_)
     );
     let first = Fixture::new(2);
     let second = Fixture::with_arguments(2, "--local-restart --retain-prefix");
     let root = &second.0;
     let mut p = launch_primary(&first.0, Some(root));
     let mut s = match order {
-        RecoveryOrder::LoseCandidate | RecoveryOrder::BeforeDelivery | RecoveryOrder::LoseRedirect => launch_test(
+        RecoveryOrder::LoseCandidate | RecoveryOrder::BeforeDelivery | RecoveryOrder::LoseRedirect(_) => launch_test(
             root,
             "crash::rejoin::failover::copy_loss::candidate_node_lost_after_partial_copy_election_fault",
         ),
@@ -148,7 +150,7 @@ async fn lose_primary(cut: Stop, order: RecoveryOrder) {
             assert!(secondary.track_promotion(&next.fm, &intent).is_err());
             p.cleanup().unwrap();
             secondary.track_promotion(&previous.fm, &intent).unwrap();
-            if matches!(order, RecoveryOrder::LoseRedirect) {
+            if matches!(order, RecoveryOrder::LoseRedirect(_)) {
                 publish(root, "redirect", vec![]);
                 send_status(root, "primary-down", p.status());
                 read(root, "candidate-retired").await;
@@ -166,7 +168,7 @@ async fn lose_primary(cut: Stop, order: RecoveryOrder) {
         } else {
             p.cleanup().unwrap();
         }
-        if matches!(order, RecoveryOrder::LoseRedirect) {
+        if matches!(order, RecoveryOrder::LoseRedirect(_)) {
             None
         } else {
             Some(fenced(root, &mut s, &mut secondary, &next).await)
@@ -189,13 +191,13 @@ async fn lose_primary(cut: Stop, order: RecoveryOrder) {
         for_fm_replica: false,
     };
     let (mut primary, p_address) = reopen(p_start, &first.0, id, &header, commit).await;
-    let ((s_start, s_store), interrupted_redirect) = match start {
-        Some(start) => (start, None),
-        None => {
+    let ((s_start, s_store), interrupted_redirect) = match order {
+        RecoveryOrder::LoseRedirect(cut) => {
             let (start, redirect) =
-                redirect::interrupt(&mut primary, &mut s, root, id, &mut header).await;
+                redirect::interrupt(&mut primary, &mut s, root, id, &mut header, cut).await;
             (start, Some(redirect))
         }
+        _ => (start.expect("fenced candidate"), None),
     };
     let (mut secondary, s_address) = reopen(s_start, root, id, &header, commit).await;
     let reopened = request(&s_address, "GET", "diagnostics").await;
@@ -208,7 +210,9 @@ async fn lose_primary(cut: Stop, order: RecoveryOrder) {
     }
     header.number.generation += 1;
     let intent = if let Some(redirect) = interrupted_redirect {
-        redirect.rebind(&mut primary, &mut secondary, &header).await
+        redirect
+            .rebind(&mut primary, &mut secondary, &header, commit)
+            .await
     } else {
         restore_pair(&mut primary, &mut secondary, id, &header, commit, elect).await
     };

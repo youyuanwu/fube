@@ -24,7 +24,8 @@ impl Membership {
         // A failed S/P election retains the old Primary in PC. On the
         // next attempt its reopened StandBy can answer GetLSN, not vote in CC.
         let round = recovery_round(unit.previous, unit.current);
-        let retrying = round == 2
+        // Round 3 repeats the PC-only query after losing the round 2 candidate.
+        let retrying = matches!(round, 2 | 3)
             && local.state == StandBy
             && remote.up
             && remote.state == StandBy

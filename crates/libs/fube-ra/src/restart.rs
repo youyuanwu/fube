@@ -109,12 +109,21 @@ impl PersistedPeer {
     }
 
     pub fn redirected_secondary(&self, body: &AddInstance) -> bool {
+        body.replica.current_role == NativeReplicaRole::Secondary && self.copy_election_member(body)
+    }
+
+    pub fn copy_election_member(&self, body: &AddInstance) -> bool {
         let local = &body.replica;
         valid_persisted_replica(body, 2)
+            && membership::recovery_round(body.unit.previous, body.unit.current) == 2
             && local.up
             && local.state == NativeReplicaState::StandBy
             && local.previous_role == NativeReplicaRole::Secondary
-            && local.current_role == NativeReplicaRole::Secondary
+            && matches!(
+                (local.current_role, self.remote.current_role),
+                (NativeReplicaRole::Secondary, NativeReplicaRole::Primary)
+                    | (NativeReplicaRole::Primary, NativeReplicaRole::None)
+            )
             && local.version == body.service.version
             && !local.replication_endpoint.is_empty()
             && self.remote.state == NativeReplicaState::StandBy
@@ -362,12 +371,12 @@ impl RestartBinding {
             rejoin_promotion,
         } = observed;
         let interrupted = interrupted_secondary(ready);
-        let redirected = peer.redirected_secondary(ready);
+        let election = peer.copy_election_member(ready);
         if settings.max_entities != 1
             || ready.replica.node != self.local
             || !settings.persisted_pair
             || (rejoin_activation.is_some() && rejoin_promotion.is_some())
-            || !(ready_persisted_pair(ready) || interrupted || redirected)
+            || !(ready_persisted_pair(ready) || interrupted || election)
         {
             return Err(Failure::Unsupported("expected a stable persisted replica"));
         }
@@ -437,9 +446,9 @@ impl RestartBinding {
             store,
             discovery,
             id,
-            ready.replica.current_role == NativeReplicaRole::Primary,
+            !election && ready.replica.current_role == NativeReplicaRole::Primary,
         );
-        reopen.interrupted_rejoin = if redirected
+        reopen.interrupted_rejoin = if election
             || (reopen.former_primary && peer.remote.state == NativeReplicaState::InBuild)
         {
             Some(Box::new(ready.replica.clone()))

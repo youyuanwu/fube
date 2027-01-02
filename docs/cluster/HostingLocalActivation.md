@@ -478,6 +478,13 @@ Primary running. After both fresh uploads are acknowledged, call
 Node instance and the authenticated peer inventory. Only a new FM
 `DoReconfiguration` for the fresh pair starts the next election.
 
+For [R11r](RustRaPort.md#r11r-candidate-node-loss-before-getlsnreply-acceptance),
+capture `Node::pending_copy_election_report` while the PC-only `GetLSN`
+is outstanding. If the candidate dies with the reply withheld, use the
+same fencing and fresh uploads as R11q, but call `bind_persisted_copy_retry`
+on both Nodes. Retry the returning candidate under a new FM epoch. The
+survivor's earlier reply is not a `ChangeConfiguration` decision.
+
 ### Persisted pair host replacement
 
 After stable P/S admission, [R8g](RustRaPort.md#r8g-configured-pair-app-host-crashes)

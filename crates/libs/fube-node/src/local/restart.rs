@@ -48,7 +48,7 @@ impl PersistedNodeWatch {
                 inventory.peer.0.as_ref().is_some_and(|peer| {
                     ra::ready_persisted_pair(&inventory.ready)
                         || ra::interrupted_secondary(&inventory.ready)
-                        || peer.redirected_secondary(&inventory.ready)
+                        || peer.copy_election_member(&inventory.ready)
                 })
             }
             _ => false,
@@ -138,7 +138,7 @@ impl PersistedNodeWatch {
                 || self
                     .peer
                     .as_ref()
-                    .is_some_and(|p| p.redirected_secondary(&self.ready)))
+                    .is_some_and(|p| p.copy_election_member(&self.ready)))
                 && down.fm.generation == self.binding.fm.generation)
         {
             return Err(Error::Unsupported);
@@ -205,6 +205,7 @@ enum Observation {
     Ready,
     Reopening,
     Building,
+    PendingCopyElection,
     Redirect,
 }
 
@@ -259,6 +260,19 @@ impl Node {
         self.check_pair_owner()?;
         self.ra
             .bind_persisted_redirect(previous, source, inventory)?;
+        Ok(())
+    }
+
+    /// The candidate died before accepting the former Primary's GetLSNReply.
+    pub fn bind_persisted_copy_retry(
+        &mut self,
+        previous: &NodeInstance,
+        source: &NodeInstance,
+        inventory: &ra::LfumInventory,
+    ) -> Result<()> {
+        self.check_pair_owner()?;
+        self.ra
+            .bind_persisted_copy_retry(previous, source, inventory)?;
         Ok(())
     }
 
@@ -320,8 +334,19 @@ impl Node {
         self.report_persisted(Observation::Redirect)
     }
 
+    /// Pin the candidate while its PC-only GetLSNReply is still outstanding.
+    pub fn pending_copy_election_report(&self) -> Result<PersistedNodeReport> {
+        if !self.persisted_pair() {
+            return Err(Error::Unsupported);
+        }
+        self.report_persisted(Observation::PendingCopyElection)
+    }
+
     fn report_persisted(&self, observation: Observation) -> Result<PersistedNodeReport> {
-        let reopening = matches!(observation, Observation::Reopening | Observation::Redirect);
+        let reopening = matches!(
+            observation,
+            Observation::Reopening | Observation::Redirect | Observation::PendingCopyElection
+        );
         let selected = self.selected.as_ref().ok_or(Error::Unsupported)?;
         let snapshot = self.snapshot(selected.unit.id.guid.0);
         let state = snapshot.committed.ok_or(Error::Busy)?;
@@ -362,6 +387,7 @@ impl Node {
                     .then(|| match observation {
                         Observation::Reopening => state.interrupted_secondary_peer(),
                         Observation::Building => state.building_primary_peer(),
+                        Observation::PendingCopyElection => state.pending_copy_election_peer(),
                         Observation::Redirect => state.redirected_secondary_peer(),
                         Observation::Ready => state.persisted_pair_peer(),
                     })
