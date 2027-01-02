@@ -491,6 +491,14 @@ use the same watch and retry binding if the former Primary has committed
 not an acting Primary. Do not wait for or forward the old completion;
 the replacement's next query requests fresh status.
 
+For [R11t](RustRaPort.md#r11t-candidate-node-loss-before-getlsn-delivery),
+keep the original peer binding if `GetLSN` never reached the former
+Primary. Fence the candidate using its pending election watch. Pass the
+survivor's unchanged stable report and the replacement's E/E2 report to
+`bind_persisted_copy_retry` on opposite Nodes. Do not replay the missed
+query or rewrite either report. Only the next FM retry can advance the
+survivor's epoch.
+
 ### Persisted pair host replacement
 
 After stable P/S admission, [R8g](RustRaPort.md#r8g-configured-pair-app-host-crashes)

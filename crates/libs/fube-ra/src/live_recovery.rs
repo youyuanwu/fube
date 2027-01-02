@@ -86,18 +86,29 @@ impl PairBinding {
         generation: &GenerationNumber,
         retry: bool,
     ) -> bool {
-        let Some(round) = &state.pair_recovery else {
+        if self.candidate
+            || self.failed_election.is_none()
+            || !self.active(state, &self.generation)
+            || !self.generation.older_than(generation)
+        {
             return false;
-        };
-        let Round::Destination(answer, LiveHistory::Shared) = &round.work else {
-            return false;
-        };
-        !self.candidate
-            && self.failed_election.is_some()
-            && self.active(state, &self.generation)
-            && round.generation == self.generation
-            && self.generation.older_than(generation)
-            && (retry || answer.is_some())
+        }
+        match state.pair_recovery.as_deref() {
+            // Before GetLSN delivery only the original E1 binding can
+            // account for the survivor still reporting stable E.
+            None => {
+                retry
+                    && state.body.unit.previous == Epoch::default()
+                    && membership::recovery_unit(&state.body, false)
+                        .is_ok_and(|unit| Some(unit.current) == self.failed_election)
+            }
+            Some(round) => {
+                let Round::Destination(answer, LiveHistory::Shared) = &round.work else {
+                    return false;
+                };
+                round.generation == self.generation && (retry || answer.is_some())
+            }
+        }
     }
 
     fn active(&self, state: &EntityState, generation: &GenerationNumber) -> bool {
@@ -181,7 +192,7 @@ impl PairBinding {
             .failed_election
             .filter(|_| state.pair_recovery.is_none())
         {
-            // Only the acknowledged S/P inventory can bridge the election
+            // Only the acknowledged S/P inventory can bridge the elections
             // the old Primary missed. The incoming GetLSN must be the next one.
             body.unit.previous = body.unit.current;
             body.unit.current = failed;

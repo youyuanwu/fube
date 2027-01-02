@@ -391,7 +391,6 @@ impl Executor {
             || !inventory.any_replica_found
             || unit.local_deleted
             || unit.service != state.body.service
-            || unit.unit != state.body.unit
             || unit.intermediate != Epoch::default()
             || unit
                 .replicas
@@ -417,8 +416,8 @@ impl Executor {
         self.bind_copy_round(previous, source, inventory, false)
     }
 
-    /// The former Primary accepted GetLSN but the candidate never committed
-    /// a redirect. Only the restarted CC candidate can retry the election.
+    /// The candidate never committed a redirect. Only the restarted CC
+    /// candidate can retry, whether or not the former Primary saw GetLSN.
     pub fn bind_persisted_copy_retry(
         &self,
         previous: &NodeInstance,
@@ -446,8 +445,24 @@ impl Executor {
         let (state, member) = self.returning_pair(&view, inventory, unit)?;
         let local = &state.body.replica;
         let former = view.former_primary;
+        let (survivor_unit, election) = if former {
+            (&state.body.unit, &unit.unit)
+        } else {
+            (&unit.unit, &state.body.unit)
+        };
+        let missed = survivor_unit.previous == Epoch::default();
+        if missed {
+            let mut stable = election.clone();
+            stable.current = stable.previous;
+            stable.previous = Epoch::default();
+            if !retry || *survivor_unit != stable {
+                return Err(invalid());
+            }
+        } else if survivor_unit != election {
+            return Err(invalid());
+        }
         // LFUM is CC Primary first. Only B's unredirected report lists
-        // B S/P before A P/N; the surviving A still reports P/P and S/S.
+        // B S/P before A P/N. A lists itself first even if it missed GetLSN.
         let (p, s) = if former && retry {
             (second, first)
         } else {
@@ -456,7 +471,7 @@ impl Executor {
         let returning_role = if retry { Primary } else { Secondary };
         if view.stats.effects != 0
             || unit.report_from_primary
-            || membership::recovery_round(unit.unit.previous, unit.unit.current) != 2
+            || membership::recovery_round(election.previous, election.current) != 2
             || member.intermediate != Epoch::default()
         {
             return Err(invalid());
@@ -489,37 +504,48 @@ impl Executor {
                 observed,
             )
         };
-        // A recorded B as S/S InBuild regardless of B's selection decision.
-        let mut expected = observed.clone();
-        expected.current_role = Secondary;
-        expected.state = InBuild;
-        expected.replication_endpoint.clear();
+        // Until GetLSN arrives A still lists the original N/S InBuild
+        // lifetime, one replica instance behind the fenced S/P candidate.
+        let prior_matches = if missed {
+            live.previous_role == NativeReplicaRole::None
+                && old.previous_role == NativeReplicaRole::None
+                && old.current_role == Secondary
+                && old.state == InBuild
+                && old.node.instance < previous.instance
+                && membership::reopened_from(observed, old)
+        } else {
+            let mut expected = observed.clone();
+            expected.current_role = Secondary;
+            expected.state = InBuild;
+            expected.replication_endpoint.clear();
+            live.previous_role == Primary && expected == *old
+        };
         let mut stripped = live.clone();
         stripped.replication_endpoint.clear();
         if retry {
+            stripped.previous_role = Primary;
             stripped.current_role = NativeReplicaRole::None;
         }
         let peer = if former { returning } else { live };
         if peer.node != *source
-            || live.previous_role != Primary
             || live.current_role != Primary
             || live.state != StandByState
             || !live.up
             || live.replication_endpoint.is_empty()
             || stripped != *saved
-            || old.node != *previous
-            || expected != *old
+            || observed.node != *previous
+            || !prior_matches
             || returning.previous_role != Secondary
             || returning.current_role != returning_role
             || returning.node.instance <= previous.instance
-            || old.instance.checked_add(1) != Some(returning.instance)
-            || !valid_recovery_peer(old, returning)
+            || observed.instance.checked_add(1) != Some(returning.instance)
+            || !valid_recovery_peer(observed, returning)
         {
             return Err(invalid());
         }
         view.recovery_peer = Some(PairBinding {
             rejoin: false,
-            failed_election: retry.then_some(unit.unit.current),
+            failed_election: retry.then_some(election.current),
             local_instance: local.instance,
             peer: peer.clone(),
             generation: inventory.generation.clone(),
@@ -551,6 +577,7 @@ impl Executor {
         let primary = local.current_role == Primary;
         if view.former_primary
             || unit.report_from_primary == primary
+            || unit.unit != state.body.unit
             || unit.unit.previous != Epoch::default()
         {
             return Err(invalid());

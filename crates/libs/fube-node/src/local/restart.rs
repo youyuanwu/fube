@@ -263,8 +263,8 @@ impl Node {
         Ok(())
     }
 
-    /// The candidate died after the former Primary committed GetLSN, with
-    /// its status still pending or the reply not yet accepted.
+    /// The candidate died before accepting GetLSNReply. The former Primary
+    /// may still be at the original epoch if GetLSN never arrived.
     pub fn bind_persisted_copy_retry(
         &mut self,
         previous: &NodeInstance,
