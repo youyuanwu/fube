@@ -4,6 +4,10 @@ use fube_txn::storage::{
 };
 
 const PRIMARY: &str = "FUBE_PRIMARY_CHILD";
+const CONTROL: &str = "FUBE_REJOIN_CONTROL";
+
+#[path = "copy_loss.rs"]
+mod copy_loss;
 
 pub(super) fn dedicated(
     root: &Path,
@@ -110,14 +114,33 @@ async fn original_primary(root: PathBuf) {
         None,
     )
     .await;
-    admit(&mut node, None, &root, id, &header).await;
+    let control = std::env::var_os(CONTROL).map(PathBuf::from);
+    let shared = control.as_deref().unwrap_or(&root);
+    admit(&mut node, None, shared, id, &header).await;
     publish(
         &root,
         "primary",
         serde_json::to_vec(&node.persisted_node_report().unwrap()).unwrap(),
     );
-    drive_until(&mut node, |_| root.join("secondary-lfum").exists()).await;
+    drive_until(&mut node, |_| shared.join("secondary-lfum").exists()).await;
     let mut down = super::binding();
+    if control.is_some() {
+        down.fm.generation.generation += 1;
+        let cut = if shared.join("full-copy").exists() {
+            Stop::MidFullCopy
+        } else {
+            Stop::MidPartialCopy
+        };
+        interrupted::rejoin_source(&mut node, shared, &mut down, cut, None).await;
+        assert!(node.persisted_node_report().is_err());
+        publish(
+            &root,
+            "building-primary",
+            serde_json::to_vec(&node.building_primary_report().unwrap()).unwrap(),
+        );
+        tokio::time::sleep(WAIT).await;
+        panic!("Primary was not terminated during Build");
+    }
     down.fm.generation.generation += 2;
     let cut = if root.join("withhold-activate").exists() {
         Stop::Copy
@@ -397,14 +420,7 @@ enum Loss {
     BeforeActivate,
 }
 
-async fn run_failover(loss: Loss) {
-    let divergent = loss == Loss::Divergent;
-    let callback_pending = matches!(loss, Loss::PendingActivation | Loss::ActivationBeforeIntent);
-    let in_build =
-        matches!(loss, Loss::WithheldActivateReply | Loss::BeforeActivate) || callback_pending;
-    let first = Fixture::new(2);
-    let second = Fixture::new(2);
-    let root = &first.0;
+fn launch_primary(root: &Path, control: Option<&Path>) -> OwnedApp {
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     command
         .args([
@@ -413,9 +429,23 @@ async fn run_failover(loss: Loss) {
             "--nocapture",
         ])
         .env(PRIMARY, root);
+    if let Some(control) = control {
+        command.env(CONTROL, control);
+    }
     let mut child = None;
     OwnedApp::start(&mut child, command).unwrap();
-    let mut child = child.unwrap();
+    child.unwrap()
+}
+
+async fn run_failover(loss: Loss) {
+    let divergent = loss == Loss::Divergent;
+    let callback_pending = matches!(loss, Loss::PendingActivation | Loss::ActivationBeforeIntent);
+    let in_build =
+        matches!(loss, Loss::WithheldActivateReply | Loss::BeforeActivate) || callback_pending;
+    let first = Fixture::new(2);
+    let second = Fixture::new(2);
+    let root = &first.0;
+    let mut child = launch_primary(root, None);
     let (mut survivor, mut survivor_store) = secondary(&second.0, root, Some(&mut child)).await;
     let until = Instant::now() + WAIT;
     while !root.join("primary").exists() {

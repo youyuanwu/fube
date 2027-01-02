@@ -184,6 +184,13 @@ pub struct PersistedStartup {
     activation: Activation,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Observation {
+    Ready,
+    Reopening,
+    Building,
+}
+
 impl Node {
     /// Retire the exact dead peer. The surviving FM still has to supply
     /// DoReconfiguration; this call grants neither a role nor a vote.
@@ -246,7 +253,7 @@ impl Node {
     }
 
     pub fn persisted_node_report(&self) -> Result<PersistedNodeReport> {
-        self.report_persisted(false)
+        self.report_persisted(Observation::Ready)
     }
 
     /// Observe an already launched replacement before Existing Open or
@@ -255,7 +262,7 @@ impl Node {
         if self.persisted_pair() {
             return Err(Error::Unsupported);
         }
-        self.report_persisted(true)
+        self.report_persisted(Observation::Reopening)
     }
 
     /// Pin an opened S/I owner before dispatching Activate. Only a tracked
@@ -264,10 +271,19 @@ impl Node {
         if !self.persisted_pair() {
             return Err(Error::Unsupported);
         }
-        self.report_persisted(true)
+        self.report_persisted(Observation::Reopening)
     }
 
-    fn report_persisted(&self, reopening: bool) -> Result<PersistedNodeReport> {
+    /// Observe the exact configured peer during Build, without inferring copy success.
+    pub fn building_primary_report(&self) -> Result<PersistedNodeReport> {
+        if !self.persisted_pair() {
+            return Err(Error::Unsupported);
+        }
+        self.report_persisted(Observation::Building)
+    }
+
+    fn report_persisted(&self, observation: Observation) -> Result<PersistedNodeReport> {
+        let reopening = observation == Observation::Reopening;
         let selected = self.selected.as_ref().ok_or(Error::Unsupported)?;
         let snapshot = self.snapshot(selected.unit.id.guid.0);
         let state = snapshot.committed.ok_or(Error::Busy)?;
@@ -305,12 +321,10 @@ impl Node {
             generation: self.generation_state().receive,
             peer: Trailing(
                 self.persisted_pair()
-                    .then(|| {
-                        if reopening {
-                            state.interrupted_secondary_peer()
-                        } else {
-                            state.persisted_pair_peer()
-                        }
+                    .then(|| match observation {
+                        Observation::Reopening => state.interrupted_secondary_peer(),
+                        Observation::Building => state.building_primary_peer(),
+                        Observation::Ready => state.persisted_pair_peer(),
                     })
                     .transpose()?,
             ),

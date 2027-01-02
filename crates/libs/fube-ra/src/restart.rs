@@ -111,6 +111,30 @@ impl EntityState {
         })
     }
 
+    pub fn building_primary_peer(&self) -> Result<PersistedPeer> {
+        if !self.rejoining_secondary()
+            || self.pair_recovery_stage() != Some(PairRecoveryStage::Build)
+            || self.phase != Phase::Ready
+            || !ready_persisted_pair(&self.body)
+            || self.body.replica.current_role != NativeReplicaRole::Primary
+        {
+            return Err(Failure::Admission(
+                "expected a Primary building a returning Secondary",
+            ));
+        }
+        let member = live_membership(self)?;
+        member.validate(&self.body)?;
+        if member.remote.state != NativeReplicaState::InBuild
+            || member.remote.replication_endpoint.is_empty()
+        {
+            return Err(Failure::Admission("expected an opened InBuild peer"));
+        }
+        Ok(PersistedPeer {
+            remote: member.remote,
+            history: member.history,
+        })
+    }
+
     pub fn persisted_secondary_peer(&self) -> Result<PersistedPeer> {
         if !ready_persisted_secondary(&self.body) {
             return Err(Failure::Admission("expected stable persisted Secondary"));
@@ -378,7 +402,12 @@ impl RestartBinding {
             id,
             ready.replica.current_role == NativeReplicaRole::Primary,
         );
-        reopen.interrupted_secondary = prior;
+        reopen.interrupted_rejoin =
+            if reopen.former_primary && peer.remote.state == NativeReplicaState::InBuild {
+                Some(Box::new(ready.replica.clone()))
+            } else {
+                prior
+            };
         Ok((store, reopen))
     }
 
@@ -480,7 +509,7 @@ impl PersistedReopen {
                 store,
                 id,
                 former_primary,
-                interrupted_secondary: None,
+                interrupted_rejoin: None,
             },
         )
     }
@@ -552,7 +581,7 @@ impl PersistedReopen {
         )
         .await?;
         let (store, mut reopen) = Self::new(self.store, discovery, self.id, self.former_primary);
-        reopen.interrupted_secondary = self.interrupted_secondary;
+        reopen.interrupted_rejoin = self.interrupted_rejoin;
         Ok((store, reopen))
     }
 
@@ -627,7 +656,7 @@ impl PersistedReopen {
         }
         let mut view = lock(&executor.shared.view);
         view.former_primary = self.former_primary;
-        view.interrupted_secondary = self.interrupted_secondary;
+        view.interrupted_rejoin = self.interrupted_rejoin;
         view.entities.insert(
             self.id,
             Snapshot {

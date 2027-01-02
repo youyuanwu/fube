@@ -1872,7 +1872,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R9. [Logical FM transport](ExternalRaDispatch.md#r9-logical-fm-transport) | [R9a-b](ExternalRaDispatch.md#r9a-b-typed-operations-on-configured-links) complete the configured FM, bootstrap and peer contract and native fixture checks. [R9c-d](ExternalRaDispatch.md#r9c-d-independent-progress-and-route-authority) cover bounded receipt scheduling and opt-in ordinary FM route recovery. | [R9e](ExternalRaDispatch.md#r9e-completed-copy-with-an-unsent-result) and [R9f-g](ExternalRaDispatch.md#r9f-g-later-recovery-cases) complete the live volatile scope: exact replacement build and late End replay, coordinated transfer and 3/2 failover with peer links intact. No implicit resend, FM discovery or Node restart. |
 | R10. [Replay after peer exit](#r10-replay-after-peer-exit) | R10a-c implement fenced replay, peer replacement and attach-before-start for the logical profile. | [R10d](ExternalRaDispatch.md#r10d-qualify-physical-loss) covers abrupt Primary or Secondary Node process loss, two embedded logical survivors, fresh Idle rebuild, admission and transfer to the replacement. |
 | R11. Persisted Node restart | [R11a-b](#r11a-b-persisted-singleton-node-loss) recover a stable 1/1 Primary. [R11c](#r11c-persisted-secondary-node-loss) rejoins a configured 2/1 Secondary. [R11d](#r11d-persisted-primary-node-loss) promotes the surviving Secondary and rebuilds the former Primary. | [R11e](#r11e-interrupted-persisted-startup) covers abandoned startup and a second singleton process loss. The supervisor and FM must survive. |
-| R11. Interrupted rejoin | [R11f](#r11f-interrupted-secondary-rejoin) covers copy and pre-Activate loss. [R11g](#r11g-secondary-loss-during-rejoin-activation), [R11h](#r11h-secondary-loss-before-activatereply-acceptance) and [R11i](#r11i-secondary-loss-during-primary-refresh) cover Secondary loss during role change, with a withheld reply and during Primary refresh. | Primary loss during [refresh](#r11j-primary-loss-during-rejoin-refresh), [with a withheld reply](#r11k-primary-loss-before-activatereply-acceptance), [during the Secondary callback](#r11l-primary-loss-during-secondary-activation) or [before Activate delivery](#r11m-primary-loss-before-activate-delivery). |
+| R11. Interrupted rejoin | [R11f](#r11f-interrupted-secondary-rejoin) covers copy and pre-Activate loss. [R11g](#r11g-secondary-loss-during-rejoin-activation), [R11h](#r11h-secondary-loss-before-activatereply-acceptance) and [R11i](#r11i-secondary-loss-during-primary-refresh) cover Secondary loss during role change, with a withheld reply and during Primary refresh. | Primary loss during [refresh](#r11j-primary-loss-during-rejoin-refresh), [with a withheld reply](#r11k-primary-loss-before-activatereply-acceptance), [during the Secondary callback](#r11l-primary-loss-during-secondary-activation), [before Activate delivery](#r11m-primary-loss-before-activate-delivery) or [during copy](#r11n-primary-loss-during-unfinished-rejoin-copy). |
 | R12. [Failed repair Idle retirement](#r12-failed-repair-idle-retirement) | A fresh FM Add replaces a removed repair Idle on the same Node ID in volatile 3/2. | [Both Primary histories](ExternalRaDispatch.md#r12-failed-repair-idle-retirement) retain the two voters and their epoch until separate admission. |
 | R13. [FM takeover during repair Idle retirement](#r13-fm-takeover-during-repair-idle-retirement) | Recover the original removal after cancellation, during RAP removal or with an unsent success. | [Logical takeover](ExternalRaDispatch.md#r13-fm-takeover-during-repair-idle-retirement) requires the exact fenced Idle and two live voters. |
 | R14. [Repeated repair Idle failure](ExternalRaDispatch.md#r14-repeated-repair-idle-failure) | Two replacements exit before admission at the same epoch, each with FM takeover. | [Executor coverage](../../crates/libs/fube-ra/tests/entity/repair_idle.rs) rejects the previous Idle's FM retry and late RAP success while the next removal is pending. |
@@ -4012,7 +4012,34 @@ under the higher-epoch S/P InBuild command. Keep InBuild through status
 and the catch-up request; only successful catch-up marks the Primary
 Ready (`FailoverUnit.cpp:755-764`). Require End before serving. A late
 Activate cannot revive the old route. Restore the former Primary as in
-R11k. Primary loss during copy remains separate.
+R11k.
+
+#### R11n. Primary loss during unfinished rejoin copy
+
+Hold Partial or Full copy Apply as in R11f and fence the Primary during
+Build. Its InBuild description identifies the opened S/I destination,
+not a completed copy. Distinguish two FM orderings:
+
+* **Election first.** An explicit S/P InBuild reconfiguration can
+  request status. OpenSF `SecondaryReplicator.UpdateEpochAsyncOperation`
+  faults an unfinished copy; `ReplicatorGetStatusMessageHandler` ignores
+  failed progress. Do not start catch-up, publish an endpoint or count
+  the interrupted prefix as a vote.
+* **Both owners fenced before election.** Reopen both stores Existing
+  as StandBy, retaining the Primary's InBuild and the Secondary's Ready
+  descriptions of one another. Require reciprocal, acknowledged fresh
+  inventories for the exact next instances and the original CC. Use the
+  ordinary paired status and GetLSN election, then copy from the complete
+  log, activate and finish End. Never roll back an issued failover epoch
+  to enter this path.
+
+The [process cases](../../crates/samples/rust-txn-app/tests/persisted_singleton/copy_loss.rs)
+exercise both orderings for both copy modes. A transient fault can start
+Restart before the status error arrives. On the joint restart path,
+verify Partial replays the held commit and Full discards the unpublished
+copy log. Check every restored dictionary version, the new `CopyFinished`
+boundary and a replicated write. Recovery after an already issued
+election faults the copy is a separate case.
 
 #### R12. Failed repair Idle retirement
 

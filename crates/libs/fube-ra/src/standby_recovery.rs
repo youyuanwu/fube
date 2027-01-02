@@ -23,8 +23,6 @@ fn recovered_member(view: &View) -> Result<&EntityState> {
     if !view.accepting
         || !view.node.activation.activated
         || !view.activation_seeded
-        || view.former_primary
-        || view.interrupted_secondary.is_some()
         || !view.peers.is_empty()
         || view.stats.outstanding != 0
         || view.entities.len() != 1
@@ -58,6 +56,71 @@ fn stable_member(saved: &Replica, peer: &Replica) -> bool {
         && saved.service_endpoint.is_empty()
         && saved.replication_endpoint.is_empty()
         && (saved.first_lsn, saved.last_lsn) == (-1, -1)
+}
+
+// Both owners were fenced in the unchanged CC. Only the old Primary
+// recorded its peer InBuild; neither StandBy can supply a saved vote.
+fn interrupted_copy_assignment(
+    view: &View,
+    state: &EntityState,
+    unit: &FailoverUnitInfo,
+    source: &NodeInstance,
+) -> Option<(Replica, bool, LiveHistory)> {
+    let [p, s] = unit.replicas.0.as_slice() else {
+        return None;
+    };
+    let candidate = view.former_primary;
+    let local = &state.body.replica;
+    let member = storage_load::live_membership(state).ok()?;
+    member.validate(&state.body).ok()?;
+    let (peer, previous) = if candidate {
+        (&s.description, &p.description)
+    } else {
+        (&p.description, &s.description)
+    };
+    if view.lfum_sequence == 0
+        || view.stats.effects != 0
+        || view.generations.upload_pending
+        || view.generations.receive != view.generations.send
+        || unit.unit != state.body.unit
+        || unit.unit.previous != Epoch::default()
+        || unit.intermediate != Epoch::default()
+        || [p, s].iter().any(|r| {
+            r.intermediate_role != NativeReplicaRole::None
+                || r.description.previous_role != NativeReplicaRole::None
+        })
+        || p.description.current_role != Primary
+        || s.description.current_role != Secondary
+        || peer.node != *source
+    {
+        return None;
+    }
+    for (current, saved) in [(local, previous), (peer, &member.remote)] {
+        let expected = if current.current_role == Primary {
+            Ready
+        } else {
+            InBuild
+        };
+        if saved.state != expected
+            || current.current_role != saved.current_role
+            || !membership::reopened_from(current, saved)
+            || current.node.instance <= saved.node.instance
+            || current.replication_endpoint.is_empty()
+            || !current.service_endpoint.is_empty()
+            || (current.first_lsn, current.last_lsn) != (-1, -1)
+        {
+            return None;
+        }
+    }
+    let mut observed = view.interrupted_rejoin.as_deref()?.clone();
+    observed.first_lsn = -1;
+    observed.last_lsn = -1;
+    observed.service_endpoint.clear();
+    observed.replication_endpoint.clear();
+    if observed != *previous {
+        return None;
+    }
+    Some((peer.clone(), candidate, LiveHistory::Shared))
 }
 
 fn live_assignment(
@@ -180,9 +243,18 @@ impl Executor {
         {
             return Err(Failure::Admission("inconsistent persisted recovery pair"));
         }
-        let (peer, candidate, history) = live_assignment(state, unit, source).ok_or(
-            Failure::Admission("inconsistent persisted recovery reports"),
-        )?;
+        let (peer, candidate, history) =
+            if view.former_primary || view.interrupted_rejoin.is_some() {
+                if inventory.upload == 0 {
+                    return Err(Failure::Admission("missing interrupted copy inventory"));
+                }
+                interrupted_copy_assignment(&view, state, unit, source)
+            } else {
+                live_assignment(state, unit, source)
+            }
+            .ok_or(Failure::Admission(
+                "inconsistent persisted recovery reports",
+            ))?;
         view.recovery_peer = Some(PairBinding {
             rejoin: false,
             local_instance: local.instance,
@@ -282,7 +354,7 @@ impl Executor {
                 && binding.matches_prior_rejoin(state, old, &inventory.generation)
         } else if state.pair_recovery.is_some() {
             false
-        } else if let Some(observed) = &view.interrupted_secondary {
+        } else if let Some(observed) = &view.interrupted_rejoin {
             // Activate can commit locally before the Primary hears its reply.
             let mut prior = observed.as_ref().clone();
             if old.state == InBuild {

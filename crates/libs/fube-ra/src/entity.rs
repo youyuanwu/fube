@@ -374,7 +374,7 @@ pub struct PersistedReopen {
     store: store::Store,
     id: EntityId,
     former_primary: bool,
-    interrupted_secondary: Option<Box<Replica>>,
+    interrupted_rejoin: Option<Box<Replica>>,
 }
 
 /// Profiles for the separate volatile handoff protocol.
@@ -1209,7 +1209,7 @@ struct View {
     persisted_failover: Option<persisted_failover::Loss>,
     persisted_return: Option<persisted_failover::Return>,
     former_primary: bool,
-    interrupted_secondary: Option<Box<Replica>>,
+    interrupted_rejoin: Option<Box<Replica>>,
     generations: GenerationState,
     fmm_generations: GenerationState,
     generations_touched: bool,

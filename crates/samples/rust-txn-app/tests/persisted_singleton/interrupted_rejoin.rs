@@ -248,12 +248,17 @@ async fn receive_inventory(
 
 async fn replacement(root: &Path) {
     let mut original = launch(root, false);
+    let (mut node, _store) = reopen_destination(root, &mut original).await;
+    drive_until(&mut node, |_| false).await;
+}
+
+pub(super) async fn reopen_destination(root: &Path, original: &mut OwnedApp) -> (Node, Store) {
     let (report, _): (_, String) = serde_json::from_slice(&read(root, "host").await).unwrap();
     let mut watch =
         PersistedNodeWatch::observe(options(root), original.status(), binding(), report).unwrap();
     let id = watch.ready().unit.id.guid.0;
     let commit = serde_json::from_slice(&read(root, "commit").await).unwrap();
-    let (mut startup, _store) = fenced(root, &mut original, &mut watch, &binding()).await;
+    let (mut startup, store) = fenced(root, original, &mut watch, &binding()).await;
     let suffix = root.join("suffix");
     let stream = sole_stream(root);
     if suffix.exists() {
@@ -291,7 +296,7 @@ async fn replacement(root: &Path) {
     assert!(node.interrupted_secondary_report().is_err());
     header.number.generation += 1;
     rejoin_destination(&mut node, root, id, &header).await;
-    drive_until(&mut node, |_| false).await;
+    (node, store)
 }
 
 pub(super) async fn rejoin_destination(
@@ -331,6 +336,7 @@ pub(super) async fn rejoin_destination(
                         .find_map(|line| line.strip_prefix("LOCAL_TXN_APPLY_HELD "))
                         .unwrap();
                     publish(root, "held", held.as_bytes().to_vec());
+                    return;
                 }
                 drive_until(node, |_| {
                     root.join("reactivate").exists() || root.join("undelivered-activate").exists()

@@ -440,6 +440,16 @@ S/P InBuild failover command directly. Do not deliver the old Activate
 or synthesize a Secondary role change. Expect InBuild through status
 and catch-up, then Ready at End.
 
+For [R11n](RustRaPort.md#r11n-primary-loss-during-unfinished-rejoin-copy),
+capture `Node::building_primary_report` during the same-CC Build. It
+identifies the opened peer, not copy completion. A failed status or
+transient restart after an FM election cannot authorize catch-up.
+If both processes are fenced **before** that election, reopen the
+Primary with this watch and the Secondary with its opened Idle watch.
+After both StandBy uploads are acknowledged, use `bind_persisted_recovery_peer`
+on each side and the paired FM recovery below. Neither stored role
+authorizes a singleton promotion or a live peer route.
+
 ### Persisted pair host replacement
 
 After stable P/S admission, [R8g](RustRaPort.md#r8g-configured-pair-app-host-crashes)
