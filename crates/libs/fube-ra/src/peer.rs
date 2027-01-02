@@ -526,6 +526,16 @@ pub(super) fn selected_peer<'a>(
 }
 
 impl EntityState {
+    pub(super) fn quorum_repair_base(&self) -> Option<&Configuration> {
+        let swap = self.swap.as_ref()?;
+        (self.body.service.persisted
+            && self.body.unit.target == 3
+            && completed_primary_failover(self)
+            && swap.body.unit == self.body.unit
+            && swap.body.replicas.0.len() == 2)
+            .then_some(&swap.body)
+    }
+
     pub fn persisted_build_primary(&self) -> bool {
         self.body.service.persisted
             && self.phase == Phase::Ready
@@ -534,17 +544,18 @@ impl EntityState {
             && self.body.replica.state == NativeReplicaState::Ready
             && self.runtime.is_some()
             && self.usage.is_some()
-            && self.peer_creation.is_none()
+            && (self.peer_creation.is_none() || self.quorum_repair_base().is_some())
             && match (self.body.unit.target, self.body.unit.minimum) {
                 (2, 1) => self.reconfiguration.as_ref().is_some_and(|c| {
                     c.stage == ConfigurationStage::Complete
                         && (c.request.replicas.0.len() == 1 || self.persisted_failover_complete())
                 }),
                 (3, 2) => {
-                    self.reconfiguration.is_none()
-                        && self.body.unit.previous == Epoch::default()
-                        && self.persisted_membership().is_none()
-                        && self.primary_deactivation == Some((self.body.unit.current, 0))
+                    self.quorum_repair_base().is_some()
+                        || (self.reconfiguration.is_none()
+                            && self.body.unit.previous == Epoch::default()
+                            && self.persisted_membership().is_none()
+                            && self.primary_deactivation == Some((self.body.unit.current, 0)))
                 }
                 _ => false,
             }
@@ -1087,7 +1098,7 @@ pub(super) fn add_from_fm(
                     .as_ref()
                     .is_some_and(|b| b.result == Some(ALREADY_EXISTS))
             {
-                // The RAP refresh echoes only the Primary. Keep one owner
+                // The RAP refresh echoes only the voters. Keep one owner
                 // until it completes, even with two outstanding Idle builds.
                 if current.remote_idles.iter().any(|r| {
                     r.target != remote.target && r.build.as_ref().is_some_and(|b| b.refresh_pending)
@@ -1102,12 +1113,15 @@ pub(super) fn add_from_fm(
                     .as_mut()
                     .unwrap()
                     .refresh_pending = true;
-                let mut configuration = Configuration {
-                    unit: current.body.unit.clone(),
-                    service: current.body.service.clone(),
-                    ..Default::default()
-                };
-                configuration.replicas.0.push(current.body.replica.clone());
+                let configuration =
+                    current
+                        .quorum_repair_base()
+                        .cloned()
+                        .unwrap_or_else(|| Configuration {
+                            unit: current.body.unit.clone(),
+                            service: current.body.service.clone(),
+                            replicas: fubst::serde::ObjectArray(vec![current.body.replica.clone()]),
+                        });
                 let effect = Effect::UpdateConfiguration {
                     body: Box::new(configuration),
                     local: Box::new(current.body.replica.clone()),
@@ -1152,7 +1166,12 @@ pub(super) fn refresh_build(work: &Submission, current: &EntityState) -> Result<
     if !reply.flags.is_empty()
         || reply.unit != current.body.unit
         || reply.local != current.body.replica
-        || reply.replicas.0.as_slice() != std::slice::from_ref(&current.body.replica)
+        || reply.replicas.0.as_slice()
+            != current
+                .quorum_repair_base()
+                .map_or(std::slice::from_ref(&current.body.replica), |c| {
+                    c.replicas.0.as_slice()
+                })
     {
         return Ok(Transition::ignored(Disposition::IgnoredStale));
     }

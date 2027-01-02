@@ -1893,7 +1893,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R25. [FM-owned repair retirement](ExternalRaDispatch.md#r25-fm-owned-repair-retirement) | Use the FM's pending Dropped/down request across all volatile 3/2 retirement cases. | A fresh FM command retries unfinished RAP work. No host-local retry is needed. |
 | R26. [Idempotent Idle removal](#r26-idempotent-idle-removal) | Echo the incoming descriptor when the Idle is absent, including after successful RAP removal. | Validate the original RAP result and each retry echo by operation, not by equality of successive replies. |
 | R27. [Redirect before dispatch](#r27-redirect-before-dispatch) | R27a aligns volatile failover with SF. R27b allows logical handover after a drained recommendation. | R27c covers both survivor orders and real unequal progress across FM route loss. Kuberic owns the accepted decision. |
-| R28. [Persisted three-replica recovery](#r28-persisted-three-replica-recovery) | R28a covers stable inventory, R28b admission and writes, R28c the first Primary app-host loss. | Rejoin, repeated loss and recovery without the original Primary Node remain planned. |
+| R28. [Persisted three-replica recovery](#r28-persisted-three-replica-recovery) | R28a covers stable inventory, R28b admission and writes, R28c the first Primary app-host loss, R28d return by partial or full copy. | Repeated loss and recovery without the original Primary Node remain planned. |
 
 For each increment, port native state-machine cases with the same starting
 state, inputs, timers, committed state and outgoing actions. Use a scripted
@@ -4502,9 +4502,22 @@ cannot authorize this transition.
    [live case](../../crates/samples/rust-txn-app/tests/persisted_singleton/quorum.rs)
    kills A's application process, retains A's Node for retirement evidence,
    reads the prior committed version at B and observes C apply a new write.
-4. **R28d: return (planned).** Reopen A as StandBy. Only explicit FM intent
-   may rejoin it by partial or full copy. Require activation before counting
-   A as a Ready voter; do not reuse its old endpoint or progress.
+4. **R28d: former Primary return.** Reopen A's exact retired format-7
+   record as StandBy under a new Node and replica instance. Before
+   [binding the three owners](../../crates/libs/fube-ra/src/quorum_return.rs),
+   acknowledge their LFUM uploads in a common newer generation. Compare
+   A's old P/S/S with the fenced predecessor and B/C's completed P/S,
+   including the live endpoints and the agreed catch-up history. No
+   upload, ACK or binding starts copy. Explicit `AddReplica` builds A
+   as Idle; even a successful copy leaves B and C as the only voters.
+   A separate `DoReconfiguration` at CC + 1 retains P/P and S/S and
+   adds I/S. Use the committed vector for catch-up and Deactivate, not
+   FM placeholders. The Primary epoch did not change, so preserve the
+   election's deactivation history. Wait for C's Deactivate reply, both
+   activation commits and End (`ra/FailoverUnit.cpp:781-818,2596-2647,3092-3123`).
+   The [process cases](HostingLocalActivation.md#persisted-quorum-admission)
+   distinguish suffix replay from checkpoint replacement and require A's
+   vote on the next write. This does not resume interrupted format-8 work.
 5. **R28e: qualification (planned).** With only one survivor, prove no
    ordinary promotion or successful write. Repeat loss after restoring
    three members and verify acknowledged data against the latest CC.

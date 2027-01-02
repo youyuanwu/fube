@@ -216,7 +216,7 @@ impl LfumSnapshot {
     }
 }
 
-fn configuration(state: Option<&EntityState>) -> Option<FailoverUnitInfo> {
+pub(super) fn configuration(state: Option<&EntityState>) -> Option<FailoverUnitInfo> {
     let state = state.filter(|state| !state.local_deleted)?;
     let dropped =
         state.phase == Phase::Closed || state.body.replica.state == NativeReplicaState::Dropped;

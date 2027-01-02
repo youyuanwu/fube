@@ -2551,13 +2551,18 @@ fn transition(
         if matches!(
             work.kind,
             Kind::Activate { .. } | Kind::ActivateReply { .. }
-        ) || (current.persisted_membership().is_some()
+        ) || (config.persisted_quorum
             && matches!(
                 work.kind,
-                Kind::CompleteConfiguration(_) | Kind::RetryConfiguration
+                Kind::Deactivate { .. } | Kind::DeactivateReply { .. }
             ))
+            || (current.persisted_membership().is_some()
+                && matches!(
+                    work.kind,
+                    Kind::CompleteConfiguration(_) | Kind::RetryConfiguration
+                ))
         {
-            return reconfiguration::transition(work, state, admission, peers, peer);
+            return reconfiguration::transition(work, state, admission, view, peer);
         }
         if matches!(work.kind, Kind::CompleteStatus) {
             return Ok(Transition::ignored(Disposition::IgnoredStale));
@@ -2596,7 +2601,7 @@ fn transition(
         | Kind::ActivateReply { .. }
         | Kind::CompleteConfiguration(_)
         | Kind::RetryConfiguration => {
-            reconfiguration::transition(work, state, admission, peers, peer)
+            reconfiguration::transition(work, state, admission, view, peer)
         }
         Kind::AddReplica { source, generation } => {
             peer::add_from_fm(work, state, source, generation, admission, peer)

@@ -687,7 +687,7 @@ pub(in crate::entity) fn admit_idles(
     local.unit = expected;
     local.replica.previous_role = Primary;
     for remote in idles {
-        remote.previous_role = Idle;
+        remote.previous_role = remote.current_role;
         remote.current_role = Secondary;
     }
     Ok(local)

@@ -379,6 +379,21 @@ C with the same retired Node and candidate. Compare both returned intents
 before explicit FM dispatch. A's original Node is needed as evidence;
 this is not independent Node process loss or interrupted-admission recovery.
 
+For [R28d](RustRaPort.md#r28-persisted-three-replica-recovery), use the
+retired A's `prepare_persisted_restart`, commit the new replica instance
+and open Existing. A still reports its previous Primary role but cannot
+serve. After all three LFUM uploads are acknowledged, call
+`Node::bind_persisted_quorum_return` with B, C and A and their respective
+inventories. It installs all three local bindings together and returns the
+only admissible `AddReplica`. Send that request and then explicitly admit
+the Ready Idle alongside both surviving voters. A retry refresh must keep
+both voters, not reduce the configuration to B.
+
+The partial-copy case verifies the missed TStore version was replayed
+on A's original KTL stream. The full-copy case advances B through two
+checkpoints while A is offline and verifies rebuilt rows and a replacement
+stream. Both pause C and require B and A to commit a new write together.
+
 ### Persisted Secondary Node loss
 
 For [R11c](RustRaPort.md#r11c-persisted-secondary-node-loss), use

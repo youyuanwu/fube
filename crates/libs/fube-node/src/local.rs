@@ -1122,6 +1122,30 @@ impl Node {
             .bind_persisted_quorum_loss(&old, candidate, &self.fm_session())?)
     }
 
+    /// Check all three acknowledged local inventories before installing any route.
+    pub fn bind_persisted_quorum_return(
+        primary: (&mut Self, &ra::LfumInventory),
+        secondary: (&mut Self, &ra::LfumInventory),
+        former: (&mut Self, &ra::LfumInventory),
+    ) -> Result<AddReplica> {
+        for node in [&mut *primary.0, &mut *secondary.0, &mut *former.0] {
+            if node.activation.profile() != h::local::Profile::PersistedStatefulQuorum
+                || node.failure_fenced
+                || !node.live.load(Ordering::SeqCst)
+                || !node.execution_quiescent()
+                || node.last_error.is_some()
+                || !node.activation.poll_registration()?
+            {
+                return Err(Error::Busy);
+            }
+        }
+        Ok(ra::Executor::bind_persisted_quorum_return(
+            (&primary.0.ra, primary.1),
+            (&secondary.0.ra, secondary.1),
+            (&former.0.ra, former.1),
+        )?)
+    }
+
     fn admit_quorum_peer(
         &self,
         unit: &FailoverUnit,
@@ -1137,6 +1161,21 @@ impl Node {
             return Err(Error::Unsupported);
         }
         Ok(())
+    }
+
+    fn admit_quorum_deactivation(
+        &self,
+        unit: &FailoverUnit,
+        source: &NodeInstance,
+        generation: &GenerationHeader,
+    ) -> Result<()> {
+        if self.live.load(Ordering::SeqCst)
+            && !self.failure_fenced
+            && self.ra.quorum_return_peer(source, generation)
+        {
+            return Ok(());
+        }
+        self.admit_quorum_peer(unit, source, generation)
     }
 
     pub fn replace_peer_after_fencing(
@@ -2157,7 +2196,7 @@ impl Node {
     ) -> Result<u64> {
         if self.activation.profile() == h::local::Profile::PersistedStatefulQuorum {
             self.admit_configuration(&body.configuration)?;
-            self.admit_quorum_peer(&body.configuration.unit, source, generation)?;
+            self.admit_quorum_deactivation(&body.configuration.unit, source, generation)?;
             if body.force {
                 return Err(Error::Unsupported);
             }
@@ -2227,7 +2266,7 @@ impl Node {
         generation: &GenerationHeader,
     ) -> Result<u64> {
         if self.activation.profile() == h::local::Profile::PersistedStatefulQuorum {
-            self.admit_quorum_peer(&body.unit, source, generation)?;
+            self.admit_quorum_deactivation(&body.unit, source, generation)?;
         } else if self.activation.is_persisted_successor() {
             let state = self.recovery_peer_state(&body.unit.id, source, generation)?;
             if !state.owns_pair_progress(&generation.number) {

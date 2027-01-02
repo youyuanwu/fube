@@ -107,7 +107,7 @@ impl Incoming {
                     }
                     Kind::Configuration if profile.persisted() => {
                         let valid_size = match (profile, body.remote.0.len()) {
-                            (Profile::PersistedStatefulQuorum, 1) => body.flags.is_empty(),
+                            (Profile::PersistedStatefulQuorum, 1 | 2) => body.flags.is_empty(),
                             (Profile::PersistedStatefulQuorum, 3)
                             | (Profile::PersistedStatefulPair, 2)
                             | (_, 1) => true,
@@ -266,6 +266,7 @@ mod tests {
         };
         assert!(decode(1, NativeProxyFlags::NONE).is_ok());
         assert!(decode(1, NativeProxyFlags::CATCH_UP).is_err());
+        assert!(decode(2, NativeProxyFlags::NONE).is_ok());
         assert!(decode(2, NativeProxyFlags::END_RECONFIGURATION).is_err());
         assert!(decode(3, NativeProxyFlags::CATCH_UP).is_ok());
     }

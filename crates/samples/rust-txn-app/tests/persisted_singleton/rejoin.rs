@@ -22,7 +22,7 @@ fn log_catalog(root: &Path, id: ra::EntityId, replica: i64) -> (fube_log::Overla
     (log, format!("Log_{partition}_{replica}"))
 }
 
-fn current_log(root: &Path, id: ra::EntityId, replica: i64) -> Uuid {
+pub(crate) fn current_log(root: &Path, id: ra::EntityId, replica: i64) -> Uuid {
     let (log, alias) = log_catalog(root, id, replica);
     log.resolve_alias(&alias).unwrap().unwrap()
 }

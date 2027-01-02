@@ -6,7 +6,7 @@ struct Member {
     ingress: Ingress,
     placement: Placement,
     store: Arc<Store>,
-    _fixture: Fixture,
+    fixture: Fixture,
 }
 
 impl Member {
@@ -61,7 +61,7 @@ impl Member {
             ingress,
             placement,
             store,
-            _fixture: fixture,
+            fixture,
         }
     }
 
@@ -299,8 +299,7 @@ async fn persisted_three_over_two_writes_with_one_secondary_offline() {
     members[1].stop(&partition).await;
 }
 
-#[tokio::test]
-async fn persisted_primary_loss_promotes_only_after_both_survivors_report_progress() {
+async fn promoted() -> (Vec<Member>, Member, PartitionId, GenerationHeader, i64, i64) {
     let (mut members, partition, header, _, first) = admitted().await;
     let mut old = members.remove(0);
     let candidate = members[0].placement.node.clone();
@@ -369,7 +368,246 @@ async fn persisted_primary_loss_promotes_only_after_both_survivors_report_progre
         .unwrap();
     assert!(second > first);
     wait_row(&members[1].diagnostics(), "8", second).await;
+    (members, old, partition, header, first, second)
+}
+
+#[tokio::test]
+async fn persisted_primary_loss_promotes_only_after_both_survivors_report_progress() {
+    let (mut members, _old, partition, ..) = promoted().await;
     for member in &mut members {
         member.stop(&partition).await;
     }
+}
+
+#[tokio::test]
+async fn former_primary_rejoins_persisted_quorum_by_partial_copy() {
+    return_primary(false).await;
+}
+
+#[tokio::test]
+async fn former_primary_rejoins_persisted_quorum_by_full_copy() {
+    return_primary(true).await;
+}
+
+async fn advance_copy_floor(primary: &Member, id: ra::EntityId, endpoint: &str) {
+    let registry = primary.fixture.0.join("data").join(format!(
+        "{}_{}/StateManager.cpt",
+        Uuid::from_bytes_le(id).simple(),
+        primary.placement.replica
+    ));
+    // Cross the default checkpoint threshold twice while A is offline.
+    for batch in [20..26, 26..32] {
+        let prior = fs::read(&registry).unwrap();
+        for key in batch {
+            request(endpoint, "POST", &format!("large/{key}")).await;
+        }
+        let until = Instant::now() + WAIT;
+        while !fs::read(&registry).is_ok_and(|bytes| bytes != prior) {
+            assert!(Instant::now() < until, "waiting for checkpoint publication");
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    }
+}
+
+async fn bind_return(
+    members: &mut [Member],
+    partition: &PartitionId,
+    header: &GenerationHeader,
+) -> AddReplica {
+    let id = partition.guid.0;
+    let mut inventories = vec![];
+    let placements: Vec<_> = members.iter().map(|m| m.placement.clone()).collect();
+    for (index, member) in members.iter_mut().enumerate() {
+        let mut peers = placements.clone();
+        let local = peers.remove(index);
+        member.ingress = Ingress::new(
+            ingress::Profile::Stateful {
+                target: 3,
+                minimum: 2,
+            },
+            index == 0,
+            partition.clone(),
+            member.node.fm_session().source,
+            local,
+            peers,
+        )
+        .unwrap();
+        inventories.push(crash::pair_inventory(&mut member.node, id, header).await);
+    }
+    let [p, s, a] = members else { unreachable!() };
+    let mut wrong = inventories[1].clone();
+    wrong.units.0[0].replicas.0[0]
+        .description
+        .replication_endpoint
+        .clear();
+    assert!(Node::bind_persisted_quorum_return(
+        (&mut p.node, &inventories[0]),
+        (&mut s.node, &wrong),
+        (&mut a.node, &inventories[2]),
+    )
+    .is_err());
+    let mut stale = inventories[2].clone();
+    stale.units.0[0].replicas.0[0].description.instance -= 1;
+    assert!(Node::bind_persisted_quorum_return(
+        (&mut p.node, &inventories[0]),
+        (&mut s.node, &inventories[1]),
+        (&mut a.node, &stale),
+    )
+    .is_err());
+    let add = Node::bind_persisted_quorum_return(
+        (&mut p.node, &inventories[0]),
+        (&mut s.node, &inventories[1]),
+        (&mut a.node, &inventories[2]),
+    )
+    .unwrap();
+    assert!(p
+        .node
+        .snapshot(id)
+        .committed
+        .unwrap()
+        .remote_idles
+        .is_empty());
+    let mut invalid = add.clone();
+    invalid.replica.instance -= 1;
+    let fm = p.node.fm_session().source;
+    assert!(p.node.add_replica_from_fm(invalid, &fm, header).is_err());
+    let (epoch, catchup_lsn) = p
+        .node
+        .snapshot(id)
+        .committed
+        .unwrap()
+        .primary_deactivation
+        .unwrap();
+    let changed = CreateReplica::new(
+        add.clone(),
+        ReplicaDeactivationInfo {
+            epoch,
+            catchup_lsn: catchup_lsn + 1,
+        },
+    );
+    assert!(a
+        .node
+        .create_replica_from_peer(changed, &p.placement.node, header)
+        .is_err());
+    add
+}
+
+async fn readmit(
+    members: &mut [Member],
+    header: &GenerationHeader,
+    add: AddReplica,
+    diagnostics: &str,
+) -> ConfigurationReply {
+    let id = add.unit.id.guid.0;
+    let p = &mut members[0];
+    let fm = p.node.fm_session().source;
+    let source = p.node.snapshot(id).committed.unwrap();
+    let frame = add_replica_message(&add, header).unwrap();
+    assert!(matches!(
+        p.ingress.fm(&mut p.node, &frame, false).unwrap(),
+        Admission::Submitted(None)
+    ));
+    let ra::Effect::AddReplicaReply(ready) = exchange(members, header).await else {
+        panic!("expected rebuilt Idle");
+    };
+    assert_eq!(ready.error, 0);
+    assert_eq!(ready.replica.state, NativeReplicaState::Ready);
+    assert_eq!(ready.replica.current_role, NativeReplicaRole::Idle);
+    assert_eq!(ready.replica.node, add.replica.node);
+    response(diagnostics, "POST", "large/9", 503).await;
+    let p = &mut members[0];
+    p.ingress.fm(&mut p.node, &frame, false).unwrap();
+    let ra::Effect::AddReplicaReply(replayed) = exchange(members, header).await else {
+        panic!("missing completed copy replay");
+    };
+    assert_eq!(replayed, ready);
+    let mut request_body = pair::admission_intent(&source.body, [ready]);
+    let mut retained = members[1]
+        .node
+        .snapshot(id)
+        .committed
+        .unwrap()
+        .body
+        .replica
+        .clone();
+    retained.previous_role = NativeReplicaRole::Secondary;
+    retained.first_lsn = -1;
+    retained.last_lsn = -1;
+    retained.replication_endpoint.clear();
+    request_body.configuration.replicas.0.insert(1, retained);
+    let mut changed = request_body.clone();
+    changed.configuration.replicas.0[1].previous_role = NativeReplicaRole::Idle;
+    let p = &mut members[0];
+    assert!(p.node.reconfigure_from_fm(changed, &fm, header).is_err());
+    let frame = do_reconfiguration_message(&request_body, header).unwrap();
+    assert!(matches!(
+        p.ingress.fm(&mut p.node, &frame, false).unwrap(),
+        Admission::Submitted(None)
+    ));
+    let ra::Effect::DoReconfigurationReply(reply) = exchange(members, header).await else {
+        panic!("expected restored membership");
+    };
+    assert_eq!(reply.error, 0);
+    assert_eq!(reply.replicas.0.len(), 3);
+    assert_eq!(reply.unit.current, request_body.configuration.unit.current);
+    assert_eq!(
+        members[0]
+            .node
+            .snapshot(id)
+            .committed
+            .unwrap()
+            .primary_deactivation,
+        source.primary_deactivation
+    );
+    reply
+}
+
+async fn return_primary(full: bool) {
+    let (mut members, mut old, partition, mut header, first, missed) = promoted().await;
+    let id = partition.guid.0;
+    let original_log = crash::rejoin::current_log(&old.fixture.0, id, old.placement.replica);
+    let source = members[0].node.snapshot(id).committed.unwrap();
+    let endpoint = &source.body.replica.service_endpoint;
+    if full {
+        advance_copy_floor(&members[0], id, endpoint).await;
+    }
+    let expected = request(endpoint, "GET", "service").await["provider"]["rows"].clone();
+    let (mut former, store) = crash::reopen_retired(&mut old.node, &old.fixture, id).await;
+    let diagnostics = crash::standby_key(&mut former, id, "7", first).await;
+    response(&diagnostics, "POST", "large/9", 503).await;
+    let reopened = former.snapshot(id).committed.unwrap();
+    old.placement.node = reopened.body.replica.node.clone();
+    old.placement.incarnation = reopened.body.replica.instance;
+    old.node = former;
+    old.store = Arc::new(store);
+    members.push(old);
+    header.number.generation = members[2].node.fm_session().generation.generation + 1;
+    let add = bind_return(&mut members, &partition, &header).await;
+    let reply = readmit(&mut members, &header, add, &diagnostics).await;
+    wait_row(&diagnostics, "8", missed).await;
+    let restored = request(&diagnostics, "GET", "diagnostics").await;
+    assert_eq!(restored["provider"]["rows"], expected);
+    if full {
+        assert_eq!(restored["provider"]["rebuilt"]["20"], expected["20"]);
+    } else {
+        assert_eq!(restored["provider"]["replayed"]["8"], missed);
+    }
+    let paused = PausedHost::pause(&members[1].node);
+    let live = request(endpoint, "POST", "large/9").await["commit"]
+        .as_i64()
+        .unwrap();
+    assert!(live > missed);
+    wait_row(&diagnostics, "9", live).await;
+    drop(paused);
+    wait_row(&members[1].diagnostics(), "9", live).await;
+    for member in &mut members {
+        let state = member.node.snapshot(id).committed.unwrap();
+        assert_eq!(
+            state.persisted_membership().unwrap().replicas,
+            reply.replicas
+        );
+        member.stop(&partition).await;
+    }
+    let log = crash::rejoin::current_log(&members[2].fixture.0, id, members[2].placement.replica);
+    assert_eq!(log != original_log, full);
 }

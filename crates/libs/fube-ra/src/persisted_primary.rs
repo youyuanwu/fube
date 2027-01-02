@@ -122,6 +122,17 @@ impl EntityState {
                     .map(|r| r.replica)
             })
             .collect::<Option<Vec<_>>>()?;
+        if let Some(base) = self.quorum_repair_base() {
+            if idles.len() != 1 {
+                return None;
+            }
+            let retained = base
+                .replicas
+                .0
+                .iter()
+                .find(|r| r.current_role == NativeReplicaRole::Secondary)?;
+            idles.insert(0, retained.clone());
+        }
         let local = replica_upload::admit_idles(&self.body, &mut idles, request).ok()?;
         Some((local, idles))
     }

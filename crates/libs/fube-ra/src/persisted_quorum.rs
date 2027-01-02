@@ -4,6 +4,9 @@ use persisted_failover::next_epoch;
 use NativeReplicaRole::{Primary, Secondary};
 use NativeReplicaState::Ready;
 
+#[path = "quorum_return.rs"]
+mod returning;
+
 pub(super) struct Loss {
     fm: FmSession,
     first: DoReconfiguration,
@@ -287,10 +290,12 @@ pub(super) fn transition(
     let stale = || Some(Ok(Transition::ignored(Disposition::IgnoredStale)));
     let Some(loss) = &view.quorum_loss else {
         return match work.kind {
-            Kind::GetLsn { .. }
-            | Kind::GetLsnReply { .. }
-            | Kind::Deactivate { .. }
-            | Kind::DeactivateReply { .. } => stale(),
+            Kind::GetLsn { .. } | Kind::GetLsnReply { .. } => stale(),
+            Kind::Deactivate { .. } | Kind::DeactivateReply { .. }
+                if view.persisted_return.is_none() =>
+            {
+                stale()
+            }
             _ => None,
         };
     };
