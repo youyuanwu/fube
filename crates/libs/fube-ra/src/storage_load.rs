@@ -12,7 +12,7 @@ enum Predecessor<'a> {
     CrashedPrimary(&'a AddInstance),
     Reserved(&'a Record, u64),
     InterruptedSecondary {
-        idle: &'a Record,
+        original: &'a Record,
         changed: Option<(&'a Record, NativeReplicaState)>,
         observed: &'a mut Replica,
     },
@@ -596,7 +596,7 @@ impl StandbyDiscovery {
                 Predecessor::Retired(row) => record == *row,
                 Predecessor::Reserved(row, instance) => previous == *instance && record == *row,
                 Predecessor::InterruptedSecondary {
-                    idle,
+                    original,
                     changed,
                     observed,
                 } => {
@@ -607,7 +607,7 @@ impl StandbyDiscovery {
                         observed.state = state;
                         true
                     } else {
-                        record == *idle
+                        record == *original
                     }
                 }
                 Predecessor::CrashedPrimary(ready) => previous == ready.replica.node.instance,

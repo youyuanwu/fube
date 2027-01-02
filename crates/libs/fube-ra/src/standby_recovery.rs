@@ -6,7 +6,16 @@ use NativeReplicaRole::{Idle, Primary, Secondary};
 use NativeReplicaState::{InBuild, Ready, StandBy as StandByState};
 use StandbyPrimaryAction as Work;
 
-fn valid_recovery_peer(saved: &Replica, peer: &Replica) -> bool {
+enum CopyRound<'a> {
+    Redirect,
+    Retry,
+    Issued(ObservedMember<'a>),
+}
+
+pub(in crate::entity::replica_upload::standby) fn valid_recovery_peer(
+    saved: &Replica,
+    peer: &Replica,
+) -> bool {
     peer.node.id == saved.node.id
         && peer.node.instance >= saved.node.instance
         && peer.id == saved.id
@@ -413,7 +422,7 @@ impl Executor {
         source: &NodeInstance,
         inventory: &LfumInventory,
     ) -> Result<()> {
-        self.bind_copy_round(previous, source, inventory, false)
+        self.bind_copy_round(previous, source, inventory, CopyRound::Redirect)
     }
 
     /// The candidate never committed a redirect. Only the restarted CC
@@ -424,7 +433,21 @@ impl Executor {
         source: &NodeInstance,
         inventory: &LfumInventory,
     ) -> Result<()> {
-        self.bind_copy_round(previous, source, inventory, true)
+        self.bind_copy_round(previous, source, inventory, CopyRound::Retry)
+    }
+
+    pub fn bind_persisted_issued_retry(
+        &self,
+        watch: ObservedMember<'_>,
+        source: &NodeInstance,
+        inventory: &LfumInventory,
+    ) -> Result<()> {
+        self.bind_copy_round(
+            &watch.local.replica.node,
+            source,
+            inventory,
+            CopyRound::Issued(watch),
+        )
     }
 
     fn bind_copy_round(
@@ -432,8 +455,9 @@ impl Executor {
         previous: &NodeInstance,
         source: &NodeInstance,
         inventory: &LfumInventory,
-        retry: bool,
+        round: CopyRound<'_>,
     ) -> Result<()> {
+        let retry = !matches!(round, CopyRound::Redirect);
         let mut view = lock(&self.shared.view);
         let invalid = || Failure::Admission("inconsistent persisted copy election");
         let [unit] = inventory.units.0.as_slice() else {
@@ -471,7 +495,6 @@ impl Executor {
         let returning_role = if retry { Primary } else { Secondary };
         if view.stats.effects != 0
             || unit.report_from_primary
-            || membership::recovery_round(election.previous, election.current) != 2
             || member.intermediate != Epoch::default()
         {
             return Err(invalid());
@@ -520,19 +543,42 @@ impl Executor {
             expected.replication_endpoint.clear();
             live.previous_role == Primary && expected == *old
         };
-        let mut stripped = live.clone();
-        stripped.replication_endpoint.clear();
-        if retry {
-            stripped.previous_role = Primary;
-            stripped.current_role = NativeReplicaRole::None;
-        }
+        let fence = if let CopyRound::Issued(watch) = round {
+            // B's E1 row still lists A's Down predecessor. Only the watch
+            // taken after binding knows which live A was in the E2 request.
+            let issued = watch.rejoin_promotion.ok_or_else(invalid)?;
+            if !missed
+                || watch.rejoin_activation.is_some()
+                || watch.local.unit != *election
+                || watch.local.service != unit.service
+                || watch.local.replica != *observed
+                || watch.peer.remote != *saved
+                || watch.peer.retry_peer.0.as_deref() != Some(live)
+            {
+                return Err(invalid());
+            }
+            watch.peer.validate_copy_retry(watch.local, issued)?;
+            issued.configuration.unit.current
+        } else {
+            let mut stripped = live.clone();
+            stripped.replication_endpoint.clear();
+            if retry {
+                stripped.previous_role = Primary;
+                stripped.current_role = NativeReplicaRole::None;
+            }
+            if membership::recovery_round(election.previous, election.current) != 2
+                || stripped != *saved
+            {
+                return Err(invalid());
+            }
+            election.current
+        };
         let peer = if former { returning } else { live };
         if peer.node != *source
             || live.current_role != Primary
             || live.state != StandByState
             || !live.up
             || live.replication_endpoint.is_empty()
-            || stripped != *saved
             || observed.node != *previous
             || !prior_matches
             || returning.previous_role != Secondary
@@ -545,7 +591,7 @@ impl Executor {
         }
         view.recovery_peer = Some(PairBinding {
             rejoin: false,
-            failed_election: retry.then_some(election.current),
+            failed_election: retry.then_some(fence),
             local_instance: local.instance,
             peer: peer.clone(),
             generation: inventory.generation.clone(),

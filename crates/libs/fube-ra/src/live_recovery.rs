@@ -148,7 +148,10 @@ impl PairBinding {
         // GetLSN must match the reopened role (possibly S/I), or the
         // reverted PC role after redirect, not the proposed S/S vector.
         let mut peer = self.peer.clone();
-        if self.failed_election == Some(body.unit.current) && echo.is_none() {
+        if let Some(failed) = self.failed_election.filter(|_| echo.is_none()) {
+            // The surviving FM can have issued E2 before the E1 owner died.
+            // Validate the next command against that fence, not E1 again.
+            body.unit.current = failed;
             recovery::prepare_failed_election(&mut body, &mut member, &peer, request)?;
             return Ok((body, member, peer.current_role));
         }
@@ -205,6 +208,27 @@ impl PairBinding {
 }
 
 impl Executor {
+    pub fn bound_copy_election_peer(&self, body: &AddInstance) -> Result<PersistedPeer> {
+        let view = lock(&self.shared.view);
+        let invalid = || Failure::Admission("expected bound copy election candidate");
+        let (binding, state) = view.active_pair(body.unit.id.guid.0).ok_or_else(invalid)?;
+        if !binding.candidate
+            || binding.failed_election != Some(body.unit.current)
+            || state.body.as_ref() != body
+            || state.pair_recovery.is_some()
+            || view.stats.outstanding != 0
+            || view.stats.effects != 0
+        {
+            return Err(invalid());
+        }
+        let mut peer = PersistedPeer::from(storage_load::live_membership(state)?);
+        peer.retry_peer.0 = Some(Box::new(binding.peer.clone()));
+        if !peer.copy_election_member(body) {
+            return Err(invalid());
+        }
+        Ok(peer)
+    }
+
     pub fn accepts_pair_query(&self, request: &GetLsn) -> bool {
         let view = lock(&self.shared.view);
         let Some((binding, state)) = view.active_pair(request.unit.id.guid.0) else {
@@ -237,11 +261,7 @@ impl View {
 
 impl EntityState {
     fn copy_election_peer(&self) -> Result<PersistedPeer> {
-        let member = storage_load::live_membership(self)?;
-        let peer = PersistedPeer {
-            remote: member.remote,
-            history: member.history,
-        };
+        let peer = PersistedPeer::from(storage_load::live_membership(self)?);
         if !peer.copy_election_member(&self.body) {
             return Err(Failure::Admission("expected PC-only copy election"));
         }

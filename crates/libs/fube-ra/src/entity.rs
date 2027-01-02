@@ -189,6 +189,8 @@ pub fn interrupted_secondary(body: &AddInstance) -> bool {
 pub struct PersistedPeer {
     remote: Replica,
     history: ReplicaDeactivationInfo,
+    // Supervisor evidence only: the bound StandBy is not yet in the E1 row.
+    retry_peer: fubst::serde::Trailing<Box<Replica>>,
 }
 
 /// Supervisor evidence frozen before a persisted Node is lost.
