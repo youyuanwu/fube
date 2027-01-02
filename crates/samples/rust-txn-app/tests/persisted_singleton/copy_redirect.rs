@@ -376,28 +376,6 @@ pub(super) async fn sender(
     panic!("redirect sender was not terminated");
 }
 
-struct PausedHost(u32);
-
-impl PausedHost {
-    fn pause(node: &Node) -> Self {
-        let pid = node.activation().process_status().unwrap().pid;
-        assert!(std::process::Command::new("kill")
-            .args(["-STOP", &pid.to_string()])
-            .status()
-            .unwrap()
-            .success());
-        Self(pid)
-    }
-}
-
-impl Drop for PausedHost {
-    fn drop(&mut self) {
-        let _ = std::process::Command::new("kill")
-            .args(["-CONT", &self.0.to_string()])
-            .status();
-    }
-}
-
 enum PeerStatus {
     Undelivered,
     Pending(PausedHost),

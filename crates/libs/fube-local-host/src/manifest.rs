@@ -27,13 +27,18 @@ pub enum Profile {
         target: i32,
         minimum: i32,
     },
+    PersistedStatefulQuorum,
 }
 
 impl Profile {
     pub fn persisted(self) -> bool {
+        self == Self::PersistedStatefulPrimaryLifecycle || self.persisted_replicated()
+    }
+
+    pub fn persisted_replicated(self) -> bool {
         matches!(
             self,
-            Self::PersistedStatefulPrimaryLifecycle | Self::PersistedStatefulPair
+            Self::PersistedStatefulPair | Self::PersistedStatefulQuorum
         )
     }
 }
@@ -327,6 +332,7 @@ impl Package {
             | Profile::VolatileStatefulPrimaryLifecycle
             | Profile::PersistedStatefulPrimaryLifecycle
             | Profile::PersistedStatefulPair
+            | Profile::PersistedStatefulQuorum
             | Profile::VolatileStatefulFmPrimary
             | Profile::VolatileStatefulExternalFm { .. } => {
                 ("StatefulService", "StatefulServiceType")
@@ -353,6 +359,7 @@ impl Package {
             | Profile::VolatileStatefulPrimaryLifecycle
             | Profile::PersistedStatefulPrimaryLifecycle
             | Profile::PersistedStatefulPair
+            | Profile::PersistedStatefulQuorum
             | Profile::VolatileStatefulFmPrimary
             | Profile::VolatileStatefulExternalFm { .. } => &[
                 "ServiceTypeName",
@@ -385,6 +392,11 @@ impl Package {
                 attr(description, "TargetReplicaSetSize", &params)? == "2"
                     && attr(description, "MinReplicaSetSize", &params)? == "1",
                 "persisted pair requires target/minimum=2/1",
+            )?,
+            Profile::PersistedStatefulQuorum => require(
+                attr(description, "TargetReplicaSetSize", &params)? == "3"
+                    && attr(description, "MinReplicaSetSize", &params)? == "2",
+                "persisted quorum requires target/minimum=3/2",
             )?,
             Profile::VolatileStatefulExternalFm { target, minimum } => {
                 let declared_target = attr(description, "TargetReplicaSetSize", &params)?
@@ -438,6 +450,7 @@ impl Package {
             | Profile::VolatileStatefulPrimaryLifecycle
             | Profile::PersistedStatefulPrimaryLifecycle
             | Profile::PersistedStatefulPair
+            | Profile::PersistedStatefulQuorum
             | Profile::VolatileStatefulFmPrimary
             | Profile::VolatileStatefulExternalFm { .. } => {
                 &["ServiceTypeName", "HasPersistedState"]
@@ -574,6 +587,7 @@ impl Package {
             | Profile::VolatileStatefulPrimaryLifecycle
             | Profile::PersistedStatefulPrimaryLifecycle
             | Profile::PersistedStatefulPair
+            | Profile::PersistedStatefulQuorum
             | Profile::VolatileStatefulFmPrimary
             | Profile::VolatileStatefulExternalFm { .. } => format!(
                 r#"<StatefulServiceType ServiceTypeName="{}" HasPersistedState="{}" />"#,

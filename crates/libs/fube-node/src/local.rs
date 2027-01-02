@@ -585,7 +585,7 @@ impl Node {
     fn limit_settings(settings: &mut ra::Settings, profile: h::local::Profile) {
         settings.max_entities = 1;
         settings.persisted_pair = profile == h::local::Profile::PersistedStatefulPair;
-        settings.persisted_quorum = false;
+        settings.persisted_quorum = profile == h::local::Profile::PersistedStatefulQuorum;
         settings.persisted_local_primary =
             profile == h::local::Profile::PersistedStatefulPrimaryLifecycle;
         settings.allow_active_replica_delete = matches!(
@@ -1219,11 +1219,13 @@ impl Node {
         }
         let snapshot = self.ra.snapshot(base.unit.id.guid.0);
         let current = snapshot.committed;
-        if self.persisted_pair()
+        if self.activation.profile().persisted_replicated()
             && (generation.number != self.generation_state().receive
                 || base.replica.current_role != NativeReplicaRole::Idle
                 || body.deactivation.epoch != base.unit.current
                 || body.deactivation.catchup_lsn < 0
+                || (self.activation.profile() == h::local::Profile::PersistedStatefulQuorum
+                    && body.deactivation.catchup_lsn != 0)
                 || self
                     .selected
                     .as_ref()
@@ -1265,7 +1267,7 @@ impl Node {
         });
         if self.failure_fenced
             || (!self.peer_profile()
-                && !self.persisted_pair()
+                && !self.activation.profile().persisted_replicated()
                 && !(self.fm_primary_profile() && (lost_host || activating)))
             || !self.ra.is_peer(source)
             || generation.for_fm_replica
@@ -1366,7 +1368,8 @@ impl Node {
             if !state.owns_pair_progress(&generation.number) {
                 return Err(Error::Unsupported);
             }
-        } else if (self.persisted_pair() && generation.number != self.generation_state().receive)
+        } else if (self.activation.profile().persisted_replicated()
+            && generation.number != self.generation_state().receive)
             || (!self.fm_primary_profile()
                 && !self
                     .ra
@@ -1822,6 +1825,7 @@ impl Node {
             h::local::Profile::VolatileStatefulPrimaryLifecycle
                 | h::local::Profile::PersistedStatefulPrimaryLifecycle
                 | h::local::Profile::PersistedStatefulPair
+                | h::local::Profile::PersistedStatefulQuorum
         ) {
             return Err(Error::Unsupported);
         }
@@ -1922,7 +1926,7 @@ impl Node {
         source: &NodeInstance,
         generation: &GenerationHeader,
     ) -> Result<u64> {
-        if self.persisted_pair() {
+        if self.activation.profile().persisted_replicated() {
             let snapshot = self.snapshot(body.replica.unit.id.guid.0);
             if !self.live.load(Ordering::SeqCst)
                 || generation.for_fm_replica
@@ -2056,7 +2060,7 @@ impl Node {
             {
                 return Err(Error::Unsupported);
             }
-        } else if self.persisted_pair() {
+        } else if self.activation.profile().persisted_replicated() {
             self.admit_configuration(&body.configuration)?;
             let snapshot = self.ra.snapshot(body.configuration.unit.id.guid.0);
             if generation.for_fm_replica
@@ -2192,7 +2196,7 @@ impl Node {
         {
             self.recovery_peer_state(&body.unit.id, source, generation)?
                 .owns_pair_progress(&generation.number)
-        } else if self.persisted_pair() {
+        } else if self.activation.profile().persisted_replicated() {
             generation.number == self.generation_state().receive
                 && !snapshot.fenced
                 && snapshot.committed.is_some_and(|s| {
@@ -2251,7 +2255,7 @@ impl Node {
         source: &NodeInstance,
         generation: &GenerationHeader,
     ) -> Result<u64> {
-        if self.persisted_pair() {
+        if self.activation.profile().persisted_replicated() {
             return Err(Error::Unsupported);
         }
         self.admit_remote_control(&body, source, generation)?;
@@ -2268,7 +2272,7 @@ impl Node {
         generation: &GenerationHeader,
     ) -> Result<()> {
         self.admit_fm(source, generation)?;
-        if self.persisted_pair() {
+        if self.activation.profile().persisted_replicated() {
             let snapshot = self.ra.snapshot(body.unit.id.guid.0);
             if !self.live.load(Ordering::SeqCst)
                 || snapshot.fenced
@@ -2334,6 +2338,8 @@ impl Node {
             || (body.service.persisted
                 && if self.persisted_pair() {
                     self.ra.peer_count() != 1 || !ra::valid_persisted_pair_open(body)
+                } else if self.activation.profile() == h::local::Profile::PersistedStatefulQuorum {
+                    self.ra.peer_count() != 2 || !ra::valid_persisted_quorum_open(body)
                 } else {
                     !ra::valid_persisted_primary(body)
                 })
@@ -2903,7 +2909,7 @@ impl Node {
                         | Work::PeerCreate(..)
                         | Work::PeerReply(..)
                         | Work::Built(..)
-                        | Work::Open(..) => self.persisted_pair(),
+                        | Work::Open(..) => self.activation.profile().persisted_replicated(),
                         Work::Closed(event) => self
                             .ra
                             .snapshot(event.unit.id.guid.0)

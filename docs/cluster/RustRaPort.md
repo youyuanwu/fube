@@ -1893,7 +1893,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R25. [FM-owned repair retirement](ExternalRaDispatch.md#r25-fm-owned-repair-retirement) | Use the FM's pending Dropped/down request across all volatile 3/2 retirement cases. | A fresh FM command retries unfinished RAP work. No host-local retry is needed. |
 | R26. [Idempotent Idle removal](#r26-idempotent-idle-removal) | Echo the incoming descriptor when the Idle is absent, including after successful RAP removal. | Validate the original RAP result and each retry echo by operation, not by equality of successive replies. |
 | R27. [Redirect before dispatch](#r27-redirect-before-dispatch) | R27a aligns volatile failover with SF. R27b allows logical handover after a drained recommendation. | R27c covers both survivor orders and real unequal progress across FM route loss. Kuberic owns the accepted decision. |
-| R28. [Persisted three-replica recovery](#r28-persisted-three-replica-recovery) | R28a covers stable 3/2 storage and StandBy inventory. R28b covers fresh admission in the RA executor. | Node/runtime qualification, failover, rejoin and repeated loss remain planned. |
+| R28. [Persisted three-replica recovery](#r28-persisted-three-replica-recovery) | R28a covers stable 3/2 storage and StandBy inventory. R28b covers fresh admission and two-voter writes. | Primary failover, rejoin and repeated loss remain planned. |
 
 For each increment, port native state-machine cases with the same starting
 state, inputs, timers, committed state and outgoing actions. Use a scripted
@@ -4464,7 +4464,7 @@ cannot authorize this transition.
    load and preserve the full vector across reopen, report and ACK.
    Formats 5/6 and their pair-specific interruption proofs stay separate.
    This is the discovery model, not live admission or permission to promote.
-2. **R28b: fresh admission (RA executor).** OpenSF
+2. **R28b: fresh admission and writes.** OpenSF
    `fm/ReconfigurationTask.cpp:410-426` can admit available Idles together
    once minimum is reachable. Fube's `Settings::persisted_quorum` requires
    two pre-bound peers per owner. Start a new local Primary at history
@@ -4477,8 +4477,11 @@ cannot authorize this transition.
    before the final reply. Format 8 preserves the preceding build/admission
    vector and history; interrupted admission is rejected on load, not
    treated as stable. The [three-executor cases](../../crates/libs/fube-ra/tests/entity/persisted_build/quorum.rs)
-   use modeled RAP replies. The Node profile and a real two-voter write
-   are still outstanding; local Open alone is not evidence of write access.
+   use modeled RAP replies. The [local Node profile](HostingLocalActivation.md#persisted-quorum-admission)
+   verifies real transaction replication. The Primary denies writes
+   before admission, even with two Ready Idles. After admission A and B
+   can commit without C, but A alone cannot acknowledge the same write
+   while B is paused.
 3. **R28c: first Primary loss (planned).** Fence A and bind both survivors.
    Use fresh local status and peer `GetLSN`, independent PC/CC counts,
    and deactivation history before comparing progress. SF takes the newest

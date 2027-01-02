@@ -29,7 +29,7 @@ pub(super) async fn retire(node: &mut Node, store: &Store) {
     assert!(store.close().await.unwrap().is_clean());
 }
 
-fn singleton_binding() -> ra::RestartBinding {
+pub(super) fn singleton_binding() -> ra::RestartBinding {
     ra::RestartBinding {
         deployment: "local".into(),
         local: NodeInstance {

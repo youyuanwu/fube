@@ -211,7 +211,7 @@ pub fn valid_persisted_pair_open(body: &AddInstance) -> bool {
         )
 }
 
-fn valid_persisted_quorum_open(body: &AddInstance) -> bool {
+pub fn valid_persisted_quorum_open(body: &AddInstance) -> bool {
     valid_persisted_open(body, 3)
         && body.service.partitions == 1
         && body.unit.consistency.kind == NativePartitionKind::Singleton

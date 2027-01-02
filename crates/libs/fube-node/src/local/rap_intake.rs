@@ -106,9 +106,14 @@ impl Incoming {
                         body.remote.0.len() == 1 && body.flags.is_empty()
                     }
                     Kind::Configuration if profile.persisted() => {
-                        (body.remote.0.len() == 1
-                            || (profile == Profile::PersistedStatefulPair
-                                && body.remote.0.len() == 2))
+                        let valid_size = match (profile, body.remote.0.len()) {
+                            (Profile::PersistedStatefulQuorum, 1) => body.flags.is_empty(),
+                            (Profile::PersistedStatefulQuorum, 3)
+                            | (Profile::PersistedStatefulPair, 2)
+                            | (_, 1) => true,
+                            _ => false,
+                        };
+                        valid_size
                             && matches!(
                                 body.flags,
                                 NativeProxyFlags::NONE
@@ -248,6 +253,21 @@ mod tests {
             },
             flags: NativeProxyFlags::from_bits_retain(flags),
         }
+    }
+
+    #[test]
+    fn persisted_quorum_accepts_only_a_primary_refresh_or_full_configuration() {
+        let decode = |count, flags: NativeProxyFlags| {
+            Incoming::decode_profile(
+                "UpdateConfigurationReply",
+                &to_vec(&body(count, flags.bits())).unwrap(),
+                Profile::PersistedStatefulQuorum,
+            )
+        };
+        assert!(decode(1, NativeProxyFlags::NONE).is_ok());
+        assert!(decode(1, NativeProxyFlags::CATCH_UP).is_err());
+        assert!(decode(2, NativeProxyFlags::END_RECONFIGURATION).is_err());
+        assert!(decode(3, NativeProxyFlags::CATCH_UP).is_ok());
     }
 
     #[test]

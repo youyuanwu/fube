@@ -353,6 +353,26 @@ copy. The fixture checks the replicated value through local diagnostics;
 the Secondary publishes no service endpoint and cannot accept writes.
 This profile does not enable live removal or automatic recovery.
 
+### Persisted quorum admission
+
+`Profile::PersistedStatefulQuorum` selects a persisted 3/2 singleton
+partition with a common nonzero package version instance and a separate
+fresh work directory per host. Bind the other two Node incarnations on
+each Node before opening. This is a fresh build, not the 2/1 restart
+profile. The local Primary opens at `NoWriteQuorum`. Explicit FM
+`AddReplica` requests build two Idles; neither copy grants write access.
+Use one [three-member admission](RustRaPort.md#r28-persisted-three-replica-recovery)
+for both I/S transitions. The fixed placements cannot be replaced during
+admission, and a Primary-only RAP refresh cannot complete catch-up or End.
+
+The [transaction fixture](../../crates/samples/rust-txn-app/tests/persisted_singleton/quorum.rs)
+uses three application processes, real IPC and data transport, SQLite RA
+stores and independent KTL logs. After both Secondaries apply a TStore
+write, it closes C without changing membership and pauses B. The next
+write remains pending until B resumes, then A and B report the same
+committed version. This tests the original Primary's write quorum, not
+Primary loss, Node restart or recovery of interrupted admission.
+
 ### Persisted Secondary Node loss
 
 For [R11c](RustRaPort.md#r11c-persisted-secondary-node-loss), use
