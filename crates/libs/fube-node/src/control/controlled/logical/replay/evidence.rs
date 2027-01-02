@@ -294,7 +294,14 @@ impl LogicalNode {
                         && stable.service == state.body.service
                         && stable.unit.previous == Epoch::default()
                         && stable.unit == reply.unit
-                        && stable.replicas == reply.replicas
+                        && if let Some(swap) =
+                            state.swap.as_ref().filter(|s| s.body.unit == stable.unit)
+                        {
+                            &swap.body == stable
+                                && state.completed_swap_reply().as_ref() == Some(reply)
+                        } else {
+                            stable.replicas == reply.replicas
+                        }
                         && stable.replicas.0.contains(&state.body.replica)
                         && exited.is_none_or(|old| {
                             self.completed_peer_loss(state, old, stable, LostPeer::Original)

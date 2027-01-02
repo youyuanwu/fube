@@ -294,13 +294,16 @@ quorum success. Candidate selection filters older deactivation primary epochs
 before comparing last LSN, then considers first-LSN catch-up capability.
 Different survivor LSNs no longer reject an otherwise valid failover.
 
-If another member is preferable, RA commits ChangeConfiguration with initialized
-LSNs **only for that selected member**, reverts its local promotion intent and
-does not call RAP to promote itself. FM fences the exact configuration/source,
-advances the Primary epoch and sends DoReconfiguration to the new candidate,
-which performs its own GetLSN round. Exact duplicate reports replay the current
-round without another epoch bump. Candidate-report retention is bounded by the
-configured node count.
+If another member is preferable, RA commits ChangeConfiguration with previous
+roles None and initialized LSNs **only for that selected member**, reverts
+its local promotion intent and does not call RAP to promote itself. A repeated
+DoReconfiguration at the same epoch replays the recommendation; the RA timer
+does not. FM checks the report against its frozen intent, keeps the previous
+configuration and selected range, advances the Primary epoch and sends
+DoReconfiguration to the new candidate. The new candidate performs its own
+GetLSN round. Late reports from the earlier epoch are stale and cannot reset
+the FM retry budget. Candidate-report retention is bounded by the configured
+node count.
 
 The native FM still emits ChangeConfigurationReply, but pinned RA marks that
 action Deprecated. The Rust adapter explicitly rejects/logs it and exposes
@@ -312,8 +315,9 @@ Catch-up uses the existing runtime projection of separate PC/CC configurations.
 Every required up Secondary's metadata-only Deactivate reply and Activate reply
 is accounted independently, after its applied RA commit. Retries target only
 outstanding members. Final RAP EndReconfiguration and the committed native FM
-reply precede publishing the new Primary endpoint. A lost final reply replays
-completion without another Open or promotion.
+reply precede publishing the new Primary endpoint. The ordinary failover reply
+clears LSNs, not the RA's retained election evidence. A lost final reply
+replays completion without another Open or promotion.
 
 Native correspondence at the pinned revision:
 

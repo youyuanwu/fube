@@ -1488,6 +1488,41 @@ The [FM](../../crates/tools/fube-cluster/src/fm.rs) checks success against
 the pending lifetime after source and stale-message checks. It does not
 use the echoed endpoint or state to infer application removal or deletion.
 
+## R27. Drained redirect handover
+
+When the first 3/2 failover candidate B has already sent its recommendation
+for C, B retains an E1 result, not a completed promotion. The
+[RA](../../crates/libs/fube-ra/src/redirect.rs) checks the completed E0
+admission, attempted E1 roles, both progress samples, selected report and
+reverted Secondary inventory. The [logical route](../../crates/libs/fube-node/src/control/controlled/logical.rs)
+requires a joined FM predecessor, a newer grant, A's closed binding and
+the original live B-C binding. Recheck the evidence before `GenerationUpdate`
+and activation. A held, reserved or uncertain recommendation cannot use
+this path. Ordinary `ControlledNode` rebind and held-result replay still
+reject this stage.
+
+Activation does not dispatch E2, replace A or change roles. An explicit
+E1 request to B replays its recommendation. Only the higher-epoch FM
+request to C begins the next election. The host must independently prove
+A's exit, the accepted redirect and both survivors' histories before
+dispatch; neither a local write nor LFUM proves FM acceptance.
+
+The [R27c process fixture](../../crates/tools/fube-cluster/src/node/report_tests/controlled/logical/process/redirect.rs)
+admits three empty replicas. B's qualification transport drops replication
+from A's exact actor, not copy or control traffic. A and C acknowledge the
+first write. After A exits, B reports LSN 0 and C reports `[1,1]` through
+the ordinary RAP and peer exchange. Compare B's retained peer result with
+C's reply, including deactivation history. Both LFUMs omit progress and
+neither claims Primary: B reports A Dropped, C still has the old roster.
+
+Connect, upload and activate in both survivor orders. Cross the Node retry
+interval while disconnected, negotiating and active without an unsolicited
+recommendation. Retry E1 explicitly and verify the delayed report cannot
+change E2. C's new query must reach B before promotion. Read back the first
+write at C, observe B applying it and then commit another write through
+both replicas. The test replaces the FM routes with the decision retained
+by the fixture; durable operator recovery remains Kuberic's responsibility.
+
 ## Downstream integration: Kuberic
 
 For R9, migrate typed operations on configured links before opting fresh

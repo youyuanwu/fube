@@ -99,6 +99,39 @@ fn advertised_replication_ip_rejects_wildcard_multicast_and_mismatched_listeners
     }
 }
 
+#[cfg(feature = "qualification")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn replication_partition_only_drops_the_selected_source_incarnation() {
+    let settings = Settings {
+        drop_replication_from: Some(actor(2)),
+        ..Settings::default()
+    };
+    let (transport, mut incoming) = PeerTransport::bind("127.0.0.1:0", settings).unwrap();
+    let published = "127.0.0.1:32102";
+    let mut socket = native_socket(transport.address(), published).await;
+    let mut packet = operation(published, 2, 1, 16);
+    write_message(&mut socket, &packet.encode(true).unwrap())
+        .await
+        .unwrap();
+    write_message(&mut socket, &request(published, 2, 1).encode(true).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        receive(incoming.recv_control()).await.body,
+        Body::RequestAck
+    );
+    packet.from.actor.incarnation = Uuid::new_v4();
+    write_message(&mut socket, &packet.encode(true).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(
+        receive(incoming.recv_data()).await.from.actor,
+        packet.from.actor
+    );
+    assert_eq!(transport.diagnostics()["events"]["incoming_drop"][0], 1);
+    transport.shutdown();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn removing_one_shared_address_actor_keeps_the_other_actor_socket_usable() {
     let (a, _incoming_a) = PeerTransport::bind("127.0.0.1:0", Settings::default()).unwrap();

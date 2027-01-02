@@ -173,6 +173,13 @@ Retired streams and late ACKs cannot affect a new role.
 
 ## Verification
 
+With the `qualification` feature, `Settings::drop_replication_from` can
+simulate one-way loss from an exact transport actor (partition, replica
+and incarnation). Only replication packets are discarded before queue
+admission; copy and control are unaffected. The default is no loss. The
+[R27 fixture](../cluster/ExternalRaDispatch.md#r27-drained-redirect-handover)
+uses this to keep a lagging Secondary responsive without overriding progress.
+
 For each component, compare against the [native V1 source][sf], test its
 decisions without a network, then verify integration through the public API.
 Use [native interoperability tests](../Development.md#volatile-classic-v1-replication)

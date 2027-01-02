@@ -6,6 +6,8 @@ use fube_local_host::process::OwnedApp;
 
 mod retirement;
 pub(crate) use retirement::Cut;
+mod redirect;
+pub(crate) use redirect::Redirect;
 
 struct Original {
     launch: Launch,
@@ -228,8 +230,20 @@ async fn exercise(
         .await?;
     let reply = traffic.add_reply.take().ok_or("missing AddPrimaryReply")?;
     let endpoint = reply.replica.service_endpoint.clone();
+    let redirect = matches!(loss, Loss::Redirect(_));
+    if redirect {
+        fs::write(
+            primary
+                .work()
+                .join(fube_data::provider::fixture::DROP_REPLICATION_FROM_FILE),
+            &reply.replica.replication_endpoint,
+        )
+        .map_err(err)?;
+    }
     ledger.reply(0, reply, false)?;
-    seed_write(primary, &endpoint).await?;
+    if !redirect {
+        seed_write(primary, &endpoint).await?;
+    }
     for destination in 1..=2 {
         let build = ledger.request_idle_on(destination, Instant::now())?;
         let traffic = old
@@ -252,12 +266,16 @@ async fn exercise(
         )
         .await?;
     ledger.configuration_reply(0, traffic.configuration.take().unwrap())?;
-    if ledger.configuration_status()["ready"] != true
-        || !data_request(&endpoint, b"write-more\n")
-            .await?
-            .contains("committed=2")
+    if ledger.configuration_status()["ready"] != true {
+        return Err("three-voter admission failed".into());
+    }
+    if redirect {
+        seed_write(primary, &endpoint).await?;
+    } else if !data_request(&endpoint, b"write-more\n")
+        .await?
+        .contains("committed=2")
     {
-        return Err("three-voter admission or write failed".into());
+        return Err("three-voter write failed".into());
     }
     let proof = old.kill().await?;
     let closed = primary.close_extra().await?;
@@ -281,6 +299,9 @@ async fn exercise(
     primary
         .input(do_reconfiguration_message(&intent, &generation).map_err(err)?)
         .await?;
+    if let Loss::Redirect(cut) = loss {
+        return Box::pin(redirect::exercise(primary, voter, ledger, intent, cut)).await;
+    }
     let exited = (closed, placement);
     if retirements.is_empty() {
         recover(primary, voter, loss, Some(&exited), |header, _| {

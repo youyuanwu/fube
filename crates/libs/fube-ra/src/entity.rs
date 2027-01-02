@@ -85,7 +85,7 @@ pub use reconfiguration::{
     replica_replacement_metadata, retired_configuration, secondary_removal_in_progress,
     secondary_service, ConfigurationCompletion, ConfigurationStage, Reconfiguration,
 };
-pub use swap::{ForcedDeactivation, PrimarySwap, ProgressQuery, SwapStage};
+pub use swap::{ForcedDeactivation, PrimarySwap, ProgressQuery, RedirectEvidence, SwapStage};
 
 pub type EntityId = [u8; 16];
 const FM_SERVICE_ID: EntityId = 1u128.to_be_bytes();

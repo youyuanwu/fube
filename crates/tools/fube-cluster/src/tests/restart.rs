@@ -4344,12 +4344,6 @@ fn completed(body: &DoReconfiguration) -> ConfigurationReply {
     reply.unit.previous = Epoch::default();
     reply.replicas.0.retain(|r| r.current_role.is_active());
     for replica in &mut reply.replicas.0 {
-        if body.configuration.unit.current.configuration & !0xffff_ffff
-            != body.configuration.unit.previous.configuration & !0xffff_ffff
-        {
-            replica.first_lsn = 0;
-            replica.last_lsn = 0;
-        }
         if replica.current_role != NativeReplicaRole::Primary {
             replica.service_endpoint.clear();
         } else if replica.previous_role != NativeReplicaRole::Primary {
@@ -4647,7 +4641,15 @@ fn cold_recovery_derives_loss_count_and_sizes_from_current_membership() {
                 CommandAction::RecoverPartitionDataLoss { partition, losses }
             ))
             .is_err());
-        ledger.configuration_reply(1, completed(&request)).unwrap();
+        let mut reply = completed(&request);
+        ledger.configuration_reply(1, reply.clone()).unwrap();
+        assert!(ledger.swap.as_ref().unwrap().reply.is_none());
+        let [survivor] = reply.replicas.0.as_mut_slice() else {
+            panic!("cold recovery must leave exactly one survivor");
+        };
+        survivor.first_lsn = 0;
+        survivor.last_lsn = 0;
+        ledger.configuration_reply(1, reply).unwrap();
         ledger.refresh_scenario_operations();
         assert_eq!(ledger.result("recover")["phase"], "data_loss_resolved");
         assert!(ledger.repair.is_none());

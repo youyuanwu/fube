@@ -1,9 +1,10 @@
-//! Qualification-only provider policy and callback observations, not recovery authority.
+//! Qualification-only sample policies and callback observations, not recovery authority.
 use super::ProviderSnapshot;
 use crate::{Error, Result};
 use serde::{Deserialize, Serialize};
 
 pub const DATA_LOSS_POLICY_FILE: &str = "local-data-loss.json";
+pub const DROP_REPLICATION_FROM_FILE: &str = "local-drop-replication-from";
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
