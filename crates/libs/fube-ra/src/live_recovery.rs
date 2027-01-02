@@ -15,6 +15,7 @@ use live_rejoin::Rejoin;
 
 pub(in crate::entity) struct PairBinding {
     pub(super) rejoin: bool,
+    pub(super) failed_election: Option<Epoch>,
     pub(super) local_instance: i64,
     pub(super) peer: Replica,
     pub(super) generation: GenerationNumber,
@@ -79,6 +80,37 @@ impl Round {
 }
 
 impl PairBinding {
+    pub(super) fn matches_failed_election(
+        &self,
+        state: &EntityState,
+        generation: &GenerationNumber,
+        retry: bool,
+    ) -> bool {
+        if self.candidate
+            || self.failed_election.is_none()
+            || !self.active(state, &self.generation)
+            || !self.generation.older_than(generation)
+        {
+            return false;
+        }
+        match state.pair_recovery.as_deref() {
+            // Before GetLSN delivery only the original E1 binding can
+            // account for the survivor still reporting stable E.
+            None => {
+                retry
+                    && state.body.unit.previous == Epoch::default()
+                    && membership::recovery_unit(&state.body, false)
+                        .is_ok_and(|unit| Some(unit.current) == self.failed_election)
+            }
+            Some(round) => {
+                let Round::Destination(answer, LiveHistory::Shared) = &round.work else {
+                    return false;
+                };
+                round.generation == self.generation && (retry || answer.is_some())
+            }
+        }
+    }
+
     fn active(&self, state: &EntityState, generation: &GenerationNumber) -> bool {
         self.generation == *generation
             && self.local_instance == state.body.replica.instance
@@ -100,7 +132,8 @@ impl PairBinding {
         let echo = match state.pair_recovery.as_ref().map(|r| &r.work) {
             None if self.candidate => None,
             Some(Round::Destination(Some(answer), history))
-                if *history != LiveHistory::PrimaryAdvanced =>
+                if *history != LiveHistory::PrimaryAdvanced
+                    && self.failed_election != Some(state.body.unit.current) =>
             {
                 Some(&answer.replica.replica)
             }
@@ -115,6 +148,13 @@ impl PairBinding {
         // GetLSN must match the reopened role (possibly S/I), or the
         // reverted PC role after redirect, not the proposed S/S vector.
         let mut peer = self.peer.clone();
+        if let Some(failed) = self.failed_election.filter(|_| echo.is_none()) {
+            // The surviving FM can have issued E2 before the E1 owner died.
+            // Validate the next command against that fence, not E1 again.
+            body.unit.current = failed;
+            recovery::prepare_failed_election(&mut body, &mut member, &peer, request)?;
+            return Ok((body, member, peer.current_role));
+        }
         recovery::prepare(&mut body, &mut member, &mut peer, echo, request)?;
         Ok((body, member, peer.current_role))
     }
@@ -127,25 +167,68 @@ impl PairBinding {
         if self.rejoin {
             return Err(Failure::Admission("not a recovery election"));
         }
-        match state.pair_recovery.as_ref().map(|r| &r.work) {
+        match state.pair_recovery.as_deref() {
             None if !self.candidate => {}
-            Some(Round::Candidate(_, Stage::Redirect { .. })) => {}
-            Some(Round::Destination(..))
-                if *request == membership::query(&state.body, &state.body.replica) =>
+            // Only the replacement candidate can supersede the old query.
+            // Its query must advance CC below, never replay the frozen LSN.
+            Some(round) if round.generation != self.generation => {
+                if self.candidate
+                    || self.failed_election != Some(state.body.unit.current)
+                    || !round.generation.older_than(&self.generation)
+                    || !matches!(round.work, Round::Destination(_, LiveHistory::Shared))
+                {
+                    return Err(Failure::Admission("stale recovery query"));
+                }
+            }
+            Some(round) if matches!(round.work, Round::Candidate(_, Stage::Redirect { .. })) => {}
+            Some(round)
+                if matches!(round.work, Round::Destination(..))
+                    && *request == membership::query(&state.body, &state.body.replica) =>
             {
-                // Replay the pending status or frozen answer without advancing CC.
                 return Ok(None);
             }
             _ => return Err(Failure::Admission("unexpected recovery query")),
         }
         let mut body = (*state.body).clone();
         let mut member = storage_load::live_membership(state)?;
+        if let Some(failed) = self
+            .failed_election
+            .filter(|_| state.pair_recovery.is_none())
+        {
+            // Only the acknowledged S/P inventory can bridge the elections
+            // the old Primary missed. The incoming GetLSN must be the next one.
+            body.unit.previous = body.unit.current;
+            body.unit.current = failed;
+            body.replica.previous_role = Primary;
+            member.remote.previous_role = Secondary;
+        }
         rebuild::prepare_query(&mut body, &mut member, &self.peer, request)?;
         Ok(Some((body, member)))
     }
 }
 
 impl Executor {
+    pub fn bound_copy_election_peer(&self, body: &AddInstance) -> Result<PersistedPeer> {
+        let view = lock(&self.shared.view);
+        let invalid = || Failure::Admission("expected bound copy election candidate");
+        let (binding, state) = view.active_pair(body.unit.id.guid.0).ok_or_else(invalid)?;
+        if !binding.candidate
+            || binding.failed_election != Some(body.unit.current)
+            || state.body.as_ref() != body
+            || state.pair_recovery.is_some()
+            || view.stats.outstanding != 0
+            || view.stats.effects != 0
+        {
+            return Err(invalid());
+        }
+        let mut peer = PersistedPeer::from(storage_load::live_membership(state)?);
+        peer.retry_peer.0 = Some(Box::new(binding.peer.clone()));
+        if !peer.copy_election_member(body) {
+            return Err(invalid());
+        }
+        Ok(peer)
+    }
+
     pub fn accepts_pair_query(&self, request: &GetLsn) -> bool {
         let view = lock(&self.shared.view);
         let Some((binding, state)) = view.active_pair(request.unit.id.guid.0) else {
@@ -177,6 +260,44 @@ impl View {
 }
 
 impl EntityState {
+    fn copy_election_peer(&self) -> Result<PersistedPeer> {
+        let peer = PersistedPeer::from(storage_load::live_membership(self)?);
+        if !peer.copy_election_member(&self.body) {
+            return Err(Failure::Admission("expected PC-only copy election"));
+        }
+        Ok(peer)
+    }
+
+    pub fn pending_copy_election_peer(&self) -> Result<PersistedPeer> {
+        if !matches!(
+            self.pair_recovery.as_ref().map(|r| &r.work),
+            Some(Round::Selecting(
+                _,
+                Primary,
+                Stage::Status | Stage::GetLsn { .. }
+            ))
+        ) {
+            return Err(Failure::Admission("expected pending PC-only election"));
+        }
+        self.copy_election_peer()
+    }
+
+    pub fn redirected_secondary_peer(&self) -> Result<PersistedPeer> {
+        if !matches!(
+            self.pair_recovery.as_ref().map(|r| &r.work),
+            Some(Round::Candidate(
+                _,
+                Stage::Redirect {
+                    attempted_role: NativeReplicaRole::None,
+                    ..
+                }
+            ))
+        ) {
+            return Err(Failure::Admission("expected committed PC-only redirect"));
+        }
+        self.copy_election_peer()
+    }
+
     pub(super) fn install_pair_membership(&mut self, member: Membership) {
         let mut config = Configuration {
             unit: self.body.unit.clone(),
@@ -205,7 +326,10 @@ impl EntityState {
         let member = storage_load::live_membership(self).ok()?;
         member.validate(&self.body).ok()?;
         if !member.remote.up {
-            return None;
+            return (self.down_standby()
+                && member.remote.current_role == NativeReplicaRole::None
+                && !self.body.unit.previous.older_than(member.history.epoch))
+            .then_some(member);
         }
         if self.body.unit.previous == Epoch::default() {
             return (member.remote.state == NativeReplicaState::Ready).then_some(member);
@@ -313,6 +437,15 @@ impl EntityState {
         Some(vec![effect])
     }
 
+    pub(in crate::entity) fn pair_reconfiguring(&self) -> bool {
+        // Answering a peer GetLSN needs RAP status, not local Phase 1.
+        self.pair_recovery_stage().is_some()
+            && !matches!(
+                self.pair_recovery.as_ref().map(|r| &r.work),
+                Some(Round::Destination(..))
+            )
+    }
+
     pub fn pair_recovery_stage(&self) -> Option<PairRecoveryStage> {
         match &self.pair_recovery.as_ref()?.work {
             Round::Rejoin(rejoin) => rejoin.stage(),
@@ -417,6 +550,19 @@ impl EntityState {
         let stale = || Ok(Transition::ignored(Disposition::IgnoredStale));
         let invalid = |_| Failure::Admission("invalid persisted recovery payload");
         let generation = &admission.generation;
+        // A new binding can precede its first command. Never complete or
+        // replay the previous sender's work against the replacement route.
+        if self
+            .pair_recovery
+            .as_ref()
+            .is_some_and(|r| r.generation != *generation)
+            && !matches!(
+                work.kind,
+                Kind::DoReconfiguration { .. } | Kind::GetLsn { .. }
+            )
+        {
+            return stale();
+        }
         let active = self.pair_recovery.as_ref().map(|r| &r.work);
         let replay = || {
             let Some(mut effects) = self.pair_recovery_actions(generation) else {

@@ -287,17 +287,20 @@ async fn retry_unlaunched(
 }
 
 fn launch(root: &Path, replacement: bool) -> OwnedApp {
+    launch_test(
+        root,
+        if replacement {
+            "crash::rejoin::interrupted::secondary_lost_again_at_build"
+        } else {
+            "crash::rejoin::secondary_process_rejoins_the_surviving_primary"
+        },
+    )
+}
+
+fn launch_test(root: &Path, test: &str) -> OwnedApp {
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     command
-        .args([
-            "--exact",
-            if replacement {
-                "crash::rejoin::interrupted::secondary_lost_again_at_build"
-            } else {
-                "crash::rejoin::secondary_process_rejoins_the_surviving_primary"
-            },
-            "--nocapture",
-        ])
+        .args(["--exact", test, "--nocapture"])
         .env(CHILD, root);
     let mut child = None;
     OwnedApp::start(&mut child, command).unwrap();
@@ -310,6 +313,15 @@ async fn fenced(
     watch: &mut PersistedNodeWatch,
     down: &ra::RestartBinding,
 ) -> (PersistedStartup, Store) {
+    try_fenced(root, child, watch, down).await.unwrap()
+}
+
+async fn try_fenced(
+    root: &Path,
+    child: &mut OwnedApp,
+    watch: &mut PersistedNodeWatch,
+    down: &ra::RestartBinding,
+) -> Result<(PersistedStartup, Store), Error> {
     child.cleanup().unwrap();
     let until = Instant::now() + WAIT;
     loop {
@@ -324,13 +336,12 @@ async fn fenced(
             )
             .await
         {
-            Ok(pair) => return pair,
             Err(Error::Activation(fube_hosting::local::LocalError::Busy))
                 if Instant::now() < until =>
             {
                 tokio::time::sleep(Duration::from_millis(2)).await
             }
-            Err(error) => panic!("{error:?}"),
+            result => return result,
         }
     }
 }
@@ -384,12 +395,21 @@ pub(crate) async fn run(
         None
     };
     let mut down = binding();
-    let mut watch = if let Some(cut) = cut {
+    let (mut watch, withheld) = if let Some(cut) = cut {
         interrupted::interrupt(primary, root, &mut child, &mut down, cut, commit).await
     } else {
-        PersistedNodeWatch::observe(options(root), child.status(), down.clone(), report).unwrap()
+        let watch =
+            PersistedNodeWatch::observe(options(root), child.status(), down.clone(), report)
+                .unwrap();
+        (watch, None)
     };
     let (startup, store) = fenced(root, &mut child, &mut watch, &down).await;
+    if cut == Some(Stop::Refresh) {
+        interrupted::drain_refresh(primary, id, &down.local).await;
+    }
+    if cut == Some(Stop::Secondary) {
+        fs::remove_file(root.join("data/hold-activation")).unwrap();
+    }
     let original_log = if cut.is_some() {
         Uuid::from_slice(&fs::read(root.join("original-stream")).unwrap()).unwrap()
     } else {
@@ -446,6 +466,13 @@ pub(crate) async fn run(
     let survivor = &original.body.replica.node;
     let local = secondary.snapshot(id).committed.unwrap();
     let returning = &local.body.replica.node;
+    if matches!(cut, Some(Stop::Copy | Stop::Build)) {
+        let mut wrong = p.clone();
+        wrong.units.0[0].replicas.0[1].description.state = NativeReplicaState::Ready;
+        assert!(secondary
+            .bind_persisted_rejoin(&old, survivor, &wrong)
+            .is_err());
+    }
     if cut.is_some() {
         let mut wrong = p.clone();
         wrong.units.0[0].replicas.0[1]
@@ -485,7 +512,8 @@ pub(crate) async fn run(
     assert!(primary.add_replica_from_fm(stale, &fm, &header).is_err());
     let pending = request(address, "POST", "large/11");
     tokio::pin!(pending);
-    if cut.is_none() {
+    let ready_predecessor = cut.is_none() || cut == Some(Stop::Refresh);
+    if ready_predecessor {
         assert!(
             tokio::time::timeout(Duration::from_millis(150), &mut pending)
                 .await
@@ -502,7 +530,8 @@ pub(crate) async fn run(
         &mut secondary,
         &intent,
         &header,
-        cut.is_none().then_some(&mut pending),
+        withheld,
+        ready_predecessor.then_some(&mut pending),
     )
     .await;
     let version = pending.await["commit"].as_i64().unwrap();
@@ -570,6 +599,7 @@ async fn rebuild(
     s: &mut Node,
     intent: &AddReplica,
     header: &GenerationHeader,
+    mut withheld: Option<ActivateReply>,
     mut pending: Option<&mut (impl std::future::Future<Output = Value> + Unpin)>,
 ) {
     let id = intent.unit.id.guid.0;
@@ -597,7 +627,8 @@ async fn rebuild(
     let mut retry = Instant::now() + Duration::from_millis(100);
     let mut dropped = None;
     let mut completed = None;
-    let interrupted = before.rejoining_secondary();
+    let interrupted =
+        before.persisted_membership().unwrap().replicas.0[1].state == NativeReplicaState::InBuild;
     let mut removed = false;
     let mut activation = None;
     let mut opens = 0;
@@ -682,6 +713,9 @@ async fn rebuild(
                 }
                 ra::Effect::PeerActivateReply { body, .. } => {
                     if dropped.is_none() {
+                        if let Some(old) = withheld.take() {
+                            interrupted::reject_late_activation(p, header, old, &body).await;
+                        }
                         // Even the new ActiveSecondary cannot vote until the
                         // Primary accepts the reply and refreshes RAP.
                         if let Some(pending) = pending.as_deref_mut() {

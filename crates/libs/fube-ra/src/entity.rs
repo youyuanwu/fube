@@ -189,6 +189,18 @@ pub fn interrupted_secondary(body: &AddInstance) -> bool {
 pub struct PersistedPeer {
     remote: Replica,
     history: ReplicaDeactivationInfo,
+    // Supervisor evidence only: the live StandBy is not yet in the E1 row.
+    retry_peer: fubst::serde::Trailing<Box<Replica>>,
+    unbound_generation: fubst::serde::Trailing<GenerationNumber>,
+}
+
+/// Supervisor evidence frozen before a persisted Node is lost.
+pub struct ObservedMember<'a> {
+    pub local: &'a AddInstance,
+    pub peer: &'a PersistedPeer,
+    pub rejoin_activation: Option<&'a Activate>,
+    pub rejoin_promotion: Option<&'a DoReconfiguration>,
+    pub unissued_copy_retry: Option<(&'a FmSession, &'a FailoverUnit)>,
 }
 
 pub fn valid_persisted_pair_open(body: &AddInstance) -> bool {
@@ -367,7 +379,7 @@ pub struct PersistedReopen {
     store: store::Store,
     id: EntityId,
     former_primary: bool,
-    interrupted_secondary: Option<Box<Replica>>,
+    interrupted_rejoin: Option<Box<Replica>>,
 }
 
 /// Profiles for the separate volatile handoff protocol.
@@ -1202,7 +1214,7 @@ struct View {
     persisted_failover: Option<persisted_failover::Loss>,
     persisted_return: Option<persisted_failover::Return>,
     former_primary: bool,
-    interrupted_secondary: Option<Box<Replica>>,
+    interrupted_rejoin: Option<Box<Replica>>,
     generations: GenerationState,
     fmm_generations: GenerationState,
     generations_touched: bool,

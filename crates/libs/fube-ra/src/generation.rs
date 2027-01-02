@@ -245,7 +245,7 @@ fn configuration(state: Option<&EntityState>) -> Option<FailoverUnitInfo> {
             },
         )
     };
-    let reconfiguring = state.pair_recovery_stage().is_some()
+    let reconfiguring = state.pair_reconfiguring()
         || state.reconfiguration.as_ref().is_some_and(|configuration| {
             matches!(
                 configuration.stage,
@@ -374,6 +374,24 @@ impl GenerationState {
 }
 
 impl View {
+    pub(super) fn matches_pending_fm_upload(
+        &self,
+        upload: u64,
+        source: &NodeInstance,
+        state: &EntityState,
+    ) -> bool {
+        self.generations.upload_pending
+            && self.lfum.get(&upload).is_some_and(|snapshot| {
+                snapshot.claimed
+                    && snapshot.owner == Owner::Fm
+                    && snapshot.source == *source
+                    && snapshot.generation == self.generations.receive
+                    && snapshot.units.len() == 1
+                    && snapshot.units.get(&state.body.unit.id.guid.0)
+                        == configuration(Some(state)).as_ref()
+            })
+    }
+
     pub(super) fn generations_mut(&mut self, owner: Owner) -> &mut GenerationState {
         match owner {
             Owner::Fm => &mut self.generations,

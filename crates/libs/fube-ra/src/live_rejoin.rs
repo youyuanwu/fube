@@ -36,23 +36,70 @@ impl Rejoin {
 }
 
 impl PairBinding {
-    pub(in crate::entity::replica_upload::standby) fn interrupted_build(
+    pub(in crate::entity) fn matches_rejoining_survivor(
+        &self,
+        state: &EntityState,
+        generation: &GenerationNumber,
+        old: &AddInstance,
+        peer: &PersistedPeer,
+    ) -> bool {
+        let Some(round) = &state.pair_recovery else {
+            return false;
+        };
+        if !self.rejoin
+            || self.candidate
+            || !self.active(state, generation)
+            || round.generation != *generation
+        {
+            return false;
+        }
+        let request = match &round.work {
+            Round::Idle(build) if interrupted_secondary(&state.body) => {
+                // The Primary retains N/S while the opened destination is S/I.
+                let create = &build.request.replica.0;
+                let mut primary = self.peer.clone();
+                primary.previous_role = Primary;
+                return peer.remote.state == InBuild
+                    && state
+                        .persisted_membership()
+                        .is_some_and(|c| c.replicas.0[0] == primary)
+                    && create.unit == old.unit
+                    && create.service == old.service
+                    && create.replica == peer.remote
+                    && build.request.deactivation == peer.history;
+            }
+            Round::Activating(request) if peer.remote.state == InBuild => request,
+            Round::Active(request) => request,
+            _ => return false,
+        };
+        state.persisted_membership() == Some(&request.configuration)
+            && request.configuration.replicas.0[0] == self.peer
+    }
+
+    pub(in crate::entity::replica_upload::standby) fn matches_prior_rejoin(
         &self,
         state: &EntityState,
         remote: &Replica,
         generation: &GenerationNumber,
     ) -> bool {
+        let Some(round) = &state.pair_recovery else {
+            return false;
+        };
+        let Round::Rejoin(rejoin) = &round.work else {
+            return false;
+        };
         let mut prior = self.peer.clone();
-        prior.state = InBuild;
+        prior.state = match rejoin.step {
+            Step::Build | Step::Activate => InBuild,
+            Step::Refresh | Step::Complete => Ready,
+            _ => return false,
+        };
         self.rejoin
             && self.candidate
+            && round.generation == self.generation
             && self.generation.older_than(generation)
             && self.active(state, &self.generation)
             && prior == *remote
-            && state.pair_recovery.as_ref().is_some_and(|round| {
-                round.generation == self.generation
-                    && matches!(&round.work, Round::Rejoin(r) if matches!(r.step, Step::Build | Step::Activate))
-            })
     }
 
     fn add(&self, state: &EntityState, request: &AddReplica) -> bool {

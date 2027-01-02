@@ -21,18 +21,24 @@ impl Membership {
         let remote = &self.remote;
         let unit = &body.unit;
         let stable = unit.previous == Epoch::default();
-        // The former Primary remains Down in PC until End, not Dropped.
+        // A failed S/P election retains the old Primary in PC. On the
+        // next attempt its reopened StandBy can answer GetLSN, not vote in CC.
+        let round = recovery_round(unit.previous, unit.current);
+        // Round 3 repeats the PC-only query after losing the round 2 candidate.
+        let retrying = matches!(round, 2 | 3)
+            && local.state == StandBy
+            && remote.up
+            && remote.state == StandBy
+            && !unit.previous.older_than(self.history.epoch);
         let failing_over = !stable
-            && recovery_round(unit.previous, unit.current) == 1
+            && ((round == 1 && !remote.up && remote.state == Ready) || retrying)
             && local.previous_role == Secondary
             && local.current_role == Primary
-            && matches!(local.state, Ready | StandBy)
+            && matches!(local.state, InBuild | Ready | StandBy)
             && remote.previous_role == Primary
             && remote.current_role == NativeReplicaRole::None
-            && !remote.up
-            && remote.state == Ready
             && self.intermediate == Epoch::default()
-            && (self.history.epoch == unit.current
+            && ((local.state != InBuild && self.history.epoch == unit.current)
                 || !unit.previous.older_than(self.history.epoch));
         // Outside a reconfiguration the returning voter opens S/I with
         // PC == CC. The surviving Primary still has no PC.
@@ -50,9 +56,16 @@ impl Membership {
             && matches!(local.state, Ready | StandBy)
             && remote.current_role == Secondary
             && remote.state == InBuild;
+        let reverted = retrying
+            && local.previous_role == Secondary
+            && local.current_role == Secondary
+            && remote.previous_role == Primary
+            && remote.current_role == Primary
+            && self.intermediate == Epoch::default();
         let recovery = !stable
             && !reopening
             && !failing_over
+            && !reverted
             && matches!(
                 (local.previous_role, remote.previous_role),
                 (Primary, Secondary) | (Secondary, Primary)
@@ -75,7 +88,7 @@ impl Membership {
                 return Err(Failure::Admission("invalid unconfirmed peer history"));
             }
         }
-        let roles = if reopening || failing_over {
+        let roles = if reopening || failing_over || reverted {
             true
         } else if recovery {
             let intermediate = self.intermediate == unit.current;
@@ -151,6 +164,8 @@ impl Membership {
         if !roles
             || (!recovery
                 && !reopening
+                && !failing_over
+                && !reverted
                 && !refreshing
                 && (!matches!(local.state, StandBy | Ready) || remote.state != Ready))
             || unit.target != 2
@@ -258,7 +273,7 @@ impl Membership {
 
 // Zero is not a recovery round. A retained PC can span multiple exact
 // Primary increments, but every new request must still advance by just one.
-fn recovery_round(pc: Epoch, cc: Epoch) -> i64 {
+pub(super) fn recovery_round(pc: Epoch, cc: Epoch) -> i64 {
     if pc == Epoch::default()
         || pc.configuration < 0
         || pc.data_loss != cc.data_loss

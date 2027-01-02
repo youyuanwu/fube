@@ -22,6 +22,8 @@ struct NodeInventory {
 pub struct PersistedNodeWatch {
     ready: AddInstance,
     promotion: Option<Box<DoReconfiguration>>,
+    unissued_copy_retry: Option<ra::FmSession>,
+    rejoin_activation: Option<Box<Activate>>,
     peer: Option<ra::PersistedPeer>,
     binding: ra::RestartBinding,
     host: PersistedHostWatch,
@@ -44,9 +46,12 @@ impl PersistedNodeWatch {
                         || ra::reopening_singleton(&inventory.ready))
             }
             h::local::Profile::PersistedStatefulPair => {
-                inventory.peer.0.is_some()
-                    && (ra::ready_persisted_pair(&inventory.ready)
-                        || ra::interrupted_secondary(&inventory.ready))
+                inventory.peer.0.as_ref().is_some_and(|peer| {
+                    peer.matches_observation_generation(&inventory.generation)
+                        && (ra::ready_persisted_pair(&inventory.ready)
+                            || ra::interrupted_secondary(&inventory.ready)
+                            || peer.copy_election_member(&inventory.ready))
+                })
             }
             _ => false,
         };
@@ -65,13 +70,15 @@ impl PersistedNodeWatch {
         Ok(Self {
             ready: inventory.ready,
             promotion: None,
+            unissued_copy_retry: None,
+            rejoin_activation: None,
             peer: inventory.peer.0,
             binding,
             host: PersistedHostWatch::observe(options, process, report.host)?,
         })
     }
 
-    /// The original Ready, reopening StandBy or rejoining Idle observation.
+    /// The original Ready, reopening or redirected StandBy, or rejoining Idle.
     /// This description is never access proof.
     pub fn ready(&self) -> &AddInstance {
         &self.ready
@@ -84,20 +91,103 @@ impl PersistedNodeWatch {
         fm: &ra::FmSession,
         request: &DoReconfiguration,
     ) -> Result<()> {
-        if *fm != self.binding.fm || self.promotion.as_deref().is_some_and(|old| old != request) {
+        if *fm != self.binding.fm
+            || self.unissued_copy_retry.is_some()
+            || self.rejoin_activation.is_some()
+            || self.promotion.as_deref().is_some_and(|old| old != request)
+        {
             return Err(Error::Unsupported);
         }
-        ra::validate_reopen_promotion(&self.ready, request)?;
+        if let Some(peer) = &self.peer {
+            if peer.copy_election_member(&self.ready) {
+                peer.validate_copy_retry(&self.ready, request)?;
+            } else {
+                peer.validate_rejoin_promotion(&self.ready, request)?;
+            }
+        } else {
+            ra::validate_reopen_promotion(&self.ready, request)?;
+        }
         self.promotion = Some(Box::new(request.clone()));
         Ok(())
+    }
+
+    /// After retiring the candidate, the surviving FM explicitly confirms
+    /// its current unit. An absent promotion receipt is not this evidence.
+    pub fn confirm_unissued_copy_retry(
+        &mut self,
+        down: &ra::RestartBinding,
+        unit: &FailoverUnit,
+    ) -> Result<()> {
+        self.check_down(down)?;
+        if unit != &self.ready.unit
+            || down.fm.generation.owner != down.fm.source.id
+            || self.promotion.is_some()
+            || self.rejoin_activation.is_some()
+            || !self
+                .peer
+                .as_ref()
+                .is_some_and(|peer| peer.observed_copy_candidate(&self.ready))
+        {
+            return Err(Error::Unsupported);
+        }
+        self.unissued_copy_retry = Some(down.fm.clone());
+        Ok(())
+    }
+
+    /// Pin the authenticated Primary's Activate before delivery, not its result.
+    pub fn track_rejoin_activation(
+        &mut self,
+        source: &NodeInstance,
+        header: &GenerationHeader,
+        request: &Activate,
+    ) -> Result<()> {
+        let [primary, _] = request.configuration.replicas.0.as_slice() else {
+            return Err(Error::Unsupported);
+        };
+        if self.promotion.is_some()
+            || self.unissued_copy_retry.is_some()
+            || primary.node != *source
+            || header.for_fm_replica
+            || header.number != self.binding.fm.generation
+        {
+            return Err(Error::Unsupported);
+        }
+        self.peer
+            .as_ref()
+            .ok_or(Error::Unsupported)?
+            .validate_rejoin_activation(&self.ready, request)?;
+        self.rejoin_activation = Some(Box::new(request.clone()));
+        Ok(())
+    }
+
+    fn observed_member(&self) -> Result<ra::ObservedMember<'_>> {
+        Ok(ra::ObservedMember {
+            local: &self.ready,
+            peer: self.peer.as_ref().ok_or(Error::Unsupported)?,
+            rejoin_activation: self.rejoin_activation.as_deref(),
+            rejoin_promotion: self.promotion.as_deref(),
+            unissued_copy_retry: self
+                .unissued_copy_retry
+                .as_ref()
+                .map(|fm| (fm, &self.ready.unit)),
+        })
     }
 
     fn check_down(&self, down: &ra::RestartBinding) -> Result<()> {
         if down.local != self.binding.local
             || down.deployment != self.binding.deployment
             || down.fm.source != self.binding.fm.source
+            || self
+                .unissued_copy_retry
+                .as_ref()
+                .is_some_and(|fm| fm != &down.fm)
             || down.fm.generation.older_than(&self.binding.fm.generation)
-            || ((ra::reopening_singleton(&self.ready) || ra::interrupted_secondary(&self.ready))
+            || ((ra::reopening_singleton(&self.ready)
+                || ra::interrupted_secondary(&self.ready)
+                || self
+                    .peer
+                    .as_ref()
+                    .is_some_and(|p| p.copy_election_member(&self.ready)))
                 && down.fm.generation == self.binding.fm.generation)
         {
             return Err(Error::Unsupported);
@@ -118,10 +208,16 @@ impl PersistedNodeWatch {
     ) -> Result<(PersistedStartup, Store)> {
         self.check_down(down)?;
         self.host.fence(process)?;
-        let (store, reopen) = if let Some(peer) = &self.peer {
+        let (store, reopen) = if self.peer.is_some() {
             Node::limit_settings(&mut settings, h::local::Profile::PersistedStatefulPair);
-            down.open_crashed_member(path, &self.ready, peer, now_ticks, description, settings)
-                .await?
+            down.open_observed_member(
+                path,
+                self.observed_member()?,
+                now_ticks,
+                description,
+                settings,
+            )
+            .await?
         } else {
             Node::limit_settings(
                 &mut settings,
@@ -151,6 +247,18 @@ impl PersistedNodeWatch {
 pub struct PersistedStartup {
     reopen: ra::PersistedReopen,
     activation: Activation,
+}
+
+#[derive(Clone, Copy)]
+enum Observation<'a> {
+    Ready,
+    Reopening,
+    Building,
+    PendingCopyUpload(u64, &'a NodeInstance, &'a ra::LfumInventory),
+    UnboundCopyElection(&'a NodeInstance, &'a ra::LfumInventory),
+    BoundCopyElection,
+    PendingCopyElection,
+    Redirect,
 }
 
 impl Node {
@@ -194,6 +302,70 @@ impl Node {
         Ok(())
     }
 
+    /// Rebind the fenced redirect sender, not the old progress exchange.
+    pub fn bind_persisted_redirect(
+        &mut self,
+        previous: &NodeInstance,
+        source: &NodeInstance,
+        inventory: &ra::LfumInventory,
+    ) -> Result<()> {
+        self.check_pair_owner()?;
+        self.ra
+            .bind_persisted_redirect(previous, source, inventory)?;
+        Ok(())
+    }
+
+    /// The candidate died before accepting GetLSNReply. The former Primary
+    /// may still be at the original epoch if GetLSN never arrived.
+    pub fn bind_persisted_copy_retry(
+        &mut self,
+        previous: &NodeInstance,
+        source: &NodeInstance,
+        inventory: &ra::LfumInventory,
+    ) -> Result<()> {
+        self.check_pair_owner()?;
+        self.ra
+            .bind_persisted_copy_retry(previous, source, inventory)?;
+        Ok(())
+    }
+
+    /// The surviving FM issued the tracked retry but the fenced candidate
+    /// still reports the preceding epoch. Do not reuse the issued epoch.
+    pub fn bind_persisted_issued_retry(
+        &mut self,
+        watch: &PersistedNodeWatch,
+        source: &NodeInstance,
+        inventory: &ra::LfumInventory,
+    ) -> Result<()> {
+        self.check_pair_owner()?;
+        if watch.binding.fm.source != inventory.source
+            || !watch
+                .binding
+                .fm
+                .generation
+                .older_than(&inventory.generation)
+        {
+            return Err(Error::Unsupported);
+        }
+        self.ra
+            .bind_persisted_issued_retry(watch.observed_member()?, source, inventory)?;
+        Ok(())
+    }
+
+    /// Rebind at the FM-confirmed E1 epoch. Only a fresh FM request can
+    /// issue E2, and it must name the replacement candidate.
+    pub fn bind_persisted_unissued_retry(
+        &mut self,
+        watch: &PersistedNodeWatch,
+        source: &NodeInstance,
+        inventory: &ra::LfumInventory,
+    ) -> Result<()> {
+        self.check_pair_owner()?;
+        self.ra
+            .bind_persisted_unissued_retry(watch.observed_member()?, source, inventory)?;
+        Ok(())
+    }
+
     fn check_pair_owner(&mut self) -> Result<()> {
         if !self.persisted_pair()
             || self.failure_fenced
@@ -215,7 +387,7 @@ impl Node {
     }
 
     pub fn persisted_node_report(&self) -> Result<PersistedNodeReport> {
-        self.report_persisted(false)
+        self.report_persisted(Observation::Ready)
     }
 
     /// Observe an already launched replacement before Existing Open or
@@ -224,19 +396,85 @@ impl Node {
         if self.persisted_pair() {
             return Err(Error::Unsupported);
         }
-        self.report_persisted(true)
+        self.report_persisted(Observation::Reopening)
     }
 
-    /// Pin an opened S/I owner before dispatching Activate. A changed
-    /// membership on disk invalidates this observation.
+    /// Pin an opened S/I owner before dispatching Activate. Only a tracked
+    /// same-CC Activate can account for a change on disk.
     pub fn interrupted_secondary_report(&self) -> Result<PersistedNodeReport> {
         if !self.persisted_pair() {
             return Err(Error::Unsupported);
         }
-        self.report_persisted(true)
+        self.report_persisted(Observation::Reopening)
     }
 
-    fn report_persisted(&self, reopening: bool) -> Result<PersistedNodeReport> {
+    /// Observe the exact configured peer during Build, without inferring copy success.
+    pub fn building_primary_report(&self) -> Result<PersistedNodeReport> {
+        if !self.persisted_pair() {
+            return Err(Error::Unsupported);
+        }
+        self.report_persisted(Observation::Building)
+    }
+
+    /// Observe the reverted membership after the PC-only redirect commits.
+    pub fn redirected_secondary_report(&self) -> Result<PersistedNodeReport> {
+        if !self.persisted_pair() {
+            return Err(Error::Unsupported);
+        }
+        self.report_persisted(Observation::Redirect)
+    }
+
+    /// Capture the reopened candidate and bound former Primary before
+    /// tracking the FM retry. The binding alone cannot authorize a retry.
+    pub fn bound_copy_election_report(&self) -> Result<PersistedNodeReport> {
+        if !self.persisted_pair() {
+            return Err(Error::Unsupported);
+        }
+        self.report_persisted(Observation::BoundCopyElection)
+    }
+
+    /// Validate the former Primary's authenticated inventory without
+    /// installing a peer route or enabling an election request.
+    pub fn unbound_copy_election_report(
+        &mut self,
+        source: &NodeInstance,
+        inventory: &ra::LfumInventory,
+    ) -> Result<PersistedNodeReport> {
+        self.check_pair_owner()?;
+        self.report_persisted(Observation::UnboundCopyElection(source, inventory))
+    }
+
+    /// The former Primary's inventory is acknowledged, but this candidate's
+    /// claimed upload is not. Capturing the watch does not complete it.
+    pub fn pending_copy_upload_report(
+        &mut self,
+        upload: u64,
+        source: &NodeInstance,
+        inventory: &ra::LfumInventory,
+    ) -> Result<PersistedNodeReport> {
+        self.check_pair_owner()?;
+        self.report_persisted(Observation::PendingCopyUpload(upload, source, inventory))
+    }
+
+    /// Pin the committed PC-only candidate while waiting for local status
+    /// or the peer's GetLSNReply. Neither result is part of the observation.
+    pub fn pending_copy_election_report(&self) -> Result<PersistedNodeReport> {
+        if !self.persisted_pair() {
+            return Err(Error::Unsupported);
+        }
+        self.report_persisted(Observation::PendingCopyElection)
+    }
+
+    fn report_persisted(&self, observation: Observation<'_>) -> Result<PersistedNodeReport> {
+        let reopening = matches!(
+            observation,
+            Observation::Reopening
+                | Observation::Redirect
+                | Observation::PendingCopyUpload(..)
+                | Observation::UnboundCopyElection(..)
+                | Observation::BoundCopyElection
+                | Observation::PendingCopyElection
+        );
         let selected = self.selected.as_ref().ok_or(Error::Unsupported)?;
         let snapshot = self.snapshot(selected.unit.id.guid.0);
         let state = snapshot.committed.ok_or(Error::Busy)?;
@@ -274,12 +512,21 @@ impl Node {
             generation: self.generation_state().receive,
             peer: Trailing(
                 self.persisted_pair()
-                    .then(|| {
-                        if reopening {
-                            state.interrupted_secondary_peer()
-                        } else {
-                            state.persisted_pair_peer()
+                    .then(|| match observation {
+                        Observation::Reopening => state.interrupted_secondary_peer(),
+                        Observation::Building => state.building_primary_peer(),
+                        Observation::PendingCopyUpload(upload, source, inventory) => self
+                            .ra
+                            .pending_copy_upload_peer(&state.body, upload, source, inventory),
+                        Observation::UnboundCopyElection(source, inventory) => self
+                            .ra
+                            .unbound_copy_election_peer(&state.body, source, inventory),
+                        Observation::BoundCopyElection => {
+                            self.ra.bound_copy_election_peer(&state.body)
                         }
+                        Observation::PendingCopyElection => state.pending_copy_election_peer(),
+                        Observation::Redirect => state.redirected_secondary_peer(),
+                        Observation::Ready => state.persisted_pair_peer(),
                     })
                     .transpose()?,
             ),

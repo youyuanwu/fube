@@ -25,6 +25,21 @@ async fn secondary_lost_again_before_activate_delivery() {
     singleton(Scenario::Rejoin(Some(Stop::Copy))).await;
 }
 
+#[tokio::test]
+async fn secondary_lost_again_during_activation_callback() {
+    singleton(Scenario::Rejoin(Some(Stop::Secondary))).await;
+}
+
+#[tokio::test]
+async fn secondary_lost_again_before_activate_reply_acceptance() {
+    singleton(Scenario::Rejoin(Some(Stop::Activated))).await;
+}
+
+#[tokio::test]
+async fn secondary_lost_again_during_primary_refresh() {
+    singleton(Scenario::Rejoin(Some(Stop::Refresh))).await;
+}
+
 pub(super) async fn write_suffix(
     root: &Path,
     primary: &str,
@@ -187,7 +202,7 @@ pub(super) fn check_interrupted_copy(
     })
 }
 
-async fn read(root: &Path, name: &str) -> Vec<u8> {
+pub(super) async fn read(root: &Path, name: &str) -> Vec<u8> {
     let until = Instant::now() + WAIT;
     while !root.join(name).exists() {
         assert!(Instant::now() < until, "waiting for {name}");
@@ -196,13 +211,15 @@ async fn read(root: &Path, name: &str) -> Vec<u8> {
     fs::read(root.join(name)).unwrap()
 }
 
-fn send_inventory(root: &Path, name: &str, inventory: &ra::LfumInventory) {
+pub(super) fn send_inventory(
+    root: &Path,
+    name: &str,
+    inventory: &ra::LfumInventory,
+    header: &GenerationHeader,
+) {
     assert_eq!(inventory.owner, Owner::Fm);
     assert_eq!(inventory.source, binding().fm.source);
-    assert_eq!(
-        inventory.generation.generation,
-        binding().fm.generation.generation + 1
-    );
+    assert_eq!(inventory.generation, header.number);
     assert!(inventory.any_replica_found);
     assert_eq!(inventory.units.0.len(), 1);
     let unit = to_vec(&inventory.units.0[0]).unwrap();
@@ -213,7 +230,7 @@ fn send_inventory(root: &Path, name: &str, inventory: &ra::LfumInventory) {
     );
 }
 
-async fn receive_inventory(
+pub(super) async fn receive_inventory(
     root: &Path,
     name: &str,
     header: &GenerationHeader,
@@ -231,12 +248,17 @@ async fn receive_inventory(
 
 async fn replacement(root: &Path) {
     let mut original = launch(root, false);
+    let (mut node, _store) = reopen_destination(root, &mut original).await;
+    drive_until(&mut node, |_| false).await;
+}
+
+pub(super) async fn reopen_destination(root: &Path, original: &mut OwnedApp) -> (Node, Store) {
     let (report, _): (_, String) = serde_json::from_slice(&read(root, "host").await).unwrap();
     let mut watch =
         PersistedNodeWatch::observe(options(root), original.status(), binding(), report).unwrap();
     let id = watch.ready().unit.id.guid.0;
     let commit = serde_json::from_slice(&read(root, "commit").await).unwrap();
-    let (mut startup, _store) = fenced(root, &mut original, &mut watch, &binding()).await;
+    let (mut startup, store) = fenced(root, original, &mut watch, &binding()).await;
     let suffix = root.join("suffix");
     let stream = sole_stream(root);
     if suffix.exists() {
@@ -273,25 +295,35 @@ async fn replacement(root: &Path) {
     }
     assert!(node.interrupted_secondary_report().is_err());
     header.number.generation += 1;
-    let inventory = upload_pair_inventory(&mut node, id, &header).await;
-    send_inventory(root, "secondary-lfum", &inventory);
-    let p = receive_inventory(root, "primary-lfum", &header).await;
+    rejoin_destination(&mut node, root, id, &header).await;
+    (node, store)
+}
+
+pub(super) async fn rejoin_destination(
+    node: &mut Node,
+    root: &Path,
+    id: ra::EntityId,
+    header: &GenerationHeader,
+) {
+    let inventory = upload_pair_inventory(node, id, header).await;
+    send_inventory(root, "secondary-lfum", &inventory, header);
+    let p = receive_inventory(root, "primary-lfum", header).await;
     let primary = &p.units.0[0].replicas.0[0].description.node;
     node.bind_persisted_rejoin(&binding().local, primary, &p)
         .unwrap();
     let create = from_slice(&read(root, "recreate").await).unwrap();
-    node.create_replica_from_peer(create, primary, &header)
+    node.create_replica_from_peer(create, primary, header)
         .unwrap();
     let until = Instant::now() + WAIT;
     loop {
-        for effect in drive(&mut node) {
+        for effect in drive(node) {
             if let ra::Effect::PeerCreateReplicaReply { body, .. } = effect {
                 assert!(node.persisted_node_report().is_err());
                 let report = node.interrupted_secondary_report().unwrap();
                 publish(root, "replacement", serde_json::to_vec(&report).unwrap());
                 publish(root, "recreated", to_vec(&body).unwrap());
-                if suffix.exists() {
-                    drive_until(&mut node, |n| {
+                if root.join("suffix").exists() {
+                    drive_until(node, |n| {
                         n.activation()
                             .logs()
                             .iter()
@@ -304,13 +336,102 @@ async fn replacement(root: &Path) {
                         .find_map(|line| line.strip_prefix("LOCAL_TXN_APPLY_HELD "))
                         .unwrap();
                     publish(root, "held", held.as_bytes().to_vec());
+                    return;
                 }
-                return drive_until(&mut node, |_| false).await;
+                drive_until(node, |_| {
+                    root.join("reactivate").exists() || root.join("undelivered-activate").exists()
+                })
+                .await;
+                if root.join("undelivered-activate").exists() {
+                    assert!(node.interrupted_secondary_report().is_ok());
+                    assert!(node.persisted_node_report().is_err());
+                    return;
+                }
+                return activate_replacement(node, root, primary, header).await;
             }
         }
         assert!(Instant::now() < until);
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
+}
+
+async fn activate_replacement(
+    node: &mut Node,
+    root: &Path,
+    primary: &NodeInstance,
+    header: &GenerationHeader,
+) {
+    let request: Activate = from_slice(&read(root, "reactivate").await).unwrap();
+    let id = request.configuration.unit.id.guid.0;
+    node.activate_replica_from_peer(request.clone(), primary, header)
+        .unwrap();
+    if root.join("hold-activation").exists() {
+        drive_until(node, |n| {
+            n.activation()
+                .logs()
+                .iter()
+                .any(|line| line == "LOCAL_TXN_ACTIVATION_HELD")
+        })
+        .await;
+        let state = node.snapshot(id).committed.unwrap();
+        assert_eq!(
+            state.pair_recovery_stage(),
+            Some(ra::PairRecoveryStage::Secondary)
+        );
+        assert_eq!(state.persisted_membership(), Some(&request.configuration));
+        assert!(node.persisted_node_report().is_err());
+        publish(root, "activation-held", vec![]);
+        return;
+    }
+    let until = Instant::now() + WAIT;
+    loop {
+        for effect in drive(node) {
+            if let ra::Effect::PeerActivateReply { target, body } = effect {
+                assert_eq!(&target, primary);
+                assert_eq!(body.error, 0);
+                assert_eq!(body.unit, request.configuration.unit);
+                assert_eq!(body.replica, request.configuration.replicas.0[1]);
+                node.persisted_node_report().unwrap();
+                publish(root, "reactivated", to_vec(&body).unwrap());
+                return;
+            }
+        }
+        assert!(Instant::now() < until, "{:?}", node.activation().logs());
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+pub(super) async fn reject_late_activation(
+    primary: &mut Node,
+    header: &GenerationHeader,
+    old: ActivateReply,
+    current: &ActivateReply,
+) {
+    assert_eq!(old.unit, current.unit);
+    assert_eq!(old.replica.id, current.replica.id);
+    assert_eq!(old.replica.instance + 1, current.replica.instance);
+    assert!(primary
+        .activate_reply_from_peer(old.clone(), &old.replica.node, header)
+        .is_err());
+
+    // Check RA's instance fence independently of the retired route and endpoint.
+    let mut stale = current.clone();
+    stale.replica.instance = old.replica.instance;
+    for reply in [old, stale] {
+        let token = primary
+            .activate_reply_from_peer(reply, &current.replica.node, header)
+            .unwrap();
+        activation::ignored(primary, token).await;
+    }
+    let state = primary.snapshot(current.unit.id.guid.0).committed.unwrap();
+    assert_eq!(
+        state.pair_recovery_stage(),
+        Some(ra::PairRecoveryStage::Activate)
+    );
+    assert_eq!(
+        state.persisted_membership().unwrap().replicas.0[1].state,
+        NativeReplicaState::InBuild
+    );
 }
 
 pub(super) async fn interrupt(
@@ -320,9 +441,67 @@ pub(super) async fn interrupt(
     down: &mut ra::RestartBinding,
     cut: Stop,
     commit: i64,
-) -> PersistedNodeWatch {
+) -> (PersistedNodeWatch, Option<ActivateReply>) {
+    if cut == Stop::Secondary {
+        publish(root, "hold-activation", vec![]);
+        fs::write(root.join("data/hold-activation"), []).unwrap();
+    }
     publish(root, "commit", serde_json::to_vec(&commit).unwrap());
     down.fm.generation.generation += 1;
+    let (watch, withheld) = rejoin_source(primary, root, down, cut, Some(child)).await;
+    let mut watch = watch.unwrap();
+    assert!(matches!(
+        watch
+            .prepare_after_node_down(
+                child.status(),
+                down,
+                &root.join("ra.sqlite"),
+                1,
+                Default::default(),
+                Default::default()
+            )
+            .await,
+        Err(Error::Unsupported)
+    ));
+    down.fm.generation.generation += 1;
+    (watch, withheld)
+}
+
+fn track_activation(
+    watch: &mut PersistedNodeWatch,
+    source: &NodeInstance,
+    header: &GenerationHeader,
+    body: &Activate,
+) {
+    let destination = &body.configuration.replicas.0[1].node;
+    assert!(watch
+        .track_rejoin_activation(destination, header, body)
+        .is_err());
+    let mut stale = header.clone();
+    stale.number.generation -= 1;
+    assert!(watch.track_rejoin_activation(source, &stale, body).is_err());
+    let mut wrong = body.clone();
+    wrong.deactivation.catchup_lsn += 1;
+    assert!(watch
+        .track_rejoin_activation(source, header, &wrong)
+        .is_err());
+    watch.track_rejoin_activation(source, header, body).unwrap();
+    let mut wrong = body.clone();
+    wrong.configuration.replicas.0[1]
+        .replication_endpoint
+        .clear();
+    assert!(watch
+        .track_rejoin_activation(source, header, &wrong)
+        .is_err());
+}
+
+pub(super) async fn rejoin_source(
+    primary: &mut Node,
+    root: &Path,
+    down: &mut ra::RestartBinding,
+    cut: Stop,
+    mut child: Option<&mut OwnedApp>,
+) -> (Option<PersistedNodeWatch>, Option<ActivateReply>) {
     let header = GenerationHeader {
         number: down.fm.generation.clone(),
         for_fm_replica: false,
@@ -331,7 +510,7 @@ pub(super) async fn interrupt(
     let id = s.units.0[0].unit.id.guid.0;
     let replica = &s.units.0[0].replicas.0[1].description;
     let p = pair_inventory(primary, id, &header).await;
-    send_inventory(root, "primary-lfum", &p);
+    send_inventory(root, "primary-lfum", &p, &header);
     primary
         .bind_persisted_rejoin(&down.local, &replica.node, &s)
         .unwrap();
@@ -346,30 +525,82 @@ pub(super) async fn interrupt(
     let until = Instant::now() + WAIT;
     let mut retry = Instant::now() + Duration::from_millis(100);
     let mut watch = None;
+    let mut withheld = None;
+    let mut created = false;
     'drive: loop {
-        assert!(
-            child.check_alive().is_ok() && Instant::now() < until,
-            "{:?}",
-            child.logs()
-        );
+        if let Some(child) = child.as_deref_mut() {
+            assert!(child.check_alive().is_ok(), "{:?}", child.logs());
+        }
+        assert!(Instant::now() < until, "{:?}", primary.activation().logs());
         for effect in drive(primary) {
             match effect {
-                ra::Effect::PeerCreateReplica { body, .. } if watch.is_none() => {
+                ra::Effect::PeerCreateReplica { body, .. } if !created => {
+                    created = true;
                     publish(root, "recreate", to_vec(&body).unwrap());
                     let reply = from_slice(&read(root, "recreated").await).unwrap();
-                    let report = serde_json::from_slice(&read(root, "replacement").await).unwrap();
-                    let mut opts = options(root);
-                    opts.node.as_mut().unwrap().instance = down.local.instance;
-                    watch = Some(
-                        PersistedNodeWatch::observe(opts, child.status(), down.clone(), report)
-                            .unwrap(),
-                    );
+                    if let Some(child) = child.as_deref() {
+                        let report =
+                            serde_json::from_slice(&read(root, "replacement").await).unwrap();
+                        let mut opts = options(root);
+                        opts.node.as_mut().unwrap().instance = down.local.instance;
+                        watch = Some(
+                            PersistedNodeWatch::observe(opts, child.status(), down.clone(), report)
+                                .unwrap(),
+                        );
+                    }
                     primary
                         .create_replica_reply_from_peer(reply, &down.local, &header)
                         .unwrap();
                 }
                 ra::Effect::BuildIdle { .. } if cut == Stop::Build => break 'drive,
-                ra::Effect::PeerActivate { .. } if cut == Stop::Copy => break 'drive,
+                ra::Effect::PeerActivate { body, .. }
+                    if matches!(
+                        cut,
+                        Stop::Copy | Stop::Secondary | Stop::Activated | Stop::Refresh
+                    ) =>
+                {
+                    if let Some(watch) = &mut watch {
+                        let source = &p.units.0[0].replicas.0[0].description.node;
+                        track_activation(watch, source, &header, &body);
+                    }
+                    if cut == Stop::Copy {
+                        publish(root, "undelivered-activate", to_vec(&body).unwrap());
+                        break 'drive;
+                    }
+                    publish(root, "reactivate", to_vec(&body).unwrap());
+                    if cut == Stop::Secondary {
+                        read(root, "activation-held").await;
+                    } else {
+                        let reply: ActivateReply =
+                            from_slice(&read(root, "reactivated").await).unwrap();
+                        assert_eq!(reply.replica, body.configuration.replicas.0[1]);
+                        if cut == Stop::Refresh {
+                            // Drain any Add retry that raced Build completion.
+                            drive_until(primary, Node::execution_quiescent).await;
+                            primary
+                                .activate_reply_from_peer(reply, &down.local, &header)
+                                .unwrap();
+                            wait_committed(primary, id, |state| {
+                                state.pair_recovery_stage() == Some(ra::PairRecoveryStage::Refresh)
+                            })
+                            .await;
+                            // Dispatch the Ready vector, but don't pump its completion.
+                            primary.drive().unwrap();
+                            break 'drive;
+                        }
+                        withheld = Some(reply);
+                    }
+                    let state = primary.snapshot(id).committed.unwrap();
+                    assert_eq!(
+                        state.pair_recovery_stage(),
+                        Some(ra::PairRecoveryStage::Activate)
+                    );
+                    assert_eq!(
+                        state.persisted_membership().unwrap().replicas.0[1].state,
+                        NativeReplicaState::InBuild
+                    );
+                    break 'drive;
+                }
                 ra::Effect::PeerActivate { .. } => panic!("copy finished before interruption"),
                 ra::Effect::AddReplicaReply(_) => panic!("rejoin completed without activation"),
                 _ => {}
@@ -398,20 +629,58 @@ pub(super) async fn interrupt(
         }
         tokio::time::sleep(Duration::from_millis(2)).await;
     }
-    let mut watch = watch.unwrap();
-    assert!(matches!(
-        watch
-            .prepare_after_node_down(
-                child.status(),
-                down,
-                &root.join("ra.sqlite"),
-                1,
-                Default::default(),
-                Default::default()
-            )
-            .await,
-        Err(Error::Unsupported)
-    ));
-    down.fm.generation.generation += 1;
-    watch
+    (watch, withheld)
+}
+
+pub(super) async fn drain_refresh(primary: &mut Node, id: ra::EntityId, old: &NodeInstance) {
+    let state = primary.snapshot(id).committed.unwrap();
+    assert_eq!(
+        state.pair_recovery_stage(),
+        Some(ra::PairRecoveryStage::Refresh)
+    );
+    let config = state.persisted_membership().unwrap();
+    let secondary = &config.replicas.0[1];
+    assert_eq!(secondary.node, *old);
+    assert_eq!(secondary.state, NativeReplicaState::Ready);
+    let mut updated = false;
+    let mut replied = false;
+    let until = Instant::now() + WAIT;
+    loop {
+        primary.drive().unwrap();
+        for command in primary.take_command_receipts() {
+            command.result.unwrap();
+        }
+        for receipt in primary.take_effect_receipts() {
+            match receipt.dispatch.effect {
+                ra::Effect::UpdateConfiguration { body, flags, .. } => {
+                    assert!(matches!(
+                        receipt.disposition,
+                        fube_node::local::LocalDisposition::Written
+                    ));
+                    assert_eq!(body.as_ref(), config);
+                    assert_eq!(flags, NativeProxyFlags::NONE);
+                    updated = true;
+                }
+                ra::Effect::AddReplicaReply(reply) => {
+                    assert_eq!(reply.error, 0);
+                    assert_eq!(reply.replica, *secondary);
+                    replied = true;
+                }
+                other => panic!("unexpected refresh action: {other:?}"),
+            }
+        }
+        if primary
+            .snapshot(id)
+            .committed
+            .unwrap()
+            .pair_recovery_stage()
+            .is_none()
+            && primary.execution_quiescent()
+        {
+            assert!(updated && replied);
+            return;
+        }
+        assert!(Instant::now() < until, "{:?}", primary.activation().logs());
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
 }

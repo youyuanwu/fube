@@ -1871,7 +1871,10 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R8. Live persisted execution | [R8a](#r8a-fresh-local-persisted-primary) through [R8e](#r8e-live-secondary-admission) open, restart, promote and build a live persisted pair. [R8f](#r8f-singleton-app-host-crash) through [R8k](#r8k-live-candidate-redirect) recover singleton and pair app hosts under explicit FM control. [R8l](#r8l-interrupted-live-progress) through [R8s](#r8s-repeated-and-redirected-interruptions) recover interrupted rounds through activation and End. | [Complete for bounded app-host recovery](#r8t-live-qualification). Independent Node process loss is outside this scope. |
 | R9. [Logical FM transport](ExternalRaDispatch.md#r9-logical-fm-transport) | [R9a-b](ExternalRaDispatch.md#r9a-b-typed-operations-on-configured-links) complete the configured FM, bootstrap and peer contract and native fixture checks. [R9c-d](ExternalRaDispatch.md#r9c-d-independent-progress-and-route-authority) cover bounded receipt scheduling and opt-in ordinary FM route recovery. | [R9e](ExternalRaDispatch.md#r9e-completed-copy-with-an-unsent-result) and [R9f-g](ExternalRaDispatch.md#r9f-g-later-recovery-cases) complete the live volatile scope: exact replacement build and late End replay, coordinated transfer and 3/2 failover with peer links intact. No implicit resend, FM discovery or Node restart. |
 | R10. [Replay after peer exit](#r10-replay-after-peer-exit) | R10a-c implement fenced replay, peer replacement and attach-before-start for the logical profile. | [R10d](ExternalRaDispatch.md#r10d-qualify-physical-loss) covers abrupt Primary or Secondary Node process loss, two embedded logical survivors, fresh Idle rebuild, admission and transfer to the replacement. |
-| R11. Persisted Node restart | [R11a-b](#r11a-b-persisted-singleton-node-loss) recover a stable 1/1 Primary. [R11c](#r11c-persisted-secondary-node-loss) rejoins a configured 2/1 Secondary. [R11d](#r11d-persisted-primary-node-loss) promotes the surviving Secondary and rebuilds the former Primary. | [R11e](#r11e-interrupted-persisted-startup) covers abandoned startup and a second singleton process loss. [R11f](#r11f-interrupted-secondary-rejoin) covers a second Secondary loss during Partial or Full copy and before Activate delivery. The supervisor and FM must survive. |
+| R11. Persisted Node restart | [R11a-b](#r11a-b-persisted-singleton-node-loss) recover a stable 1/1 Primary. [R11c](#r11c-persisted-secondary-node-loss) rejoins a configured 2/1 Secondary. [R11d](#r11d-persisted-primary-node-loss) promotes the surviving Secondary and rebuilds the former Primary. | [R11e](#r11e-interrupted-persisted-startup) covers abandoned startup and a second singleton process loss. The supervisor and FM must survive. |
+| R11. Interrupted rejoin | [R11f](#r11f-interrupted-secondary-rejoin) covers copy and pre-Activate loss. [R11g](#r11g-secondary-loss-during-rejoin-activation), [R11h](#r11h-secondary-loss-before-activatereply-acceptance) and [R11i](#r11i-secondary-loss-during-primary-refresh) cover Secondary loss during role change, with a withheld reply and during Primary refresh. | Primary loss during [refresh](#r11j-primary-loss-during-rejoin-refresh), [with a withheld reply](#r11k-primary-loss-before-activatereply-acceptance), [during the Secondary callback](#r11l-primary-loss-during-secondary-activation), [before Activate delivery](#r11m-primary-loss-before-activate-delivery) or [during copy](#r11n-primary-loss-during-unfinished-rejoin-copy). Recover the failed election after [app loss](#r11o-recovery-after-the-copy-election-faults) or [candidate Node loss](#r11p-candidate-node-loss-during-the-copy-election). |
+| R11. Interrupted redirect | [R11q](#r11q-redirect-sender-node-loss) recovers the sender after it commits `ChangeConfiguration` at E/E2. Earlier losses cover a [withheld reply](#r11r-candidate-node-loss-before-getlsnreply-acceptance), [pending peer status](#r11s-candidate-node-loss-during-peer-status), [undelivered query](#r11t-candidate-node-loss-before-getlsn-delivery) and [pending local status](#r11u-candidate-node-loss-during-local-status). | Keep the former Primary open. At E/E3, FM selects it only after a committed redirect; otherwise retry the returning candidate first. |
+| R11. Interrupted election retry | [R11v](#r11v-candidate-node-loss-at-retry-commit) covers an issued retry. Earlier losses cover [before issuance](#r11w-candidate-node-loss-before-retry-issuance), [peer binding](#r11x-candidate-node-loss-during-peer-binding) and [pending upload acknowledgment](#r11y-candidate-node-loss-before-upload-acknowledgment). | Preserve the exact E/E1 or E/E2 row. Only explicit FM confirmation that E2 was never issued permits E2 for the replacement. |
 | R12. [Failed repair Idle retirement](#r12-failed-repair-idle-retirement) | A fresh FM Add replaces a removed repair Idle on the same Node ID in volatile 3/2. | [Both Primary histories](ExternalRaDispatch.md#r12-failed-repair-idle-retirement) retain the two voters and their epoch until separate admission. |
 | R13. [FM takeover during repair Idle retirement](#r13-fm-takeover-during-repair-idle-retirement) | Recover the original removal after cancellation, during RAP removal or with an unsent success. | [Logical takeover](ExternalRaDispatch.md#r13-fm-takeover-during-repair-idle-retirement) requires the exact fenced Idle and two live voters. |
 | R14. [Repeated repair Idle failure](ExternalRaDispatch.md#r14-repeated-repair-idle-failure) | Two replacements exit before admission at the same epoch, each with FM takeover. | [Executor coverage](../../crates/libs/fube-ra/tests/entity/repair_idle.rs) rejects the previous Idle's FM retry and late RAP success while the next removal is pending. |
@@ -3882,8 +3885,442 @@ before live writes. Verify both copied checkpoint rows and the suffix at
 their acknowledged TStore versions.
 
 RA process coverage does not cut between the alias moves or between log
-and provider publication. A changed activation record, a failed survivor
-and a second former-Primary loss remain unqualified.
+and provider publication.
+
+#### R11g. Secondary loss during rejoin activation
+
+OpenSF `ReconfigurationAgent::ActivateMessageProcessor` calls
+`FailoverUnit::StartActivate` before sending RAP `UpdateConfiguration`.
+The new configuration can be durable while the application is still
+changing role. `Replica::UpdateStateOnLocalReplicaDown` clears pending
+message state and restores a persisted replica as StandBy, not Ready.
+
+Keep the R11f opened Idle observation. Before delivery, pin the surviving
+Primary's exact same-CC Activate, including both incarnations, endpoints
+and deactivation history. After fencing, accept only the original record
+or the exact format-5 record produced by that command. Without a tracked
+Activate, require the original record. Neither record proves a role
+callback completed or an ActivateReply reached the Primary.
+
+Kill the replacement Node inside `ActiveSecondary` change-role. Reopen
+Existing as StandBy with a new instance. Match the Primary's **InBuild**
+description against the original Idle, not the local Ready record. Repeat
+the FM-directed cleanup and rebuild in R11f. Verify that the old attempt
+cannot vote and that a write replicates after fresh activation and refresh.
+
+#### R11h. Secondary loss before ActivateReply acceptance
+
+OpenSF `FailoverUnit::ActivateCompleted` requires a matching replica
+instance and pending reply. For an InBuild Secondary, activation must
+be pending and the reply must report Ready. As in `BuildSecondary_EndToEnd`,
+only acceptance releases the Primary's configuration refresh and FM
+`AddReplicaReply`.
+
+Let the replacement finish its role change and emit a successful
+`ActivateReply`. Withhold the reply and kill that Node. Local Ready
+does not replace the R11g Idle watch: the surviving Primary still has
+the InBuild instance. Reopen and rebuild as in R11g. During the next
+activation, reject the retired source and ignore the old reply body
+even on the current route. Only the new instance can complete the Add.
+
+#### R11i. Secondary loss during Primary refresh
+
+OpenSF `FailoverUnit::FinishDeactivationInfoUpdate` marks the Secondary
+Ready and requests a replicator configuration update. `ActivateCompleted`
+also releases the FM Add reply without waiting for that update. Kill the
+Secondary after the Primary commits Ready but before it processes the
+refresh completion. Do not infer FM acceptance from either action.
+
+Reuse the original Idle watch. A Ready predecessor in the Primary's
+inventory requires the exact committed Activate record on the returning
+Node. That record also permits the earlier InBuild report in R11g-h;
+the Idle record alone never permits Ready. Check both inventories and
+the Primary's prior round in a newer generation.
+
+Follow `ReconfigurationAgent::AddReplicaMessageProcessor` for a newer
+instance of a configured Secondary: update the replication configuration
+and send CreateReplica, **without** removing an Idle. Join both results
+before Build. A delayed Ready-vector refresh from the predecessor cannot
+satisfy the new update. Preserve the CC and verify replication after the
+new instance activates and the Primary refreshes.
+
+#### R11j. Primary loss during rejoin refresh
+
+Reverse the R11i loss after `ActivateCompleted` commits the configured
+Secondary as Ready. The final RAP refresh and the FM Add reply are
+independent of that commit. Capture the Primary's new membership before
+loss; an observation from before the rejoin still names the old instance.
+
+For this bounded case require a live, fully activated returning Secondary
+and the exact Primary report, CC, endpoints and shared deactivation
+history. The Primary's LFUM description omits progress. Do not restore
+progress from the lost owner or treat the local Ready role as authority.
+Fence the Primary and retire the rejoin route before following the
+explicit R11d FM promotion, status, catch-up and End barriers. Reopen
+the former Primary only as StandBy, then rebuild and separately admit it.
+
+The [process case](../../crates/samples/rust-txn-app/tests/persisted_singleton/failover.rs)
+reopens the Secondary after app-host loss, then kills the Primary Node
+with the refresh outstanding. Reject the pre-rejoin report, read the
+original commit on the promoted Secondary and commit a new write before
+opening the old Primary's store. Check the returning incarnation on both
+creation and activation replies, then verify copy and live replication.
+
+#### R11k. Primary loss before ActivateReply acceptance
+
+Withhold the activated Secondary's successful reply. The Primary has
+completed Build and is waiting for ActivateReply; its configured peer
+and the FM's candidate are still InBuild. OpenSF
+`ReconfigurationTask::ReconfigPrimary` considers up CC members, not
+just Ready replicas. `SwapPrimary` changes roles, not replica state.
+The FM sends S/P InBuild; RA `UpdateLocalReplicaStatesAndRoles` keeps
+the survivor's local Ready state. Never infer activation from InBuild.
+
+Require the live Secondary's completed same-CC Activate and the fenced
+Primary's matching report, including the exact endpoint, instance and
+history. Follow R11j's explicit failover and progress barriers. On
+Existing reopen, retain the old Primary's InBuild description in LFUM.
+The promoted survivor checks that exact prior state, while the returning
+Node must see a Ready Primary in the new one-member CC. Build and
+admit the former Primary separately.
+
+#### R11l. Primary loss during Secondary activation
+
+OpenSF `DoReconfigurationMessageProcessor` accepts a newer configuration
+on the open replica even while the previous Activate awaits RAP.
+`FailoverUnit::DoReconfiguration` clears the old sender and Phase 1
+requests local progress. The earlier role completion cannot answer that
+request or send ActivateReply to the lost Primary.
+
+Fence the Primary while the returning Secondary's `ActiveSecondary`
+callback is pending. Require the exact committed same-CC Activate and
+the Primary's InBuild report. This is not a stable Secondary report.
+Only the explicit higher-epoch S/P InBuild command supersedes activation.
+If RAP is busy, retry status after the callback finishes; require fresh
+progress, catch-up and End before serving. Reconcile the old InBuild
+inventory and restore the pair as in R11k.
+
+#### R11m. Primary loss before Activate delivery
+
+Withhold Activate after successful Build. The surviving configured
+Secondary is still S/I InBuild with PC equal to CC. Require its exact
+opened rejoin, the fenced Primary's post-Build InBuild report and matching
+deactivation history. A fresh Idle, an earlier incarnation or an unfinished
+Build is not this case.
+
+OpenSF `UpdateLocalReplicaStatesAndRoles` takes the roles from the FM
+command without making the replica Ready. Promote directly from Idle
+under the higher-epoch S/P InBuild command. Keep InBuild through status
+and the catch-up request; only successful catch-up marks the Primary
+Ready (`FailoverUnit.cpp:755-764`). Require End before serving. A late
+Activate cannot revive the old route. Restore the former Primary as in
+R11k.
+
+#### R11n. Primary loss during unfinished rejoin copy
+
+Hold Partial or Full copy Apply as in R11f and fence the Primary during
+Build. Its InBuild description identifies the opened S/I destination,
+not a completed copy. Distinguish two FM orderings:
+
+* **Election first.** An explicit S/P InBuild reconfiguration can
+  request status. OpenSF `SecondaryReplicator.UpdateEpochAsyncOperation`
+  faults an unfinished copy; `ReplicatorGetStatusMessageHandler` ignores
+  failed progress. Do not start catch-up, publish an endpoint or count
+  the interrupted prefix as a vote.
+* **Both owners fenced before election.** Reopen both stores Existing
+  as StandBy, retaining the Primary's InBuild and the Secondary's Ready
+  descriptions of one another. Require reciprocal, acknowledged fresh
+  inventories for the exact next instances and the original CC. Use the
+  ordinary paired status and GetLSN election, then copy from the complete
+  log, activate and finish End. Never roll back an issued failover epoch
+  to enter this path.
+
+The [process cases](../../crates/samples/rust-txn-app/tests/persisted_singleton/copy_loss.rs)
+exercise both orderings for both copy modes. A transient fault can start
+Restart before the status error arrives. On the joint restart path,
+verify Partial replays the held commit and Full discards the unpublished
+copy log. Check every restored dictionary version, the new `CopyFinished`
+boundary and a replicated write.
+
+#### R11o. Recovery after the copy election faults
+
+Keep the original PC at E. The failed candidate B has committed E/E1
+with S/P and the old Primary A Down P/N. A still has its stable E
+record with B InBuild. Neither the status failure nor host retirement
+can clear PC, publish progress or roll CC back to E.
+
+1. Fence both hosts before re-opening Existing. Match the acknowledged
+   inventories, exact next instances, opposite saved lifetimes and the
+   single failed Primary increment. Both live replicas are StandBy.
+2. OpenSF `ReconfigurationTask::ReconfigPrimary` retains PC during a
+   reconfiguration. Retry B at E/E2 with A up in PC only. A accepts the
+   GetLSN at E2 because B's inventory established E1. Compare fresh
+   progress and shared deactivation history. Require A's higher tail
+   for this case, not a fabricated vote or a singleton promotion.
+3. `FinishPhase1GetLSN` reverts B's roles to PC and sends
+   `ChangeConfiguration` with only A's progress. FM `ChangeConfigurationProcessor`
+   switches to A at E/E3. Repeat status and GetLSN before the ordinary
+   paired build, activation and End. No change to the data-loss version.
+
+The [process cases](../../crates/samples/rust-txn-app/tests/persisted_singleton/copy_loss.rs)
+retire B's application after the failed status or transient Restart,
+then verify the exact Down StandBy record before reopening. They use
+the real Partial and Full copy tails, reject a non-winning LSN and replay
+the frozen redirect. Verify the original commit versions, completed copy
+and a new replicated write.
+
+#### R11p. Candidate Node loss during the copy election
+
+The candidate Node can die without retiring its application or committing
+Down StandBy. Before dispatch, the supervisor records the exact FM
+`DoReconfiguration` against the opened S/I watch. Use the same identity-only
+S/P InBuild and P/N Down vector as live failover. Do not accept an Activate
+and a promotion as competing explanations for the same observation.
+
+After physical fencing and a newer FM generation, compare the entire
+record **before** LFUM fixup. OpenSF `FailoverUnit::UpdateStateOnLFUMLoad`
+and `Replica::UpdateStateOnLocalReplicaDown` reset runtime progress and
+mark the local replica Down StandBy without forgetting the configuration.
+
+* If the command was never dispatched, the original S/I row still has
+  PC equal to CC. Clear only those temporary build roles as in R11n.
+  Tracking alone cannot advance the epoch.
+* If status failed or transient Restart began, the exact S/P row retains
+  E/E1 and the Down PC Primary. An untracked Idle watch cannot reopen it.
+  Use the R11o inventory, redirect and rebuild sequence, not an election
+  from E. A later status success or another replica instance cannot match
+  this row.
+
+The [process cases](../../crates/samples/rust-txn-app/tests/persisted_singleton/copy_loss.rs)
+kill the candidate before dispatch or after the failed Partial or Full
+copy election. Both Nodes reopen Existing, recover the original dictionary
+versions and replicate a new write. Neither a missing store nor declared
+data loss is covered.
+
+#### R11q. Redirect sender Node loss
+
+After R11o's second election, B sends `ChangeConfiguration` selecting A.
+OpenSF `FailoverUnit::FinishPhase1GetLSN` constructs that message with
+the attempted CC roles. `RevertConfiguration` restores the PC roles and
+clears progress, **not** the E/E2 epoch. The message is not the record
+to reopen.
+
+1. Observe B after the redirect commits and before the next FM command.
+   Fence B's Node and application. Require its exact S/S StandBy record
+   with A P/P StandBy, no IC and the original history. Reopen B Existing
+   under a newer generation. A stays open with its completed `GetLSN`
+   answer and B's old S/S InBuild description.
+2. Match both acknowledged inventories at E/E2, A's unchanged lifetime,
+   B's fenced predecessor and the exact next replica instance. Replace
+   only B's route. Neither incarnation can replay the old progress query.
+3. FM `ChangeConfigurationProcessor` can retain A's selected LSNs. Accept
+   no progress or the exact echo on the new E/E3 `DoReconfiguration`,
+   never a vote from that echo. Query both owners again before catch-up,
+   rebuild, activation and End.
+
+The [process cases](../../crates/samples/rust-txn-app/tests/persisted_singleton/copy_redirect.rs)
+kill B after a real Partial or Full copy redirect. They check the surviving
+owner, reject stale epochs and inconsistent reports, recover the committed
+dictionary versions and replicate a new write.
+
+#### R11r. Candidate Node loss before GetLSNReply acceptance
+
+At E/E2, A has answered B's `GetLSN` but the reply has not reached B.
+Unlike R11q, B has **not** reverted to PC. Its durable row is B S/P
+StandBy with A P/N StandBy. A still reports P/P with B S/S InBuild.
+Both records retain E as PC and neither publishes progress.
+
+1. Pin B while the query is outstanding, then fence the Node and app.
+   Match the exact pre-redirect record before reopening Existing. The
+   pre- and post-redirect watches are not interchangeable. Bind A's
+   unchanged instance and B's exact replacement using fresh, acknowledged
+   inventories. A's old answer cannot be replayed to either sender.
+2. OpenSF `ReconfigurationTask::ReconfigPrimary` requires an available
+   PC Primary or an up CC member. `ReplicaDescription::IsAvailable`
+   requires Ready, not just up. A is StandBy and only B is in CC.
+   With no `ChangeConfiguration`, FM retries B at E/E3. A accepts the
+   replacement's next `GetLSN` and samples RAP again.
+3. Only the fresh higher tail from A causes B to redirect and revert.
+   FM selects A at E/E4 without changing PC or data-loss version. Repeat
+   both status queries before the paired rebuild, activation and End.
+
+The [process cases](../../crates/samples/rust-txn-app/tests/persisted_singleton/copy_redirect.rs)
+withhold the real reply for Partial and Full copy, reject direct promotion
+and stale progress, and verify the recovered versions and a new replicated
+write.
+
+#### R11s. Candidate Node loss during peer status
+
+A has committed B's `GetLSN` at E/E2, but RAP has not returned status
+when B dies. OpenSF `FailoverUnit::ProcessGetLSNMessage` updates CC and
+records the sender without entering local Phase 1. `CopyCCToPC` preserves
+the existing PC. Under `TryGetConfigurationInternal`, A therefore reports
+P/P StandBy with no Primary authority, not InBuild. B still has the
+pre-redirect S/P record from R11r.
+
+Bind the replacement for a retry only. A pending request cannot support
+a completed redirect, even if the incoming inventory claims reverted
+roles. After rebinding, ignore the old RAP completion before the next
+command; after the new query commits, the epoch also fences the old
+completion. Only B's E/E3 query can obtain a fresh answer for selection.
+Use the R11r redirect and E/E4 recovery sequence.
+
+The [process cases](../../crates/samples/rust-txn-app/tests/persisted_singleton/copy_redirect.rs)
+pause A's application, not its Node, for Partial and Full copy. Kill B
+after A dispatches status, then resume the application after both fresh
+inventories are bound. Verify the late completion produces no peer reply,
+the original versions survive and a new write replicates.
+
+#### R11t. Candidate Node loss before GetLSN delivery
+
+B committed E/E2 and sent `GetLSN`, but A never received it. OpenSF
+`FailoverUnit::ProcessGetLSNMessage` advances the receiver's epoch on
+receipt, not on send. A therefore still reports stable E, N/P StandBy
+and the original N/S InBuild peer. B reopens with S/P and A P/N at E/E2.
+
+1. Require A's original E1 binding to the fenced candidate, no local
+   query round and the same unchanged A lifetime. Match the stable unit
+   exactly to B's PC. Check both replica increments: from A's saved
+   InBuild peer to the observed candidate, then to its replacement.
+   This exception is for a copy election retry only, not a committed
+   redirect or an ordinary rejoin.
+2. Binding the acknowledged reports does not advance A. Reject the
+   undelivered E2 query from either sender. Only a new FM retry at E/E3
+   lets B query A. A copies stable E to PC and commits E/E3 directly,
+   without inventing an intermediate progress reply. Use fresh status,
+   redirect and recover at E/E4 as in R11r.
+
+The [process cases](../../crates/samples/rust-txn-app/tests/persisted_singleton/copy_redirect.rs)
+withhold the actual query for Partial and Full copy, fence B, and check
+A's epoch before and after the new query. They reject inconsistent roles,
+epochs and lifetimes, restore the original versions and replicate another
+write.
+
+#### R11u. Candidate Node loss during local status
+
+B has committed the E/E2 retry but its local RAP status is outstanding.
+The durable S/P StandBy and P/N StandBy record is identical to R11t:
+the local LSNs used to start `GetLSN` belong to the live round only.
+Allow the pending election watch after that commit, not from the E/E1
+reopen or peer binding. No saved progress or serving endpoint is valid.
+
+OpenSF `FailoverUnit::UpdateStateAndSendGetLSNMessage` schedules peer and
+local requests in the same phase. Fube's bounded pair path requests local
+status first. This case covers the ordering where A has received no
+query. Keep A at stable E and use R11t's retry, not a direct promotion.
+
+The [process cases](../../crates/samples/rust-txn-app/tests/persisted_singleton/copy_redirect.rs)
+pause B's application before the retry, observe the committed status
+request, then kill B's Node without a local result. For Partial and Full
+copy, reject the old FM request and require fresh status at E/E3, a real
+redirect and recovery at E/E4. Verify the original versions and a new
+replicated write.
+
+#### R11v. Candidate Node loss at retry commit
+
+OpenSF FM `ReconfigurationTask::ReconfigPrimary` advances the configuration
+epoch while retaining PC in an unfinished reconfiguration. The surviving
+FM has issued E/E2 to B. B can die before its RA commits that command or
+after it commits but before the supervisor observes the result. Neither
+case permits FM to reuse E2.
+
+Observe B after the E1 recovery binding. Retain both A's Down P/N record
+and the distinct live StandBy bound from A's acknowledged inventory.
+Track the exact E2 command before dispatch. After fencing B, match the
+entire SQLite record against just two possibilities:
+
+* **E/E1:** the remote row still identifies A's Down predecessor. Reopen
+  that record unchanged except for normal restart fixup. Match A's live
+  instance against the watch, not the Down row. Both sides must verify
+  the tracked E2 command before using it as an epoch fence.
+* **E/E2:** the row names the bound A as P/N StandBy. Use R11u's ordinary
+  retry binding. The E1-only binding must reject this inventory.
+
+In both cases A stays at stable E until B's next query. The new E/E3
+command must name B's replacement. Neither the old request nor a new
+request reusing E2 can supply progress. Follow R11t through E/E4.
+
+The [process cases](../../crates/samples/rust-txn-app/tests/persisted_singleton/copy_redirect.rs)
+kill B with the retry queued before RA submission for Partial and Full
+copy. A Full copy case also withholds the post-commit observation.
+They reject an untracked watch, changed peer and skipped epoch, restore
+the original versions and replicate a new write.
+
+#### R11w. Candidate Node loss before retry issuance
+
+B dies after binding the reopened A but before FM issues the retry.
+The E/E1 row is identical to the queued-command case in R11v. Neither
+that row nor the absence of a tracked request proves that E2 is unused.
+OpenSF FM `ReconfigPrimary` advances the epoch when it changes the
+configuration, not when a peer binds or a new Node generation starts.
+
+1. Retain the bound E1 watch. After retiring B, require the surviving FM
+   to confirm its exact E/E1 unit in the newer restart session. A tracked
+   retry and this confirmation are mutually exclusive. Reopen only the
+   original E/E1 row; a committed E/E2 row must reject the confirmation.
+2. Match the same historical and live A instances and both B increments
+   as in R11v. Rebind from fresh acknowledged inventories without starting
+   any work. A remains at stable E.
+3. Only the new FM request naming the replacement can issue E/E2. Reject
+   a request for the fenced B or a jump to E/E3. Collect fresh status on
+   both replicas, redirect to A and finish recovery at E/E3 as in R11o.
+
+The [process cases](../../crates/samples/rust-txn-app/tests/persisted_singleton/copy_redirect.rs)
+kill the bound candidate before dispatch for Partial and Full copy.
+They distinguish unissued, queued and committed retries, verify the
+original versions and replicate another write.
+
+#### R11x. Candidate Node loss during peer binding
+
+Both StandBy uploads have been acknowledged. B dies before either peer
+route is installed or while just one Node has bound its peer. A is
+still at stable E and B has committed E/E1. As in R11w, the surviving
+FM must explicitly confirm that E2 was never issued.
+
+1. Before B binds, validate A's authenticated inventory against B's
+   reopened membership using the same checks as route installation.
+   Retain A's live StandBy and the inventory generation in the supervisor
+   watch. This read-only operation neither installs a route nor allows
+   the watch to track an issued retry. If B already bound A, use R11w's
+   bound watch.
+2. Fence B, reopen its exact E/E1 row and exchange fresh inventories.
+   If A already bound B, check that route and its generation. Otherwise
+   validate the fenced B against A's original Build observation before
+   checking the replacement. Never install a temporary route to the
+   dead B. Both paths require the same live A and consecutive B replica
+   instances.
+3. Use R11w's unissued-retry binding. Only an explicit E/E2 command for
+   the replacement starts the new status exchange and redirect.
+
+The [process cases](../../crates/samples/rust-txn-app/tests/persisted_singleton/copy_redirect.rs)
+cover Partial and Full copy before either route exists, plus both
+one-sided binding orders. They reject invalid inventory and premature
+reconfiguration, recover the original versions and replicate a new write.
+
+#### R11y. Candidate Node loss before upload acknowledgment
+
+A's stable E inventory is acknowledged. B has claimed its E/E1 inventory
+for upload, but the reply has not arrived. OpenSF
+`GenerationStateManager::ProcessLFUMUploadReply` advances send only when
+the reply matches the receive generation. Observing an upload is not
+that acknowledgment.
+
+1. Match B's claimed ordinary-FM upload by local ID, FM source, receive
+   generation and exact committed membership. Validate A's authenticated
+   inventory as in R11x. Capture an unbound watch without retiring the
+   upload, advancing send, binding a route or accepting a retry.
+2. Fence B and require R11w's explicit FM confirmation of E/E1. The
+   pending upload belongs to the lost executor. Reopen Existing and
+   require fresh acknowledged inventories on both Nodes before binding.
+   A remains at E until the replacement's E/E2 query.
+
+The [process cases](../../crates/samples/rust-txn-app/tests/persisted_singleton/copy_redirect.rs)
+withhold the acknowledgment for Partial and Full copy. Replay it while
+the replacement owns the same numeric upload ID in a newer generation.
+Verify that it cannot retire the new upload or enable binding, then
+complete recovery, check the original versions and replicate a new write.
+Loss before upload claim, loss of A and repeated interruptions remain
+separate.
 
 #### R12. Failed repair Idle retirement
 

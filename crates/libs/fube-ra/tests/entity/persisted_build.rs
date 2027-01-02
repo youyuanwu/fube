@@ -424,6 +424,22 @@ async fn secondary_rejoin_joins_creation_and_configuration_before_durable_build(
     finish(&store, &primary).await;
 }
 
+fn rejoin_opened(create: &CreateReplica, generation: GenerationHeader) -> Command {
+    let mut reply = CreateReplicaReply {
+        unit: create.replica.0.unit.clone(),
+        replica: create.replica.0.replica.clone(),
+        error: 0,
+    };
+    reply.unit.previous = reply.unit.current;
+    reply.replica.previous_role = NativeReplicaRole::Secondary;
+    reply.replica.current_role = NativeReplicaRole::Idle;
+    Command::CreateReplicaReply {
+        source: reply.replica.node.clone(),
+        body: Box::new(reply),
+        generation,
+    }
+}
+
 async fn rejoining_at_build(uncertain_build: bool) -> (Member, LfumInventory) {
     let (store, primary, hooks) = admitted(false).await;
     let stable = state(&primary);
@@ -481,23 +497,8 @@ async fn rejoining_at_build(uncertain_build: bool) -> (Member, LfumInventory) {
     let [_, Effect::PeerCreateReplica { body, .. }] = &actions[..] else {
         panic!("expected CreateReplica")
     };
-    let mut reply = CreateReplicaReply {
-        unit: body.replica.0.unit.clone(),
-        replica: body.replica.0.replica.clone(),
-        error: 0,
-    };
-    reply.unit.previous = reply.unit.current;
-    reply.replica.previous_role = NativeReplicaRole::Secondary;
-    reply.replica.current_role = NativeReplicaRole::Idle;
-    run(
-        &primary,
-        Command::CreateReplicaReply {
-            body: Box::new(reply),
-            source,
-            generation: header.clone(),
-        },
-    )
-    .await;
+    assert_eq!(body.replica.0.replica.node, source);
+    run(&primary, rejoin_opened(body, header.clone())).await;
     assert!(effects(&primary).is_empty());
     run(&primary, add()).await;
     assert_eq!(effects(&primary), actions[..1]);
@@ -521,10 +522,8 @@ async fn rejoining_at_build(uncertain_build: bool) -> (Member, LfumInventory) {
     ((store, primary, hooks), report)
 }
 
-#[tokio::test]
-async fn interrupted_rejoin_requires_exact_removal_and_another_fm_add() {
-    let ((store, primary, hooks), mut report) = rejoining_at_build(false).await;
-    let before = state(&primary);
+async fn rebind_next_secondary(primary: &Executor, mut report: LfumInventory) -> AddReplica {
+    let before = state(primary);
     let pair = before.persisted_membership().unwrap();
     let old = &pair.replicas.0[1];
     let returning = &mut report.units.0[0].replicas.0[1].description;
@@ -539,7 +538,7 @@ async fn interrupted_rejoin_requires_exact_removal_and_another_fm_add() {
     assert!(primary
         .bind_persisted_rejoin(&old.node, source, &report)
         .is_err());
-    let inventory = capture_lfum_at_generation(&primary, 9, pair, Epoch::default(), true).await;
+    let inventory = capture_lfum_at_generation(primary, 9, pair, Epoch::default(), true).await;
     let header = generation_header(9);
     report.generation = header.number.clone();
     primary
@@ -548,10 +547,88 @@ async fn interrupted_rejoin_requires_exact_removal_and_another_fm_add() {
     primary
         .bind_persisted_rejoin(&old.node, source, &report)
         .unwrap();
+    request
+}
+
+#[tokio::test]
+async fn lost_secondary_during_refresh_requires_the_new_configuration_before_build() {
+    let ((store, primary, hooks), report) = rejoining_at_build(false).await;
+    let before = state(&primary);
+    assert!(before.persisted_pair_peer().is_err());
+    let mut idle = before.persisted_membership().unwrap().replicas.0[1].clone();
+    idle.current_role = NativeReplicaRole::Idle;
+    let build = BuildCompletion {
+        unit: before.body.unit.clone(),
+        local: before.body.replica.clone(),
+        remote: idle,
+        error: 0,
+        detail: ProxyErrorDetail::default(),
+    };
+    run(&primary, Command::CompleteBuild(Box::new(build))).await;
+    let [Effect::PeerActivate { target, body }] = &effects(&primary)[..] else {
+        panic!("missing Activate")
+    };
+    let awaiting_reply = state(&primary).persisted_pair_peer().unwrap();
+    let reply = ActivateReply {
+        unit: body.configuration.unit.clone(),
+        replica: body.configuration.replicas.0[1].clone(),
+        error: 0,
+    };
+    let activate = Command::ActivateReply {
+        body: Box::new(reply.clone()),
+        source: target.clone(),
+        generation: generation_header(8),
+    };
+    let actions = committed(&primary, &hooks, activate, false).await;
+    assert!(
+        matches!(&actions[..], [Effect::UpdateConfiguration { .. }, Effect::AddReplicaReply(r)] if r.replica == reply.replica)
+    );
+    let late = configured(&actions);
+    assert!(state(&primary).persisted_pair_peer().unwrap() != awaiting_reply);
+    assert_eq!(
+        state(&primary).pair_recovery_stage(),
+        Some(PairRecoveryStage::Refresh)
+    );
+
+    let request = rebind_next_secondary(&primary, report).await;
+    let add = Command::AddReplica {
+        body: Box::new(request.clone()),
+        source: admission().fm_source,
+        generation: generation_header(9),
+    };
+    let actions = committed(&primary, &hooks, add, false).await;
+    let [Effect::UpdateConfiguration { .. }, Effect::PeerCreateReplica { target, body }] =
+        &actions[..]
+    else {
+        panic!("expected configuration and creation, not Idle removal")
+    };
+    assert_eq!(*target, request.replica.node);
+    let update = configured(&actions);
+    run(&primary, rejoin_opened(body, generation_header(9))).await;
+    assert_eq!(
+        run(&primary, Command::CompleteConfiguration(Box::new(late))).await,
+        Disposition::IgnoredStale
+    );
+    assert!(effects(&primary).is_empty());
+    run(&primary, Command::CompleteConfiguration(Box::new(update))).await;
+    assert!(
+        matches!(&effects(&primary)[..], [Effect::BuildIdle { replica, .. }] if replica.node == *target)
+    );
+    finish(&store, &primary).await;
+}
+
+#[tokio::test]
+async fn interrupted_rejoin_requires_exact_removal_and_another_fm_add() {
+    let ((store, primary, hooks), report) = rejoining_at_build(false).await;
+    let before = state(&primary);
+    let pair = before.persisted_membership().unwrap();
+    let old = &pair.replicas.0[1];
+    let request = rebind_next_secondary(&primary, report).await;
+    let source = &request.replica.node;
     let add = || Command::AddReplica {
         body: Box::new(request.clone()),
         source: admission().fm_source,
-        generation: header.clone(),
+        generation: generation_header(9),
     };
     let mut idle = old.clone();
     idle.current_role = NativeReplicaRole::Idle;

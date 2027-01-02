@@ -89,6 +89,48 @@ fn next_epoch(old: Epoch) -> Result<Epoch> {
     })
 }
 
+fn loss_intent(
+    unit: &FailoverUnit,
+    service: &Service,
+    candidate: &Replica,
+    former_primary: &Replica,
+) -> Result<DoReconfiguration> {
+    let mut intent = DoReconfiguration::default();
+    let config = &mut intent.configuration;
+    config.service = service.clone();
+    config.unit = unit.clone();
+    config.unit.previous = unit.current;
+    config.unit.current = next_epoch(unit.current)?;
+    let mut p = identity(candidate);
+    p.previous_role = Secondary;
+    p.current_role = Primary;
+    let mut down = identity(former_primary);
+    down.previous_role = Primary;
+    down.current_role = NativeReplicaRole::None;
+    down.up = false;
+    config.replicas.0 = vec![p, down];
+    Ok(intent)
+}
+
+impl PersistedPeer {
+    pub fn validate_rejoin_promotion(
+        &self,
+        idle: &AddInstance,
+        request: &DoReconfiguration,
+    ) -> Result<()> {
+        if !interrupted_secondary(idle)
+            || self.remote.current_role != Primary
+            || self.remote.previous_role != Primary
+            || !self.remote.up
+            || self.remote.state != Ready
+            || *request != loss_intent(&idle.unit, &idle.service, &idle.replica, &self.remote)?
+        {
+            return Err(Failure::Admission("unexpected rejoin promotion"));
+        }
+        Ok(())
+    }
+}
+
 impl EntityState {
     fn failover(&self) -> Option<&Reconfiguration> {
         self.reconfiguration.as_ref().filter(|r| {
@@ -116,7 +158,6 @@ fn owner(view: &View, id: EntityId) -> Result<&EntityState> {
                 && !s.fenced
                 && view.node.activation.activated
                 && view.stats.outstanding == 0
-                && view.recovery_peer.is_none()
                 && view.persisted_return.is_none()
         })
         .and_then(|s| s.committed.as_deref())
@@ -125,7 +166,6 @@ fn owner(view: &View, id: EntityId) -> Result<&EntityState> {
                 && s.body.replica.up
                 && s.runtime.is_some()
                 && s.usage.is_some()
-                && s.pair_recovery.is_none()
                 && s.reconfiguration
                     .as_ref()
                     .is_none_or(|r| r.stage == Complete)
@@ -144,38 +184,51 @@ impl Executor {
     ) -> Result<()> {
         let mut view = lock(&self.shared.view);
         let state = owner(&view, old.unit.id.guid.0)?;
-        let other = state.persisted_pair_peer()?;
+        let other = state.primary_loss_peer()?;
         let local = &state.body.replica;
+        let rejoining_idle = interrupted_secondary(&state.body);
+        let mut expected_unit = old.unit.clone();
+        let pair_matches = match &view.recovery_peer {
+            Some(binding) => {
+                // LFUM omits live progress. Before Activate, only the destination
+                // carries the temporary P/P and S/I roles at PC == CC.
+                let mut primary = without_progress(old.replica.clone());
+                let mut reported = local.clone();
+                if rejoining_idle {
+                    expected_unit.previous = expected_unit.current;
+                    primary.previous_role = Primary;
+                    reported.previous_role = NativeReplicaRole::None;
+                    reported.current_role = Secondary;
+                } else if peer.remote.state == InBuild {
+                    reported.state = InBuild;
+                }
+                view.stats.effects == 0
+                    && binding.matches_rejoining_survivor(state, &fm.generation, old, peer)
+                    && other.remote == primary
+                    && peer.remote == reported
+            }
+            None => {
+                state.pair_recovery.is_none()
+                    && other.remote == old.replica
+                    && peer.remote == *local
+            }
+        };
         if !self.shared.settings.persisted_pair
             || view.persisted_failover.is_some()
             || !ready_persisted_pair(old)
             || old.replica.current_role != Primary
-            || !ready_persisted_secondary(&state.body)
-            || state.body.unit != old.unit
+            || !(ready_persisted_secondary(&state.body) || rejoining_idle)
+            || state.body.unit != expected_unit
             || state.body.service != old.service
             || other.history != peer.history
-            || other.remote != old.replica
-            || peer.remote != *local
+            || !pair_matches
             || fm.source != self.shared.fm_authority.source()
             || fm.generation != view.generations.receive
             || view.peers.as_slice() != std::slice::from_ref(&old.replica.node)
         {
             return Err(Failure::Admission("mismatched persisted Primary loss"));
         }
-        let mut intent = DoReconfiguration::default();
-        let config = &mut intent.configuration;
-        config.service = old.service.clone();
-        config.unit = old.unit.clone();
-        config.unit.previous = old.unit.current;
-        config.unit.current = next_epoch(old.unit.current)?;
-        let mut p = identity(local);
-        p.previous_role = Secondary;
-        p.current_role = Primary;
-        let mut down = identity(&old.replica);
-        down.previous_role = Primary;
-        down.current_role = NativeReplicaRole::None;
-        down.up = false;
-        config.replicas.0 = vec![p, down];
+        let intent = loss_intent(&old.unit, &old.service, &peer.remote, &old.replica)?;
         let survivor = state.body.clone();
         view.persisted_failover = Some(Loss {
             intent,
@@ -183,6 +236,7 @@ impl Executor {
             survivor,
             predecessor: other,
         });
+        view.recovery_peer = None;
         view.peers.clear();
         Ok(())
     }
@@ -209,6 +263,8 @@ impl Executor {
         let state = owner(&view, unit.unit.id.guid.0)?;
         let local = &state.body.replica;
         if !self.shared.settings.persisted_pair
+            || view.recovery_peer.is_some()
+            || state.pair_recovery.is_some()
             || !view.peers.is_empty()
             || view.lfum_sequence == 0
             || view.generations.upload_pending
@@ -248,6 +304,7 @@ impl Executor {
             expected.instance = expected.instance.checked_add(1).ok_or(Failure::Capacity)?;
             let mut survivor = identity(local);
             survivor.current_role = Secondary;
+            survivor.state = loss.intent.configuration.replicas.0[0].state;
             if !state.persisted_failover_complete()
                 || unit.report_from_primary
                 || identity(&old.description) != expected
@@ -273,7 +330,7 @@ impl Executor {
             if expected.current_role != Secondary
                 || !view.former_primary
                 || !expected.up
-                || expected.state != Ready
+                || !matches!(expected.state, Ready | InBuild)
                 || !view.activation_seeded
                 || !unit.report_from_primary
                 || unit.unit.current != next_epoch(state.body.unit.current)?
@@ -281,6 +338,7 @@ impl Executor {
                 return Err(invalid());
             }
             expected.current_role = Primary;
+            expected.state = Ready;
             if identity(&new.description) != expected {
                 return Err(invalid());
             }
@@ -339,6 +397,29 @@ impl Executor {
         !view.former_primary
             || view.persisted_return.as_ref().is_some_and(|r| {
                 r.generation == view.generations.receive && r.accepts_activation(request)
+            })
+    }
+
+    /// A reopened Secondary can become the Primary. Its former peer now
+    /// replies on the bound return route, not the retired recovery round.
+    pub fn accepts_return_reply(
+        &self,
+        reply: &AddInstanceReply,
+        source: &NodeInstance,
+        generation: &GenerationHeader,
+    ) -> bool {
+        let view = lock(&self.shared.view);
+        view.persisted_failover.is_some()
+            && !generation.for_fm_replica
+            && generation.number == view.generations.receive
+            && view.persisted_return.as_ref().is_some_and(|r| {
+                let target = &r.idle.replica;
+                r.generation == generation.number
+                    && r.idle.unit.id == reply.unit.id
+                    && target.node == *source
+                    && reply.replica.node == *source
+                    && target.id == reply.replica.id
+                    && target.instance == reply.replica.instance
             })
     }
 
@@ -414,7 +495,7 @@ pub(super) fn transition(
                     || from_slice::<DoReconfiguration>(&work.bytes).ok().as_ref()
                         != Some(&loss.intent)
                     || state.body != loss.survivor
-                    || state.persisted_pair_peer().ok().as_ref() != Some(&loss.predecessor)
+                    || state.primary_loss_peer().ok().as_ref() != Some(&loss.predecessor)
                 {
                     return Some(stale());
                 }
@@ -425,6 +506,7 @@ pub(super) fn transition(
                 body.replica.previous_role = Secondary;
                 body.replica.current_role = Primary;
                 state.peer_creation = None;
+                state.pair_recovery = None;
                 let history = &loss.predecessor.history;
                 state.primary_deactivation = Some((history.epoch, history.catchup_lsn));
                 state.reconfiguration = Some(Reconfiguration {
@@ -442,6 +524,12 @@ pub(super) fn transition(
                 if state.persisted_failover_pending() =>
             {
                 return Some(persisted_primary::transition(work, state, admission));
+            }
+            Kind::CompleteConfiguration(_) | Kind::RetryConfiguration
+                if state.pair_recovery.is_some() =>
+            {
+                // The peer is fenced but the FM may not have sent the new epoch yet.
+                return Some(stale());
             }
             Kind::AddReplica { .. }
                 if state.persisted_failover_complete()

@@ -98,6 +98,109 @@ impl SavedNode {
     }
 }
 
+impl From<Membership> for PersistedPeer {
+    fn from(member: Membership) -> Self {
+        Self {
+            remote: member.remote,
+            history: member.history,
+            retry_peer: fubst::serde::Trailing(None),
+            unbound_generation: fubst::serde::Trailing(None),
+        }
+    }
+}
+
+impl PersistedPeer {
+    fn membership(&self) -> Membership {
+        Membership {
+            remote: self.remote.clone(),
+            history: self.history.clone(),
+            intermediate: Epoch::default(),
+            unconfirmed_peer: None,
+        }
+    }
+
+    pub fn redirected_secondary(&self, body: &AddInstance) -> bool {
+        body.replica.current_role == NativeReplicaRole::Secondary && self.copy_election_member(body)
+    }
+
+    pub fn bound_copy_candidate(&self, body: &AddInstance) -> bool {
+        self.unbound_generation.0.is_none() && self.observed_copy_candidate(body)
+    }
+
+    pub fn observed_copy_candidate(&self, body: &AddInstance) -> bool {
+        self.retry_peer.0.is_some() && self.copy_election_member(body)
+    }
+
+    pub fn matches_observation_generation(&self, generation: &GenerationNumber) -> bool {
+        self.unbound_generation
+            .0
+            .as_ref()
+            .is_none_or(|g| g == generation)
+    }
+
+    pub fn copy_election_member(&self, body: &AddInstance) -> bool {
+        let local = &body.replica;
+        if !valid_persisted_replica(body, 2)
+            || !local.up
+            || local.state != NativeReplicaState::StandBy
+            || local.previous_role != NativeReplicaRole::Secondary
+            || local.version != body.service.version
+            || local.replication_endpoint.is_empty()
+            || !local.service_endpoint.is_empty()
+            || (self.remote.first_lsn, self.remote.last_lsn) != (-1, -1)
+            || self.membership().validate(body).is_err()
+        {
+            return false;
+        }
+        let round = membership::recovery_round(body.unit.previous, body.unit.current);
+        if let Some(peer) = self.retry_peer.0.as_deref() {
+            return round == 1
+                && local.current_role == NativeReplicaRole::Primary
+                && self.remote.current_role == NativeReplicaRole::None
+                && !self.remote.up
+                && !body.unit.previous.older_than(self.history.epoch)
+                && peer.previous_role == NativeReplicaRole::None
+                && peer.current_role == NativeReplicaRole::Primary
+                && peer.node.instance > self.remote.node.instance
+                && self.remote.instance.checked_add(1) == Some(peer.instance)
+                && primary::recovery::valid_recovery_peer(&self.remote, peer);
+        }
+        round == 2
+            && matches!(
+                (local.current_role, self.remote.current_role),
+                (NativeReplicaRole::Secondary, NativeReplicaRole::Primary)
+                    | (NativeReplicaRole::Primary, NativeReplicaRole::None)
+            )
+            && self.remote.state == NativeReplicaState::StandBy
+            && !self.remote.replication_endpoint.is_empty()
+    }
+
+    pub fn validate_copy_retry(
+        &self,
+        body: &AddInstance,
+        request: &DoReconfiguration,
+    ) -> Result<()> {
+        self.copy_retry_record(body, request).map(|_| ())
+    }
+
+    fn copy_retry_record(
+        &self,
+        body: &AddInstance,
+        request: &DoReconfiguration,
+    ) -> Result<(AddInstance, Membership)> {
+        let bound = self
+            .retry_peer
+            .0
+            .as_deref()
+            .filter(|_| self.bound_copy_candidate(body))
+            .ok_or(Failure::Admission("missing bound copy retry"))?;
+        let mut body = body.clone();
+        let mut member = self.membership();
+        primary::recovery::prepare_failed_election(&mut body, &mut member, bound, request)?;
+        Ok((body, member))
+    }
+}
+
 impl EntityState {
     pub fn interrupted_secondary_peer(&self) -> Result<PersistedPeer> {
         if !self.opened_rejoin_idle() || !interrupted_secondary(&self.body) {
@@ -105,10 +208,28 @@ impl EntityState {
         }
         let member = live_membership(self)?;
         member.validate(&self.body)?;
-        Ok(PersistedPeer {
-            remote: member.remote,
-            history: member.history,
-        })
+        Ok(member.into())
+    }
+
+    pub fn building_primary_peer(&self) -> Result<PersistedPeer> {
+        if !self.rejoining_secondary()
+            || self.pair_recovery_stage() != Some(PairRecoveryStage::Build)
+            || self.phase != Phase::Ready
+            || !ready_persisted_pair(&self.body)
+            || self.body.replica.current_role != NativeReplicaRole::Primary
+        {
+            return Err(Failure::Admission(
+                "expected a Primary building a returning Secondary",
+            ));
+        }
+        let member = live_membership(self)?;
+        member.validate(&self.body)?;
+        if member.remote.state != NativeReplicaState::InBuild
+            || member.remote.replication_endpoint.is_empty()
+        {
+            return Err(Failure::Admission("expected an opened InBuild peer"));
+        }
+        Ok(member.into())
     }
 
     pub fn persisted_secondary_peer(&self) -> Result<PersistedPeer> {
@@ -119,22 +240,45 @@ impl EntityState {
     }
 
     pub fn persisted_pair_peer(&self) -> Result<PersistedPeer> {
-        let member = self
-            .reopenable_membership()
-            .filter(|_| {
-                ready_persisted_pair(&self.body)
-                    && self.phase == Phase::Ready
-                    && self.pair_recovery_stage().is_none()
-                    && self
-                        .reconfiguration
-                        .as_ref()
-                        .is_none_or(|r| r.stage == ConfigurationStage::Complete)
-            })
-            .ok_or(Failure::Admission("expected stable persisted pair"))?;
-        Ok(PersistedPeer {
-            remote: member.remote,
-            history: member.history,
-        })
+        self.checked_pair_peer(false)
+    }
+
+    pub(in crate::entity) fn primary_loss_peer(&self) -> Result<PersistedPeer> {
+        if interrupted_secondary(&self.body) {
+            return self.interrupted_secondary_peer();
+        }
+        self.checked_pair_peer(true)
+    }
+
+    fn checked_pair_peer(&self, primary_loss: bool) -> Result<PersistedPeer> {
+        let invalid = || Failure::Admission("expected stable persisted pair");
+        if !ready_persisted_pair(&self.body)
+            || self.phase != Phase::Ready
+            || self
+                .reconfiguration
+                .as_ref()
+                .is_some_and(|r| r.stage != ConfigurationStage::Complete)
+        {
+            return Err(invalid());
+        }
+        let expected = match self.pair_recovery_stage() {
+            None => NativeReplicaState::Ready,
+            // Pending Activate is evidence for supersession, not a stable report.
+            Some(PairRecoveryStage::Secondary) if primary_loss => NativeReplicaState::Ready,
+            Some(PairRecoveryStage::Refresh) if self.rejoining_secondary() => {
+                NativeReplicaState::Ready
+            }
+            Some(PairRecoveryStage::Activate) if self.rejoining_secondary() => {
+                NativeReplicaState::InBuild
+            }
+            _ => return Err(invalid()),
+        };
+        let member = live_membership(self)?;
+        member.validate(&self.body)?;
+        if !member.remote.up || member.remote.state != expected {
+            return Err(invalid());
+        }
+        Ok(member.into())
     }
 }
 
@@ -254,27 +398,121 @@ impl RestartBinding {
         node: NodeDescription,
         settings: Settings,
     ) -> Result<(store::Store, PersistedReopen)> {
+        self.open_observed_member(
+            path,
+            ObservedMember {
+                local: ready,
+                peer,
+                rejoin_activation: None,
+                rejoin_promotion: None,
+                unissued_copy_retry: None,
+            },
+            now_ticks,
+            node,
+            settings,
+        )
+        .await
+    }
+
+    /// An issued Activate or failover may or may not have committed before loss.
+    /// Only the exact corresponding durable record can advance the observation.
+    pub async fn open_observed_member(
+        &self,
+        path: impl AsRef<Path>,
+        observed: ObservedMember<'_>,
+        now_ticks: u64,
+        node: NodeDescription,
+        settings: Settings,
+    ) -> Result<(store::Store, PersistedReopen)> {
+        let ObservedMember {
+            local: ready,
+            peer,
+            rejoin_activation,
+            rejoin_promotion,
+            unissued_copy_retry,
+        } = observed;
         let interrupted = interrupted_secondary(ready);
+        let election = peer.copy_election_member(ready);
+        let before_retry = peer.retry_peer.0.is_some();
+        // The same E1 row is possible on either side of FM issuance. A
+        // missing request alone cannot distinguish those two cases.
+        let retry_confirmed = match (before_retry, rejoin_promotion, unissued_copy_retry) {
+            (false, _, None) => true,
+            (true, Some(_), None) => election && peer.unbound_generation.0.is_none(),
+            (true, None, Some((fm, unit))) => {
+                election
+                    && rejoin_activation.is_none()
+                    && fm == &self.fm
+                    && unit == &ready.unit
+                    && peer
+                        .unbound_generation
+                        .0
+                        .as_ref()
+                        .is_none_or(|g| g.owner == fm.source.id && g.older_than(&fm.generation))
+            }
+            _ => false,
+        };
         if settings.max_entities != 1
             || ready.replica.node != self.local
             || !settings.persisted_pair
-            || !(ready_persisted_pair(ready) || interrupted)
+            || !retry_confirmed
+            || (rejoin_activation.is_some() && rejoin_promotion.is_some())
+            || !(ready_persisted_pair(ready) || interrupted || election)
         {
             return Err(Failure::Unsupported("expected a stable persisted replica"));
         }
-        let member = Membership {
-            remote: peer.remote.clone(),
-            history: peer.history.clone(),
-            intermediate: Epoch::default(),
-            unconfirmed_peer: None,
-        };
-        member.validate(ready)?;
+        let member = peer.membership();
         let expected = Record {
             key: entity_key(ready.unit.id.guid.0),
             value: encode_membership(ready, Phase::Ready, &member)?,
         };
-        let predecessor = if interrupted {
-            Predecessor::InterruptedSecondary(&expected, self.local.instance)
+        let alternate = if let Some(request) = rejoin_activation {
+            peer.validate_rejoin_activation(ready, request)?;
+            let config = &request.configuration;
+            let body = AddInstance {
+                unit: config.unit.clone(),
+                service: config.service.clone(),
+                replica: config.replicas.0[1].clone(),
+            };
+            Some((body, config.replicas.0[0].clone()))
+        } else if let Some(request) = rejoin_promotion {
+            if before_retry {
+                let (body, retry) = peer.copy_retry_record(ready, request)?;
+                Some((body, retry.remote))
+            } else {
+                peer.validate_rejoin_promotion(ready, request)?;
+                let mut body = ready.clone();
+                body.unit = request.configuration.unit.clone();
+                body.replica.current_role = NativeReplicaRole::Primary;
+                Some((body, request.configuration.replicas.0[1].clone()))
+            }
+        } else {
+            None
+        };
+        let changed = if let Some((body, remote)) = alternate {
+            let member = Membership { remote, ..member };
+            let record = Record {
+                key: expected.key.clone(),
+                value: encode_membership(&body, Phase::Ready, &member)?,
+            };
+            Some((record, body.replica.state))
+        } else {
+            None
+        };
+        let mut prior = (interrupted || before_retry).then(|| {
+            let mut old = ready.replica.clone();
+            if interrupted {
+                old.previous_role = NativeReplicaRole::None;
+                old.current_role = NativeReplicaRole::Secondary;
+            }
+            Box::new(old)
+        });
+        let predecessor = if let Some(observed) = prior.as_deref_mut() {
+            Predecessor::InterruptedSecondary {
+                original: &expected,
+                changed: changed.as_ref().map(|(row, state)| (row, *state)),
+                observed,
+            }
         } else {
             Predecessor::Reserved(&expected, self.local.instance)
         };
@@ -293,14 +531,15 @@ impl RestartBinding {
             store,
             discovery,
             id,
-            ready.replica.current_role == NativeReplicaRole::Primary,
+            !election && ready.replica.current_role == NativeReplicaRole::Primary,
         );
-        if interrupted {
-            let mut old = ready.replica.clone();
-            old.previous_role = NativeReplicaRole::None;
-            old.current_role = NativeReplicaRole::Secondary;
-            reopen.interrupted_secondary = Some(Box::new(old));
-        }
+        reopen.interrupted_rejoin = if election
+            || (reopen.former_primary && peer.remote.state == NativeReplicaState::InBuild)
+        {
+            Some(Box::new(ready.replica.clone()))
+        } else {
+            prior
+        };
         Ok((store, reopen))
     }
 
@@ -368,7 +607,16 @@ impl RestartBinding {
                 Some(Predecessor::Retired(&expected)),
             )
             .await?;
-        Ok(PersistedReopen::new(store, discovery, id, false))
+        let (store, mut reopen) = PersistedReopen::new(store, discovery, id, false);
+        if previous.persisted_membership().is_some_and(|c| {
+            c.replicas
+                .0
+                .iter()
+                .any(|r| r.current_role == NativeReplicaRole::None && !r.up)
+        }) {
+            reopen.interrupted_rejoin = Some(Box::new(previous.body.replica.clone()));
+        }
+        Ok((store, reopen))
     }
 
     fn identity(&self) -> Result<store::Identity> {
@@ -402,7 +650,7 @@ impl PersistedReopen {
                 store,
                 id,
                 former_primary,
-                interrupted_secondary: None,
+                interrupted_rejoin: None,
             },
         )
     }
@@ -474,7 +722,7 @@ impl PersistedReopen {
         )
         .await?;
         let (store, mut reopen) = Self::new(self.store, discovery, self.id, self.former_primary);
-        reopen.interrupted_secondary = self.interrupted_secondary;
+        reopen.interrupted_rejoin = self.interrupted_rejoin;
         Ok((store, reopen))
     }
 
@@ -549,7 +797,7 @@ impl PersistedReopen {
         }
         let mut view = lock(&executor.shared.view);
         view.former_primary = self.former_primary;
-        view.interrupted_secondary = self.interrupted_secondary;
+        view.interrupted_rejoin = self.interrupted_rejoin;
         view.entities.insert(
             self.id,
             Snapshot {

@@ -379,6 +379,20 @@ against the same Primary's old InBuild member. The first FM `AddReplica`
 retires the previous Idle session; retry that exact Add after successful
 RAP removal to start the replacement. Do not remove the configured voter.
 
+For [R11g](RustRaPort.md#r11g-secondary-loss-during-rejoin-activation),
+call `PersistedNodeWatch::track_rejoin_activation` with the authenticated
+Primary, generation header and exact Activate **before** delivery. Keep
+the Idle watch through the role callback. Only the tracked configuration
+can explain a changed record; it is not an acknowledgment. After loss,
+follow the same fencing, StandBy and FM retry sequence as R11f.
+
+Keep that watch even after the Secondary sends `ActivateReply`. If the
+Primary still reports InBuild, follow R11f. If it accepted the reply
+and reports Ready, [R11i](RustRaPort.md#r11i-secondary-loss-during-primary-refresh)
+requires the matching Activate record on disk. Drain the old local
+effects before rebinding. The next FM Add replaces the configured
+instance without `RemoveIdle`; the old refresh cannot authorize Build.
+
 ### Persisted Primary Node loss
 
 For [R11d](RustRaPort.md#r11d-persisted-primary-node-loss), capture the
@@ -395,6 +409,134 @@ record before NodeUp. Reopen as StandBy, reconcile both acknowledged
 inventories with `bind_persisted_return` on each side, then build and
 admit the Idle under explicit FM control. Unlike R11c, the returning
 replica no longer belongs to the current configuration.
+
+For [R11j](RustRaPort.md#r11j-primary-loss-during-rejoin-refresh),
+refresh the Primary watch after it commits the rejoined Secondary as
+Ready. `persisted_node_report` can capture that membership while the
+RAP refresh is pending. The previous report cannot identify the new
+Secondary. Use the same physical fencing and explicit FM failover as
+R11d; the survivor must have completed its own activation. After
+promotion, bind the former Primary's new instance before forwarding
+its creation or activation replies.
+
+For [R11k](RustRaPort.md#r11k-primary-loss-before-activatereply-acceptance),
+capture the Primary watch while it awaits `ActivateReply`. The surviving
+Secondary has completed activation. Keep InBuild in the FM promotion
+request and the former Primary's old inventory, not in the promoted
+replica's live state.
+
+For [R11l](RustRaPort.md#r11l-primary-loss-during-secondary-activation),
+use the same InBuild watch while the Secondary's committed Activate is
+still awaiting RAP. Do not substitute a stable Secondary report. After
+fencing, deliver the new FM reconfiguration without waiting for a peer
+reply. Retry that intent if the role callback kept RAP busy. Only status
+for the new epoch can start catch-up.
+
+For [R11m](RustRaPort.md#r11m-primary-loss-before-activate-delivery),
+use the Primary watch captured **after Build**, while Activate is still
+undelivered. The survivor must be the same configured Secondary opened
+as S/I, not a new Idle allocation. Fence the old route and send the
+S/P InBuild failover command directly. Do not deliver the old Activate
+or synthesize a Secondary role change. Expect InBuild through status
+and catch-up, then Ready at End.
+
+For [R11n](RustRaPort.md#r11n-primary-loss-during-unfinished-rejoin-copy),
+capture `Node::building_primary_report` during the same-CC Build. It
+identifies the opened peer, not copy completion. A failed status or
+transient restart after an FM election cannot authorize catch-up.
+If both processes are fenced **before** that election, reopen the
+Primary with this watch and the Secondary with its opened Idle watch.
+After both StandBy uploads are acknowledged, use `bind_persisted_recovery_peer`
+on each side and the paired FM recovery below. Neither stored role
+authorizes a singleton promotion or a live peer route.
+
+If the failed candidate already committed the higher epoch, follow
+[R11o](RustRaPort.md#r11o-recovery-after-the-copy-election-faults).
+Retire its app host and executor and use `prepare_persisted_restart`
+with the committed Down StandBy. Do not reuse its pre-election Idle
+watch. Reopen the former Primary with the Build watch. After both
+uploads, bind the two fresh inventories and retry the failed candidate
+with the former Primary up in PC only. A `ChangeConfiguration` selecting
+the former Primary requires another explicit FM command and fresh
+progress on both replicas.
+
+For [R11p](RustRaPort.md#r11p-candidate-node-loss-during-the-copy-election),
+retain the opened Idle watch **before** candidate Node loss. After
+fencing the Primary, call `track_promotion` with the current FM session
+and exact failover request before dispatch. If the candidate Node dies,
+fence its Node and application too, then use `prepare_after_node_down`
+with a newer FM generation. The store distinguishes an unchanged Idle
+from a committed election. Only the latter preserves the higher epoch
+and requires the R11o retry. Neither watch grants a vote.
+
+For [R11q](RustRaPort.md#r11q-redirect-sender-node-loss), capture
+`Node::redirected_secondary_report` after `ChangeConfiguration` and
+before the next FM command. Fence that sender and its application, then
+call `prepare_after_node_down` under a newer generation. Keep the former
+Primary running. After both fresh uploads are acknowledged, call
+`bind_persisted_redirect` on each Node with the fenced sender's previous
+Node instance and the authenticated peer inventory. Only a new FM
+`DoReconfiguration` for the fresh pair starts the next election.
+
+For [R11r](RustRaPort.md#r11r-candidate-node-loss-before-getlsnreply-acceptance),
+capture `Node::pending_copy_election_report` while the PC-only `GetLSN`
+is outstanding. If the candidate dies with the reply withheld, use the
+same fencing and fresh uploads as R11q, but call `bind_persisted_copy_retry`
+on both Nodes. Retry the returning candidate under a new FM epoch. The
+survivor's earlier reply is not a `ChangeConfiguration` decision.
+
+For [R11s](RustRaPort.md#r11s-candidate-node-loss-during-peer-status),
+use the same watch and retry binding if the former Primary has committed
+`GetLSN` but still awaits RAP status. Its upload must report StandBy,
+not an acting Primary. Do not wait for or forward the old completion;
+the replacement's next query requests fresh status.
+
+For [R11t](RustRaPort.md#r11t-candidate-node-loss-before-getlsn-delivery),
+keep the original peer binding if `GetLSN` never reached the former
+Primary. Fence the candidate using its pending election watch. Pass the
+survivor's unchanged stable report and the replacement's E/E2 report to
+`bind_persisted_copy_retry` on opposite Nodes. Do not replay the missed
+query or rewrite either report. Only the next FM retry can advance the
+survivor's epoch.
+
+For [R11u](RustRaPort.md#r11u-candidate-node-loss-during-local-status),
+`pending_copy_election_report` is also valid while the candidate waits
+for local RAP status after committing E/E2. It is not valid at peer
+binding alone. Fence the candidate and use the R11t sequence without
+waiting for a local result or assuming a peer query was sent.
+
+For [R11v](RustRaPort.md#r11v-candidate-node-loss-at-retry-commit),
+capture `bound_copy_election_report` on the E/E1 candidate after binding
+the former Primary. Call `track_promotion` with the current FM session
+and exact E/E2 retry before dispatch. If the candidate dies, fence it
+and retain that watch across `prepare_after_node_down`. After the fresh
+uploads, use `bind_persisted_issued_retry` with the watch on both Nodes
+if the replacement reports E/E1. For E/E2 use `bind_persisted_copy_retry`
+as in R11u. Do not replace the stored epoch with the tracked one.
+
+For [R11w](RustRaPort.md#r11w-candidate-node-loss-before-retry-issuance),
+keep the same bound watch. If FM never issued the retry, call
+`confirm_unissued_copy_retry` with the retired Node's new restart binding
+and FM's retained E/E1 unit before `prepare_after_node_down`. Do not
+infer this decision from a missing receipt. After both fresh uploads,
+use `bind_persisted_unissued_retry` on each Node with that watch. Issue
+E/E2 only for the replacement candidate.
+
+For [R11x](RustRaPort.md#r11x-candidate-node-loss-during-peer-binding),
+wait for both StandBy uploads to be acknowledged. If the candidate has
+not bound its peer, call `unbound_copy_election_report` with the former
+Primary's authenticated Node instance and inventory. This captures a
+watch without installing a route. If the candidate has already bound
+its peer, use `bound_copy_election_report`. Either way, follow R11w
+after loss. The former Primary need not have installed its own route.
+
+For [R11y](RustRaPort.md#r11y-candidate-node-loss-before-upload-acknowledgment),
+the former Primary's upload is acknowledged but the candidate's reply
+is pending. After `take_lfum_inventory`, pass the candidate's local
+upload ID and the former Primary's authenticated instance and inventory
+to `pending_copy_upload_report`. The watch does not acknowledge the
+upload. On loss, follow R11w with fresh uploads; never transfer the
+old reply to the replacement.
 
 ### Persisted pair host replacement
 

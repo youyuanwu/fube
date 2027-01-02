@@ -32,6 +32,7 @@ pub(super) enum Stage {
     Redirect {
         first: i64,
         last: i64,
+        attempted_role: NativeReplicaRole,
     },
     Catchup,
     Create,

@@ -4,6 +4,10 @@ use fube_txn::storage::{
 };
 
 const PRIMARY: &str = "FUBE_PRIMARY_CHILD";
+const CONTROL: &str = "FUBE_REJOIN_CONTROL";
+
+#[path = "copy_loss.rs"]
+mod copy_loss;
 
 pub(super) fn dedicated(
     root: &Path,
@@ -110,13 +114,74 @@ async fn original_primary(root: PathBuf) {
         None,
     )
     .await;
-    admit(&mut node, None, &root, id, &header).await;
+    let control = std::env::var_os(CONTROL).map(PathBuf::from);
+    let shared = control.as_deref().unwrap_or(&root);
+    admit(&mut node, None, shared, id, &header).await;
     publish(
         &root,
         "primary",
         serde_json::to_vec(&node.persisted_node_report().unwrap()).unwrap(),
     );
-    drive_until(&mut node, |_| false).await;
+    drive_until(&mut node, |_| shared.join("secondary-lfum").exists()).await;
+    let mut down = super::binding();
+    if control.is_some() {
+        down.fm.generation.generation += 1;
+        let cut = if shared.join("full-copy").exists() {
+            Stop::MidFullCopy
+        } else {
+            Stop::MidPartialCopy
+        };
+        interrupted::rejoin_source(&mut node, shared, &mut down, cut, None).await;
+        assert!(node.persisted_node_report().is_err());
+        publish(
+            &root,
+            "building-primary",
+            serde_json::to_vec(&node.building_primary_report().unwrap()).unwrap(),
+        );
+        tokio::time::sleep(WAIT).await;
+        panic!("Primary was not terminated during Build");
+    }
+    down.fm.generation.generation += 2;
+    let cut = if root.join("withhold-activate").exists() {
+        Stop::Copy
+    } else if root.join("hold-activation").exists() {
+        Stop::Secondary
+    } else if root.join("withhold-activate-reply").exists() {
+        Stop::Activated
+    } else {
+        Stop::Refresh
+    };
+    let (_, withheld) = interrupted::rejoin_source(&mut node, &root, &mut down, cut, None).await;
+    let state = node.snapshot(id).committed.unwrap();
+    let peer = &state.persisted_membership().unwrap().replicas.0[1];
+    if matches!(cut, Stop::Copy | Stop::Secondary | Stop::Activated) {
+        assert_eq!(
+            state.pair_recovery_stage(),
+            Some(ra::PairRecoveryStage::Activate)
+        );
+        assert_eq!(peer.state, NativeReplicaState::InBuild);
+        if cut == Stop::Activated {
+            let mut expected = peer.clone();
+            expected.state = NativeReplicaState::Ready;
+            assert_eq!(withheld.unwrap().replica, expected);
+        } else {
+            assert!(withheld.is_none());
+        }
+    } else {
+        assert_eq!(
+            state.pair_recovery_stage(),
+            Some(ra::PairRecoveryStage::Refresh)
+        );
+        assert_eq!(peer.state, NativeReplicaState::Ready);
+    }
+    publish(
+        &root,
+        "rejoining-primary",
+        serde_json::to_vec(&node.persisted_node_report().unwrap()).unwrap(),
+    );
+    // Don't deliver the withheld reply or pump the refresh completion.
+    tokio::time::sleep(WAIT).await;
+    panic!("Primary was not terminated during rejoin");
 }
 
 async fn standby_address(node: &mut Node, id: ra::EntityId) -> String {
@@ -152,15 +217,85 @@ fn loss_intent(state: &ra::EntityState) -> DoReconfiguration {
         r.last_lsn = -1;
         r.service_endpoint.clear();
         r.replication_endpoint.clear();
-        r.previous_role = r.current_role;
         if r.current_role == NativeReplicaRole::Primary {
+            r.previous_role = NativeReplicaRole::Primary;
             r.current_role = NativeReplicaRole::None;
             r.up = false;
         } else {
+            r.previous_role = NativeReplicaRole::Secondary;
             r.current_role = NativeReplicaRole::Primary;
         }
     }
     intent
+}
+
+async fn supersede_activation(
+    node: &mut Node,
+    intent: &DoReconfiguration,
+    header: &GenerationHeader,
+    root: &Path,
+    before_intent: bool,
+) {
+    let id = intent.configuration.unit.id.guid.0;
+    let before = node.snapshot(id).committed.unwrap();
+    assert_eq!(
+        before.pair_recovery_stage(),
+        Some(ra::PairRecoveryStage::Secondary)
+    );
+    assert!(node.persisted_node_report().is_err());
+    let token = if before_intent {
+        fs::remove_file(root.join("data/hold-activation")).unwrap();
+        None
+    } else {
+        let fm = node.fm_session().source;
+        Some(
+            node.reconfigure_from_fm(intent.clone(), &fm, header)
+                .unwrap(),
+        )
+    };
+    let until = Instant::now() + WAIT;
+    let mut issued = false;
+    loop {
+        node.drive().unwrap();
+        for command in node.take_command_receipts() {
+            let result = command.result.unwrap();
+            if Some(command.id) == token {
+                assert_eq!(result, ra::Disposition::Applied);
+            } else {
+                // The old role change cannot answer the new epoch's status query.
+                assert_eq!(issued, !before_intent);
+                assert_eq!(result, ra::Disposition::IgnoredStale);
+                assert!(node.take_effect_receipts().is_empty());
+                let state = node.snapshot(id).committed.unwrap();
+                if before_intent {
+                    assert_eq!(state, before);
+                    return;
+                }
+                assert_eq!(
+                    state.reconfiguration.as_ref().unwrap().stage,
+                    ra::ConfigurationStage::Status
+                );
+                assert!(state.pair_recovery_stage().is_none());
+                return;
+            }
+        }
+        for receipt in node.take_effect_receipts() {
+            let ra::Effect::QueryReplicaStatus { body, .. } = receipt.dispatch.effect else {
+                panic!("unexpected effect during activation supersession")
+            };
+            assert!(!issued);
+            assert!(matches!(
+                receipt.disposition,
+                fube_node::local::LocalDisposition::Written
+            ));
+            assert_eq!(body.unit, intent.configuration.unit);
+            assert_eq!(body.replica.state, NativeReplicaState::Ready);
+            issued = true;
+            fs::remove_file(root.join("data/hold-activation")).unwrap();
+        }
+        assert!(Instant::now() < until, "{:?}", node.activation().logs());
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
 }
 
 async fn failover(
@@ -170,6 +305,7 @@ async fn failover(
 ) -> String {
     let fm = node.fm_session().source;
     let id = intent.configuration.unit.id.guid.0;
+    let initial_state = node.snapshot(id).committed.unwrap().body.replica.state;
     for change in [
         |c: &mut Configuration| c.replicas.0[1].state = NativeReplicaState::Dropped,
         |c: &mut Configuration| c.replicas.0[1].up = true,
@@ -190,15 +326,20 @@ async fn failover(
         let reply = 'wait: loop {
             for effect in drive(node) {
                 match effect {
-                    ra::Effect::QueryReplicaStatus { .. } => steps.push("status"),
-                    ra::Effect::UpdateConfiguration { flags, .. }
+                    ra::Effect::QueryReplicaStatus { body, .. } => {
+                        assert_eq!(body.replica.state, initial_state);
+                        steps.push("status");
+                    }
+                    ra::Effect::UpdateConfiguration { flags, local, .. }
                         if flags == NativeProxyFlags::CATCH_UP =>
                     {
+                        assert_eq!(local.state, initial_state);
                         steps.push("catchup")
                     }
-                    ra::Effect::UpdateConfiguration { flags, .. }
+                    ra::Effect::UpdateConfiguration { flags, local, .. }
                         if flags == NativeProxyFlags::END_RECONFIGURATION =>
                     {
+                        assert_eq!(local.state, NativeReplicaState::Ready);
                         steps.push("end")
                     }
                     ra::Effect::DoReconfigurationReply(reply) => break 'wait reply,
@@ -220,7 +361,10 @@ async fn failover(
             assert_eq!(steps, ["status", "catchup", "end"]);
             assert_eq!(reply.error, 0);
             assert_eq!(reply.replicas.0.len(), 1);
-            assert_eq!(reply.replicas.0[0].node, pair::idle().node);
+            assert_eq!(
+                reply.replicas.0[0].node,
+                intent.configuration.replicas.0[0].node
+            );
             result = Some(reply);
         }
     }
@@ -232,18 +376,51 @@ async fn fenced_primary_returns_as_idle_after_survivor_promotion() {
     if let Some(root) = std::env::var_os(PRIMARY) {
         return original_primary(root.into()).await;
     }
-    run_failover(false).await;
+    run_failover(Loss::Stable).await;
 }
 
 #[tokio::test]
 async fn former_primary_discards_a_marked_unreplicated_suffix() {
-    run_failover(true).await;
+    run_failover(Loss::Divergent).await;
 }
 
-async fn run_failover(divergent: bool) {
-    let first = Fixture::new(2);
-    let second = Fixture::new(2);
-    let root = &first.0;
+#[tokio::test]
+async fn rejoined_secondary_survives_primary_loss_during_refresh() {
+    run_failover(Loss::Refresh).await;
+}
+
+#[tokio::test]
+async fn rejoined_secondary_survives_primary_loss_before_activate_reply_acceptance() {
+    run_failover(Loss::WithheldActivateReply).await;
+}
+
+#[tokio::test]
+async fn rejoining_secondary_survives_primary_loss_during_activation_callback() {
+    run_failover(Loss::PendingActivation).await;
+}
+
+#[tokio::test]
+async fn late_activation_after_primary_fencing_waits_for_fm_intent() {
+    run_failover(Loss::ActivationBeforeIntent).await;
+}
+
+#[tokio::test]
+async fn copied_secondary_survives_primary_loss_before_activate_delivery() {
+    run_failover(Loss::BeforeActivate).await;
+}
+
+#[derive(PartialEq)]
+enum Loss {
+    Stable,
+    Divergent,
+    Refresh,
+    WithheldActivateReply,
+    PendingActivation,
+    ActivationBeforeIntent,
+    BeforeActivate,
+}
+
+fn launch_primary(root: &Path, control: Option<&Path>) -> OwnedApp {
     let mut command = std::process::Command::new(std::env::current_exe().unwrap());
     command
         .args([
@@ -252,10 +429,24 @@ async fn run_failover(divergent: bool) {
             "--nocapture",
         ])
         .env(PRIMARY, root);
+    if let Some(control) = control {
+        command.env(CONTROL, control);
+    }
     let mut child = None;
     OwnedApp::start(&mut child, command).unwrap();
-    let mut child = child.unwrap();
-    let (mut survivor, survivor_store) = secondary(&second.0, root, Some(&mut child)).await;
+    child.unwrap()
+}
+
+async fn run_failover(loss: Loss) {
+    let divergent = loss == Loss::Divergent;
+    let callback_pending = matches!(loss, Loss::PendingActivation | Loss::ActivationBeforeIntent);
+    let in_build =
+        matches!(loss, Loss::WithheldActivateReply | Loss::BeforeActivate) || callback_pending;
+    let first = Fixture::new(2);
+    let second = Fixture::new(2);
+    let root = &first.0;
+    let mut child = launch_primary(root, None);
+    let (mut survivor, mut survivor_store) = secondary(&second.0, root, Some(&mut child)).await;
     let until = Instant::now() + WAIT;
     while !root.join("primary").exists() {
         assert!(
@@ -266,7 +457,7 @@ async fn run_failover(divergent: bool) {
         tokio::time::sleep(Duration::from_millis(3)).await;
     }
     let report = serde_json::from_slice(&fs::read(root.join("primary")).unwrap()).unwrap();
-    let binding = singleton_binding();
+    let mut binding = singleton_binding();
     let mut watch = PersistedNodeWatch::observe(
         primary_options(root),
         child.status(),
@@ -288,7 +479,55 @@ async fn run_failover(divergent: bool) {
         assert!(Instant::now() < until);
         tokio::time::sleep(Duration::from_millis(3)).await;
     }
-    let intent = loss_intent(&survivor.snapshot(id).committed.unwrap());
+    let mut stale_watch = None;
+    if loss == Loss::Refresh || in_build {
+        kill_host(&survivor);
+        let (mut replacement, store) =
+            replace_member((&mut survivor, &survivor_store, &second), id).await;
+        standby(&mut replacement, id, commit).await;
+        binding.fm.generation.generation += 2;
+        let header = GenerationHeader {
+            number: binding.fm.generation.clone(),
+            for_fm_replica: false,
+        };
+        if loss == Loss::BeforeActivate {
+            publish(root, "withhold-activate", vec![]);
+        } else if loss == Loss::WithheldActivateReply {
+            publish(root, "withhold-activate-reply", vec![]);
+        } else if callback_pending {
+            publish(root, "hold-activation", vec![]);
+            fs::write(second.0.join("data/hold-activation"), []).unwrap();
+        }
+        interrupted::rejoin_destination(&mut replacement, root, id, &header).await;
+        let report =
+            serde_json::from_slice(&interrupted::read(root, "rejoining-primary").await).unwrap();
+        stale_watch = Some(watch);
+        watch = PersistedNodeWatch::observe(
+            primary_options(root),
+            child.status(),
+            binding.clone(),
+            report,
+        )
+        .unwrap();
+        assert_eq!(watch.ready(), &original);
+        survivor = replacement;
+        survivor_store = Arc::new(store);
+    }
+    let mut intent = loss_intent(&survivor.snapshot(id).committed.unwrap());
+    if loss == Loss::BeforeActivate {
+        let state = survivor.snapshot(id).committed.unwrap();
+        assert!(ra::interrupted_secondary(&state.body));
+        assert_eq!(
+            intent.configuration.replicas.0[0].state,
+            NativeReplicaState::InBuild
+        );
+    } else if in_build {
+        assert_eq!(
+            intent.configuration.replicas.0[0].state,
+            NativeReplicaState::Ready
+        );
+        intent.configuration.replicas.0[0].state = NativeReplicaState::InBuild;
+    }
     let header = GenerationHeader {
         number: binding.fm.generation.clone(),
         for_fm_replica: false,
@@ -300,9 +539,17 @@ async fn run_failover(divergent: bool) {
     assert!(survivor
         .reconfigure_from_fm(intent.clone(), &binding.fm.source, &header)
         .is_err());
+    let until = Instant::now() + WAIT;
     loop {
-        match survivor.bind_persisted_primary_loss(&watch, child.status(), &binding) {
-            Ok(()) => break,
+        let observation = stale_watch.as_ref().unwrap_or(&watch);
+        match survivor.bind_persisted_primary_loss(observation, child.status(), &binding) {
+            Ok(()) if stale_watch.is_none() => break,
+            Ok(()) => panic!("accepted membership from before rejoin"),
+            Err(Error::Ra(ra::Failure::Admission("mismatched persisted Primary loss")))
+                if stale_watch.is_some() =>
+            {
+                stale_watch = None
+            }
             Err(Error::Activation(fube_hosting::local::LocalError::Busy))
                 if Instant::now() < until =>
             {
@@ -314,7 +561,37 @@ async fn run_failover(divergent: bool) {
     assert!(survivor
         .bind_persisted_primary_loss(&watch, child.status(), &binding)
         .is_err());
+    if in_build {
+        let mut guessed = intent.clone();
+        guessed.configuration.replicas.0[0].state = NativeReplicaState::Ready;
+        assert!(survivor
+            .reconfigure_from_fm(guessed, &binding.fm.source, &header)
+            .is_err());
+    }
+    if loss == Loss::BeforeActivate {
+        let delayed = from_slice(&interrupted::read(root, "undelivered-activate").await).unwrap();
+        assert!(survivor
+            .activate_replica_from_peer(delayed, &binding.local, &header)
+            .is_err());
+    }
+    if callback_pending {
+        supersede_activation(
+            &mut survivor,
+            &intent,
+            &header,
+            &second.0,
+            loss == Loss::ActivationBeforeIntent,
+        )
+        .await;
+    }
     let address = failover(&mut survivor, &intent, &header).await;
+    if loss == Loss::BeforeActivate {
+        assert!(!survivor
+            .activation()
+            .logs()
+            .iter()
+            .any(|line| line.contains(" role=ActiveSecondary ")));
+    }
     let shared = survivor
         .snapshot(id)
         .committed
@@ -384,7 +661,7 @@ async fn run_failover(divergent: bool) {
     let s = upload_pair_inventory(&mut former, id, &header).await;
     let old = former.snapshot(id).committed.unwrap();
     let returning = &old.body.replica;
-    let local = &pair::idle().node;
+    let local = &intent.configuration.replicas.0[0].node;
     assert_eq!(returning.id, original.replica.id);
     assert_eq!(returning.instance, original.replica.instance + 1);
     assert_eq!(returning.current_role, NativeReplicaRole::Primary);
@@ -396,6 +673,18 @@ async fn run_failover(divergent: bool) {
     assert!(survivor
         .bind_persisted_return(&returning.node, &wrong)
         .is_err());
+    if in_build {
+        let mut wrong = s.clone();
+        let saved = &mut wrong.units.0[0].replicas.0[1].description;
+        assert_eq!(saved.state, NativeReplicaState::InBuild);
+        saved.state = NativeReplicaState::Ready;
+        assert!(survivor
+            .bind_persisted_return(&returning.node, &wrong)
+            .is_err());
+        let mut wrong = p.clone();
+        wrong.units.0[0].replicas.0[0].description.state = NativeReplicaState::InBuild;
+        assert!(former.bind_persisted_return(local, &wrong).is_err());
+    }
     let mut wrong = p.clone();
     wrong.units.0[0].unit.current.configuration += 1;
     assert!(former.bind_persisted_return(local, &wrong).is_err());
@@ -515,6 +804,13 @@ async fn restore(
                 ra::Effect::RuntimeOpen { .. } => opens += 1,
                 ra::Effect::PeerCreateReplicaReply { body, .. } => {
                     if lost_create.is_none() {
+                        if p.activation().is_persisted_successor() {
+                            let mut stale = (*body).clone();
+                            stale.replica.instance -= 1;
+                            assert!(p
+                                .create_replica_reply_from_peer(stale, &target.node, header)
+                                .is_err());
+                        }
                         lost_create = Some(body);
                         p.add_replica_from_fm(request.clone(), &fm, header).unwrap();
                         continue;
@@ -524,6 +820,13 @@ async fn restore(
                         .unwrap();
                 }
                 ra::Effect::PeerActivateReply { body, .. } => {
+                    if p.activation().is_persisted_successor() {
+                        let mut stale = (*body).clone();
+                        stale.replica.instance -= 1;
+                        assert!(p
+                            .activate_reply_from_peer(stale, &target.node, header)
+                            .is_err());
+                    }
                     p.activate_reply_from_peer(*body, &target.node, header)
                         .unwrap();
                 }
