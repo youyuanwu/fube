@@ -352,6 +352,154 @@ impl Executor {
         Ok(())
     }
 
+    fn returning_pair<'a>(
+        &self,
+        view: &'a View,
+        inventory: &LfumInventory,
+        unit: &FailoverUnitInfo,
+    ) -> Result<(&'a EntityState, Membership)> {
+        let invalid = || Failure::Admission("inconsistent persisted Secondary inventory");
+        let state = view
+            .entities
+            .get(&unit.unit.id.guid.0)
+            .filter(|snapshot| !snapshot.fenced)
+            .and_then(|snapshot| snapshot.committed.as_deref())
+            .ok_or_else(invalid)?;
+        let member = storage_load::live_membership(state)?;
+        member.validate(&state.body)?;
+        if !self.shared.settings.persisted_pair
+            || !view.accepting
+            || !view.node.activation.activated
+            || view.stats.outstanding != 0
+            || view.persisted_failover.is_some()
+            || view.persisted_return.is_some()
+            || view.lfum_sequence == 0
+            || view.generations.upload_pending
+            || view.generations.send != view.generations.receive
+            || state.phase != Phase::Ready
+            || !state.body.replica.up
+            || state.runtime.is_none()
+            || state.usage.is_none()
+            || state
+                .reconfiguration
+                .as_ref()
+                .is_some_and(|r| r.stage != ConfigurationStage::Complete)
+            || inventory.owner != Owner::Fm
+            || inventory.upload == 0
+            || inventory.source != self.shared.fm_authority.source()
+            || inventory.generation != view.generations.receive
+            || !inventory.any_replica_found
+            || unit.local_deleted
+            || unit.service != state.body.service
+            || unit.unit != state.body.unit
+            || unit.intermediate != Epoch::default()
+            || unit
+                .replicas
+                .0
+                .iter()
+                .any(|r| r.intermediate_role != NativeReplicaRole::None)
+            || to_vec(unit).map_err(|_| Failure::Capacity)?.len()
+                > self.shared.settings.max_command_bytes
+        {
+            return Err(invalid());
+        }
+        Ok((state, member))
+    }
+
+    /// The former Primary answered GetLSN and stayed open. Only the sender
+    /// of the PC-only redirect restarted, after reverting both roles to PC.
+    pub fn bind_persisted_redirect(
+        &self,
+        previous: &NodeInstance,
+        source: &NodeInstance,
+        inventory: &LfumInventory,
+    ) -> Result<()> {
+        let mut view = lock(&self.shared.view);
+        let invalid = || Failure::Admission("inconsistent persisted redirect");
+        let [unit] = inventory.units.0.as_slice() else {
+            return Err(invalid());
+        };
+        let [p, s] = unit.replicas.0.as_slice() else {
+            return Err(invalid());
+        };
+        let (state, member) = self.returning_pair(&view, inventory, unit)?;
+        let local = &state.body.replica;
+        let primary = local.current_role == Primary;
+        if view.stats.effects != 0
+            || view.former_primary != primary
+            || unit.report_from_primary
+            || membership::recovery_round(unit.unit.previous, unit.unit.current) != 2
+            || member.intermediate != Epoch::default()
+        {
+            return Err(invalid());
+        }
+        let (live, saved, returning, old, observed) = if primary {
+            let prior = view.recovery_peer.as_ref().ok_or_else(invalid)?;
+            if view.peers.as_slice() != std::slice::from_ref(previous)
+                || !prior.answered_failed_election(state, &inventory.generation)
+            {
+                return Err(invalid());
+            }
+            (
+                local,
+                &p.description,
+                &s.description,
+                &member.remote,
+                &prior.peer,
+            )
+        } else {
+            recovered_member(&view)?;
+            let observed = view.interrupted_rejoin.as_deref().ok_or_else(invalid)?;
+            if observed.current_role != Secondary || observed.state != StandByState {
+                return Err(invalid());
+            }
+            (
+                &p.description,
+                &member.remote,
+                local,
+                &s.description,
+                observed,
+            )
+        };
+        // A recorded B as InBuild while B reverted to S/S StandBy. Both
+        // reports must identify the same predecessor, without a saved route.
+        let mut expected = observed.clone();
+        expected.current_role = Secondary;
+        expected.state = InBuild;
+        expected.replication_endpoint.clear();
+        let mut stripped = live.clone();
+        stripped.replication_endpoint.clear();
+        let peer = if primary { returning } else { live };
+        if peer.node != *source
+            || live.previous_role != Primary
+            || live.current_role != Primary
+            || live.state != StandByState
+            || !live.up
+            || live.replication_endpoint.is_empty()
+            || stripped != *saved
+            || old.node != *previous
+            || expected != *old
+            || returning.previous_role != Secondary
+            || returning.current_role != Secondary
+            || returning.node.instance <= previous.instance
+            || old.instance.checked_add(1) != Some(returning.instance)
+            || !valid_recovery_peer(old, returning)
+        {
+            return Err(invalid());
+        }
+        view.recovery_peer = Some(PairBinding {
+            rejoin: false,
+            failed_election: None,
+            local_instance: local.instance,
+            peer: peer.clone(),
+            generation: inventory.generation.clone(),
+            candidate: primary,
+            history: LiveHistory::Shared,
+        });
+        view.peers = vec![source.clone()];
+        Ok(())
+    }
+
     /// Unchanged CC only. The supervisor independently fences `previous` and
     /// authenticates the opposite owner's current ordinary-FM inventory.
     pub fn bind_persisted_rejoin(
@@ -368,50 +516,12 @@ impl Executor {
         let [p, s] = unit.replicas.0.as_slice() else {
             return Err(invalid());
         };
-        let state = view
-            .entities
-            .get(&unit.unit.id.guid.0)
-            .filter(|snapshot| !snapshot.fenced)
-            .and_then(|snapshot| snapshot.committed.as_deref())
-            .ok_or_else(invalid)?;
+        let (state, member) = self.returning_pair(&view, inventory, unit)?;
         let local = &state.body.replica;
         let primary = local.current_role == Primary;
-        let member = storage_load::live_membership(state)?;
-        member.validate(&state.body)?;
-        if !self.shared.settings.persisted_pair
-            || !view.accepting
-            || !view.node.activation.activated
-            || view.stats.outstanding != 0
-            || view.persisted_failover.is_some()
-            || view.persisted_return.is_some()
-            || view.former_primary
-            || view.lfum_sequence == 0
-            || view.generations.upload_pending
-            || view.generations.send != view.generations.receive
-            || state.phase != Phase::Ready
-            || !local.up
-            || state.runtime.is_none()
-            || state.usage.is_none()
-            || state
-                .reconfiguration
-                .as_ref()
-                .is_some_and(|r| r.stage != ConfigurationStage::Complete)
-            || inventory.owner != Owner::Fm
-            || inventory.upload == 0
-            || inventory.source != self.shared.fm_authority.source()
-            || inventory.generation != view.generations.receive
-            || !inventory.any_replica_found
-            || unit.local_deleted
+        if view.former_primary
             || unit.report_from_primary == primary
-            || unit.unit != state.body.unit
-            || unit.service != state.body.service
             || unit.unit.previous != Epoch::default()
-            || unit.intermediate != Epoch::default()
-            || [p, s]
-                .iter()
-                .any(|r| r.intermediate_role != NativeReplicaRole::None)
-            || to_vec(unit).map_err(|_| Failure::Capacity)?.len()
-                > self.shared.settings.max_command_bytes
         {
             return Err(invalid());
         }

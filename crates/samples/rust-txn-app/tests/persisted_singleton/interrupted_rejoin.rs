@@ -211,7 +211,7 @@ pub(super) async fn read(root: &Path, name: &str) -> Vec<u8> {
     fs::read(root.join(name)).unwrap()
 }
 
-fn send_inventory(
+pub(super) fn send_inventory(
     root: &Path,
     name: &str,
     inventory: &ra::LfumInventory,
@@ -230,7 +230,7 @@ fn send_inventory(
     );
 }
 
-async fn receive_inventory(
+pub(super) async fn receive_inventory(
     root: &Path,
     name: &str,
     header: &GenerationHeader,

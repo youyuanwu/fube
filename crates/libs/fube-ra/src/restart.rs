@@ -98,6 +98,32 @@ impl SavedNode {
     }
 }
 
+impl PersistedPeer {
+    fn membership(&self) -> Membership {
+        Membership {
+            remote: self.remote.clone(),
+            history: self.history.clone(),
+            intermediate: Epoch::default(),
+            unconfirmed_peer: None,
+        }
+    }
+
+    pub fn redirected_secondary(&self, body: &AddInstance) -> bool {
+        let local = &body.replica;
+        valid_persisted_replica(body, 2)
+            && local.up
+            && local.state == NativeReplicaState::StandBy
+            && local.previous_role == NativeReplicaRole::Secondary
+            && local.current_role == NativeReplicaRole::Secondary
+            && local.version == body.service.version
+            && !local.replication_endpoint.is_empty()
+            && self.remote.state == NativeReplicaState::StandBy
+            && !self.remote.replication_endpoint.is_empty()
+            && (self.remote.first_lsn, self.remote.last_lsn) == (-1, -1)
+            && self.membership().validate(body).is_ok()
+    }
+}
+
 impl EntityState {
     pub fn interrupted_secondary_peer(&self) -> Result<PersistedPeer> {
         if !self.opened_rejoin_idle() || !interrupted_secondary(&self.body) {
@@ -336,20 +362,16 @@ impl RestartBinding {
             rejoin_promotion,
         } = observed;
         let interrupted = interrupted_secondary(ready);
+        let redirected = peer.redirected_secondary(ready);
         if settings.max_entities != 1
             || ready.replica.node != self.local
             || !settings.persisted_pair
             || (rejoin_activation.is_some() && rejoin_promotion.is_some())
-            || !(ready_persisted_pair(ready) || interrupted)
+            || !(ready_persisted_pair(ready) || interrupted || redirected)
         {
             return Err(Failure::Unsupported("expected a stable persisted replica"));
         }
-        let member = Membership {
-            remote: peer.remote.clone(),
-            history: peer.history.clone(),
-            intermediate: Epoch::default(),
-            unconfirmed_peer: None,
-        };
+        let member = peer.membership();
         let expected = Record {
             key: entity_key(ready.unit.id.guid.0),
             value: encode_membership(ready, Phase::Ready, &member)?,
@@ -417,12 +439,13 @@ impl RestartBinding {
             id,
             ready.replica.current_role == NativeReplicaRole::Primary,
         );
-        reopen.interrupted_rejoin =
-            if reopen.former_primary && peer.remote.state == NativeReplicaState::InBuild {
-                Some(Box::new(ready.replica.clone()))
-            } else {
-                prior
-            };
+        reopen.interrupted_rejoin = if redirected
+            || (reopen.former_primary && peer.remote.state == NativeReplicaState::InBuild)
+        {
+            Some(Box::new(ready.replica.clone()))
+        } else {
+            prior
+        };
         Ok((store, reopen))
     }
 

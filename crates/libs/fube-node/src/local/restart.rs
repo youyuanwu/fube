@@ -45,9 +45,11 @@ impl PersistedNodeWatch {
                         || ra::reopening_singleton(&inventory.ready))
             }
             h::local::Profile::PersistedStatefulPair => {
-                inventory.peer.0.is_some()
-                    && (ra::ready_persisted_pair(&inventory.ready)
-                        || ra::interrupted_secondary(&inventory.ready))
+                inventory.peer.0.as_ref().is_some_and(|peer| {
+                    ra::ready_persisted_pair(&inventory.ready)
+                        || ra::interrupted_secondary(&inventory.ready)
+                        || peer.redirected_secondary(&inventory.ready)
+                })
             }
             _ => false,
         };
@@ -73,7 +75,7 @@ impl PersistedNodeWatch {
         })
     }
 
-    /// The original Ready, reopening StandBy or rejoining Idle observation.
+    /// The original Ready, reopening or redirected StandBy, or rejoining Idle.
     /// This description is never access proof.
     pub fn ready(&self) -> &AddInstance {
         &self.ready
@@ -131,7 +133,12 @@ impl PersistedNodeWatch {
             || down.deployment != self.binding.deployment
             || down.fm.source != self.binding.fm.source
             || down.fm.generation.older_than(&self.binding.fm.generation)
-            || ((ra::reopening_singleton(&self.ready) || ra::interrupted_secondary(&self.ready))
+            || ((ra::reopening_singleton(&self.ready)
+                || ra::interrupted_secondary(&self.ready)
+                || self
+                    .peer
+                    .as_ref()
+                    .is_some_and(|p| p.redirected_secondary(&self.ready)))
                 && down.fm.generation == self.binding.fm.generation)
         {
             return Err(Error::Unsupported);
@@ -198,6 +205,7 @@ enum Observation {
     Ready,
     Reopening,
     Building,
+    Redirect,
 }
 
 impl Node {
@@ -238,6 +246,19 @@ impl Node {
     ) -> Result<()> {
         self.check_pair_owner()?;
         self.ra.bind_persisted_rejoin(previous, source, inventory)?;
+        Ok(())
+    }
+
+    /// Rebind the fenced redirect sender, not the old progress exchange.
+    pub fn bind_persisted_redirect(
+        &mut self,
+        previous: &NodeInstance,
+        source: &NodeInstance,
+        inventory: &ra::LfumInventory,
+    ) -> Result<()> {
+        self.check_pair_owner()?;
+        self.ra
+            .bind_persisted_redirect(previous, source, inventory)?;
         Ok(())
     }
 
@@ -291,8 +312,16 @@ impl Node {
         self.report_persisted(Observation::Building)
     }
 
+    /// Observe the reverted membership after the PC-only redirect commits.
+    pub fn redirected_secondary_report(&self) -> Result<PersistedNodeReport> {
+        if !self.persisted_pair() {
+            return Err(Error::Unsupported);
+        }
+        self.report_persisted(Observation::Redirect)
+    }
+
     fn report_persisted(&self, observation: Observation) -> Result<PersistedNodeReport> {
-        let reopening = observation == Observation::Reopening;
+        let reopening = matches!(observation, Observation::Reopening | Observation::Redirect);
         let selected = self.selected.as_ref().ok_or(Error::Unsupported)?;
         let snapshot = self.snapshot(selected.unit.id.guid.0);
         let state = snapshot.committed.ok_or(Error::Busy)?;
@@ -333,6 +362,7 @@ impl Node {
                     .then(|| match observation {
                         Observation::Reopening => state.interrupted_secondary_peer(),
                         Observation::Building => state.building_primary_peer(),
+                        Observation::Redirect => state.redirected_secondary_peer(),
                         Observation::Ready => state.persisted_pair_peer(),
                     })
                     .transpose()?,

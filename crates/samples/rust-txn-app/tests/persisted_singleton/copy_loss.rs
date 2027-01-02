@@ -3,6 +3,9 @@ use crate::crash::rebuild;
 use fube_local_host::process::ProcessStatus;
 use interrupted::read;
 
+#[path = "copy_redirect.rs"]
+mod redirect;
+
 #[tokio::test]
 async fn failed_partial_copy_election_redirects_to_the_returning_primary() {
     lose_primary(Stop::MidPartialCopy, RecoveryOrder::ElectionFirst).await;
@@ -44,6 +47,7 @@ async fn both_owners_reopen_after_primary_loss_during_full_copy() {
 enum RecoveryOrder {
     ElectionFirst,
     LoseCandidate,
+    LoseRedirect,
     BeforeDelivery,
     FenceBoth,
 }
@@ -52,14 +56,14 @@ async fn lose_primary(cut: Stop, order: RecoveryOrder) {
     let full = cut == Stop::MidFullCopy;
     let elect = matches!(
         order,
-        RecoveryOrder::ElectionFirst | RecoveryOrder::LoseCandidate
+        RecoveryOrder::ElectionFirst | RecoveryOrder::LoseCandidate | RecoveryOrder::LoseRedirect
     );
     let first = Fixture::new(2);
     let second = Fixture::with_arguments(2, "--local-restart --retain-prefix");
     let root = &second.0;
     let mut p = launch_primary(&first.0, Some(root));
     let mut s = match order {
-        RecoveryOrder::LoseCandidate | RecoveryOrder::BeforeDelivery => launch_test(
+        RecoveryOrder::LoseCandidate | RecoveryOrder::BeforeDelivery | RecoveryOrder::LoseRedirect => launch_test(
             root,
             "crash::rejoin::failover::copy_loss::candidate_node_lost_after_partial_copy_election_fault",
         ),
@@ -112,33 +116,11 @@ async fn lose_primary(cut: Stop, order: RecoveryOrder) {
     previous.fm = down.fm.clone();
     let mut next = previous.clone();
     next.fm.generation.generation += 1;
-    let (s_start, s_store) = if let Some((mut node, store)) = live {
+    let start = if let Some((mut node, store)) = live {
         p.cleanup().unwrap();
         let intent = loss_intent(&node.snapshot(id).committed.unwrap());
         failed_status(&mut node, &primary, p.status(), &down, intent).await;
-        kill_host(&node);
-        drive_until(&mut node, |n| {
-            n.activation().process_status().unwrap().exit_observed && n.execution_quiescent()
-        })
-        .await;
-        retire(&mut node, &store).await;
-        let saved = node.snapshot(id).committed.unwrap();
-        assert!(saved.down_standby(), "{saved:?}");
-        assert_eq!(saved.body.unit.previous, original.ready().unit.current);
-        assert_eq!(
-            saved.body.unit.current.configuration,
-            saved.body.unit.previous.configuration + 0x1_0000_0001
-        );
-        assert!(saved.persisted_membership().is_some(), "{saved:?}");
-        node.prepare_persisted_restart(
-            &next,
-            &root.join("ra.sqlite"),
-            22,
-            Default::default(),
-            Default::default(),
-        )
-        .await
-        .unwrap()
+        Some(restart_candidate(node, store, root, &next, original.ready()).await)
     } else {
         let report = read(root, "replacement").await;
         let observe = || {
@@ -166,7 +148,11 @@ async fn lose_primary(cut: Stop, order: RecoveryOrder) {
             assert!(secondary.track_promotion(&next.fm, &intent).is_err());
             p.cleanup().unwrap();
             secondary.track_promotion(&previous.fm, &intent).unwrap();
-            if elect {
+            if matches!(order, RecoveryOrder::LoseRedirect) {
+                publish(root, "redirect", vec![]);
+                send_status(root, "primary-down", p.status());
+                read(root, "candidate-retired").await;
+            } else if elect {
                 let mut untracked = observe();
                 send_status(root, "primary-down", p.status());
                 assert_eq!(read(root, "failed-status").await, to_vec(&intent).unwrap());
@@ -180,7 +166,11 @@ async fn lose_primary(cut: Stop, order: RecoveryOrder) {
         } else {
             p.cleanup().unwrap();
         }
-        fenced(root, &mut s, &mut secondary, &next).await
+        if matches!(order, RecoveryOrder::LoseRedirect) {
+            None
+        } else {
+            Some(fenced(root, &mut s, &mut secondary, &next).await)
+        }
     };
     down.fm = next.fm;
     let (p_start, p_store) = fenced(&first.0, &mut p, &mut primary, &down).await;
@@ -199,6 +189,14 @@ async fn lose_primary(cut: Stop, order: RecoveryOrder) {
         for_fm_replica: false,
     };
     let (mut primary, p_address) = reopen(p_start, &first.0, id, &header, commit).await;
+    let ((s_start, s_store), interrupted_redirect) = match start {
+        Some(start) => (start, None),
+        None => {
+            let (start, redirect) =
+                redirect::interrupt(&mut primary, &mut s, root, id, &mut header).await;
+            (start, Some(redirect))
+        }
+    };
     let (mut secondary, s_address) = reopen(s_start, root, id, &header, commit).await;
     let reopened = request(&s_address, "GET", "diagnostics").await;
     let provider = &reopened["provider"];
@@ -209,7 +207,12 @@ async fn lose_primary(cut: Stop, order: RecoveryOrder) {
         assert_eq!(provider["replayed"]["12"], versions[&12]);
     }
     header.number.generation += 1;
-    restore_pair(&mut primary, &mut secondary, id, &header, commit, elect).await;
+    let intent = if let Some(redirect) = interrupted_redirect {
+        redirect.rebind(&mut primary, &mut secondary, &header).await
+    } else {
+        restore_pair(&mut primary, &mut secondary, id, &header, commit, elect).await
+    };
+    finish_pair(&mut primary, &mut secondary, &header, commit, intent).await;
     activation::replicate(&p_address, &s_address, commit).await;
     let rows = &request(&s_address, "GET", "diagnostics").await["provider"]["rows"];
     for (key, &version) in &versions {
@@ -283,7 +286,7 @@ async fn receive_status(root: &Path, name: &str) -> ProcessStatus {
 
 async fn candidate_process(root: &Path) {
     let mut original = launch(root, false);
-    let (mut node, _store) = interrupted::reopen_destination(root, &mut original).await;
+    let (mut node, store) = interrupted::reopen_destination(root, &mut original).await;
     let first: PathBuf = serde_json::from_slice(&read(root, "primary-root").await).unwrap();
     let report = serde_json::from_slice(&read(&first, "building-primary").await).unwrap();
     let mut down = singleton_binding();
@@ -300,9 +303,49 @@ async fn candidate_process(root: &Path) {
     publish(root, "election", to_vec(&intent).unwrap());
     let status = receive_status(root, "primary-down").await;
     failed_status(&mut node, &watch, status, &down, intent.clone()).await;
+    if root.join("redirect").exists() {
+        let mut next = binding();
+        next.local.instance += 1;
+        next.fm = down.fm;
+        next.fm.generation.generation += 1;
+        let (start, _store) = restart_candidate(node, store, root, &next, watch.ready()).await;
+        return redirect::sender(root, start, id, next.fm).await;
+    }
     publish(root, "failed-status", to_vec(&intent).unwrap());
     tokio::time::sleep(WAIT).await;
     panic!("candidate Node was not terminated");
+}
+
+async fn restart_candidate(
+    mut node: Node,
+    store: Store,
+    root: &Path,
+    next: &ra::RestartBinding,
+    primary: &AddInstance,
+) -> (PersistedStartup, Store) {
+    kill_host(&node);
+    drive_until(&mut node, |n| {
+        n.activation().process_status().unwrap().exit_observed && n.execution_quiescent()
+    })
+    .await;
+    retire(&mut node, &store).await;
+    let saved = node.snapshot(primary.unit.id.guid.0).committed.unwrap();
+    assert!(saved.down_standby(), "{saved:?}");
+    assert_eq!(saved.body.unit.previous, primary.unit.current);
+    assert_eq!(
+        saved.body.unit.current.configuration,
+        saved.body.unit.previous.configuration + 0x1_0000_0001
+    );
+    assert!(saved.persisted_membership().is_some(), "{saved:?}");
+    node.prepare_persisted_restart(
+        next,
+        &root.join("ra.sqlite"),
+        22,
+        Default::default(),
+        Default::default(),
+    )
+    .await
+    .unwrap()
 }
 
 async fn failed_status(
@@ -388,6 +431,23 @@ async fn reopen(
     (node, address)
 }
 
+fn retry_intent(primary: &FailoverUnitInfo, candidate: &FailoverUnitInfo) -> DoReconfiguration {
+    let mut retry = DoReconfiguration::default();
+    let config = &mut retry.configuration;
+    config.unit = candidate.unit.clone();
+    config.unit.current.configuration += 0x1_0000_0001;
+    config.service = candidate.service.clone();
+    let mut local = candidate.replicas.0[0].description.clone();
+    local.state = NativeReplicaState::InBuild;
+    local.replication_endpoint.clear();
+    let mut former = primary.replicas.0[0].description.clone();
+    former.previous_role = NativeReplicaRole::Primary;
+    former.current_role = NativeReplicaRole::None;
+    former.replication_endpoint.clear();
+    config.replicas.0 = vec![local, former];
+    retry
+}
+
 async fn restore_pair(
     p: &mut Node,
     s: &mut Node,
@@ -395,7 +455,7 @@ async fn restore_pair(
     header: &GenerationHeader,
     commit: i64,
     elect: bool,
-) {
+) -> DoReconfiguration {
     let p_report = upload_pair_inventory(p, id, header).await;
     let s_report = upload_pair_inventory(s, id, header).await;
     assert_eq!(s_report.units.0[0].unit.previous != Epoch::default(), elect);
@@ -461,13 +521,8 @@ async fn restore_pair(
         assert!(p
             .reconfigure_from_fm(intent.clone(), source, header)
             .is_err());
-        let mut retry = intent.clone();
-        assert_eq!(retry.configuration.unit, secondary.body.unit);
-        retry.configuration.unit.current.configuration += 0x1_0000_0001;
-        retry.configuration.replicas.0.swap(0, 1);
-        retry.configuration.replicas.0[0].current_role = NativeReplicaRole::Primary;
-        retry.configuration.replicas.0[1].current_role = NativeReplicaRole::None;
-        retry.configuration.replicas.0[1].state = NativeReplicaState::StandBy;
+        assert_eq!(intent.configuration.unit, secondary.body.unit);
+        let retry = retry_intent(&p_report.units.0[0], &s_report.units.0[0]);
         let mut stale = retry.clone();
         stale.configuration.unit = secondary.body.unit.clone();
         assert!(s.reconfigure_from_fm(stale, source, header).is_err());
@@ -492,6 +547,16 @@ async fn restore_pair(
         wrong.configuration.replicas.0[0].last_lsn += 1;
         assert!(p.reconfigure_from_fm(wrong, source, header).is_err());
     }
+    intent
+}
+
+async fn finish_pair(
+    p: &mut Node,
+    s: &mut Node,
+    header: &GenerationHeader,
+    commit: i64,
+    intent: DoReconfiguration,
+) {
     let (from_s, from_p, decision) =
         progress(p, s, &intent, header, commit, Progress::Select).await;
     let Decision::Build(create) = decision else {

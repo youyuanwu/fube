@@ -272,7 +272,7 @@ impl Membership {
 
 // Zero is not a recovery round. A retained PC can span multiple exact
 // Primary increments, but every new request must still advance by just one.
-fn recovery_round(pc: Epoch, cc: Epoch) -> i64 {
+pub(super) fn recovery_round(pc: Epoch, cc: Epoch) -> i64 {
     if pc == Epoch::default()
         || pc.configuration < 0
         || pc.data_loss != cc.data_loss

@@ -469,6 +469,15 @@ with a newer FM generation. The store distinguishes an unchanged Idle
 from a committed election. Only the latter preserves the higher epoch
 and requires the R11o retry. Neither watch grants a vote.
 
+For [R11q](RustRaPort.md#r11q-redirect-sender-node-loss), capture
+`Node::redirected_secondary_report` after `ChangeConfiguration` and
+before the next FM command. Fence that sender and its application, then
+call `prepare_after_node_down` under a newer generation. Keep the former
+Primary running. After both fresh uploads are acknowledged, call
+`bind_persisted_redirect` on each Node with the fenced sender's previous
+Node instance and the authenticated peer inventory. Only a new FM
+`DoReconfiguration` for the fresh pair starts the next election.
+
 ### Persisted pair host replacement
 
 After stable P/S admission, [R8g](RustRaPort.md#r8g-configured-pair-app-host-crashes)

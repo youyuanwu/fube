@@ -80,6 +80,22 @@ impl Round {
 }
 
 impl PairBinding {
+    pub(super) fn answered_failed_election(
+        &self,
+        state: &EntityState,
+        generation: &GenerationNumber,
+    ) -> bool {
+        let Some(round) = &state.pair_recovery else {
+            return false;
+        };
+        !self.candidate
+            && self.failed_election.is_some()
+            && self.active(state, &self.generation)
+            && round.generation == self.generation
+            && self.generation.older_than(generation)
+            && matches!(round.work, Round::Destination(Some(_), LiveHistory::Shared))
+    }
+
     fn active(&self, state: &EntityState, generation: &GenerationNumber) -> bool {
         self.generation == *generation
             && self.local_instance == state.body.replica.instance
@@ -129,7 +145,12 @@ impl PairBinding {
         state: &EntityState,
         request: &GetLsn,
     ) -> Result<Option<(AddInstance, Membership)>> {
-        if self.rejoin {
+        if self.rejoin
+            || state
+                .pair_recovery
+                .as_ref()
+                .is_some_and(|r| r.generation != self.generation)
+        {
             return Err(Failure::Admission("not a recovery election"));
         }
         match state.pair_recovery.as_ref().map(|r| &r.work) {
@@ -193,6 +214,27 @@ impl View {
 }
 
 impl EntityState {
+    pub fn redirected_secondary_peer(&self) -> Result<PersistedPeer> {
+        if !matches!(
+            self.pair_recovery.as_ref().map(|r| &r.work),
+            Some(Round::Candidate(
+                _,
+                Stage::Redirect {
+                    attempted_role: NativeReplicaRole::None,
+                    ..
+                }
+            ))
+        ) {
+            return Err(Failure::Admission("expected committed PC-only redirect"));
+        }
+        let member = storage_load::live_membership(self)?;
+        member.validate(&self.body)?;
+        Ok(PersistedPeer {
+            remote: member.remote,
+            history: member.history,
+        })
+    }
+
     pub(super) fn install_pair_membership(&mut self, member: Membership) {
         let mut config = Configuration {
             unit: self.body.unit.clone(),
