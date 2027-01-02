@@ -1491,14 +1491,14 @@ including a manual unbuilt/copied Idle or an FM-owned pending/failed/successful 
 the original FT/service/remote incarnation and retries on native 10/60-second
 cadence. After Open, RA records FM removal ownership and InDrop intent before RAP dispatch.
 After Open, ordinary RAP errors remain pending; successful removal emits RemoveReplicaReply,
-and completed duplicate requests replay that reply without another user removal.
+and retries after success echo the incoming replica descriptor without another user removal.
 Only the matching original Primary/FT/remote success clears FM pending-remove.
 Poll `peer_idle.fm_removal` (also root `idle_removal`), not diagnostic
 `peer_idle.state=removed`, to determine FM completion.
 
 Removal cancels pending FM add, fences late build and queued AddReplicaReply,
 and retains terminal same-incarnation tombstones. A lost RemoveReplicaReply
-leaves FM pending even after diagnostic RAP success; frozen retry obtains replay.
+leaves FM pending even after diagnostic RAP success; a frozen retry obtains an echo.
 Unresolved original-session loss leaves unknown/pending-remove, never recovery.
 Local removal cannot take over an FM-owned removal. The destination lifetime,
 data, registration and usage remain intact until separate deletion or normal shutdown; FM completion
@@ -1524,8 +1524,9 @@ completion, and cannot restart the cancelled FM add. An already dispatched
 CreateReplica can still Open the destination before or after FM cancellation;
 that lifetime remains owned, Idle/non-serving and normally shut down, not
 silently deleted. If the Primary accepted Open first, ordinary RAP removal
-applies instead. Removal before any original pending FM Add, manual pre-Open
-removal and arbitrary unknown/replacement remain gated.
+applies instead. An absent Idle on a bound peer can return the same echo
+without establishing that Open or RAP removal occurred. A configured voter,
+unbound Node or different live incarnation cannot use this path.
 
 After an original CreateReplicaReply error, native
 `ReconfigurationAgent.cpp:2898-2910` calls AbortAddIdleReplica

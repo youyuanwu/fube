@@ -159,7 +159,11 @@ impl ControlledNode {
         Ok(ControlEvent::ProposalApplied)
     }
 
-    pub(super) fn exact_replay(&self, frame: &Incoming, held: Option<&ra::Effect>) -> Result<bool> {
+    pub(super) fn exact_replay(
+        &self,
+        frame: &Incoming,
+        held: Option<&ra::Dispatched>,
+    ) -> Result<bool> {
         let snapshot = self.snapshot();
         let Some(state) = snapshot.committed else {
             return Ok(false);
@@ -172,7 +176,12 @@ impl ControlledNode {
         };
         match call.clone() {
             wire::FmIncoming::RemoveReplica(payload) => {
-                let Some(ra::Effect::RemoveReplicaReply(reply)) = held else {
+                let Some(ra::Dispatched {
+                    effect: ra::Effect::RemoveReplicaReply(reply),
+                    operation,
+                    ..
+                }) = held
+                else {
                     return Ok(false);
                 };
                 let (body, header) = payload.into_parts()?;
@@ -180,7 +189,7 @@ impl ControlledNode {
                     && body.unit == state.body.unit
                     && state.remote_idle(&body.replica.node).is_some_and(|r| {
                         r.removal.as_ref().and_then(|m| m.fm_request.as_deref()) == Some(&body)
-                            && r.remove_reply().as_ref() == Some(reply)
+                            && r.matches_remove_reply(*operation, reply)
                     }))
             }
             wire::FmIncoming::AddReplica(payload) if self.handover.activation().is_none() => {
@@ -192,8 +201,8 @@ impl ControlledNode {
                             && r.ready
                             && r.build.as_ref().is_some_and(|b| b.result == Some(0))
                             && r.add_reply().is_some_and(|reply| {
-                                reply.error == 0 && held.is_none_or(|effect| {
-                                    matches!(effect, ra::Effect::AddReplicaReply(body) if *body == reply)
+                                reply.error == 0 && held.is_none_or(|result| {
+                                    matches!(&result.effect, ra::Effect::AddReplicaReply(body) if *body == reply)
                                 })
                             })
                     }))
@@ -224,7 +233,10 @@ impl ControlledNode {
                             .map(|c| &c.request)
                     });
                 Ok(header == self.fm.link.generation()
-                    && matches!(held, None | Some(ra::Effect::DoReconfigurationReply(_)))
+                    && matches!(
+                        held.map(|r| &r.effect),
+                        None | Some(ra::Effect::DoReconfigurationReply(_))
+                    )
                     && body.phase0_duration == i64::MAX
                     && body.configuration.unit.current == state.body.unit.current
                     && retained == Some(&body.configuration)

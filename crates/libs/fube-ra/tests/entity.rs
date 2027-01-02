@@ -8162,14 +8162,15 @@ async fn configured_failover_and_supported_repair_track_every_survivor_and_commi
                 matches!(removal.as_slice(), [Effect::RemoveIdle { replica, .. }]
                 if **replica == dropped)
             );
-            let dropping = state(&executor);
-            capture_committed_lfum(
-                &executor,
-                dropping.configuration.as_ref().unwrap(),
-                Epoch::default(),
-                true,
-            )
-            .await;
+            let mut dropping = state(&executor).configuration.clone().unwrap();
+            let idle = dropping
+                .replicas
+                .0
+                .iter_mut()
+                .find(|r| **r == dropped)
+                .unwrap();
+            idle.up = false;
+            capture_committed_lfum(&executor, &dropping, Epoch::default(), true).await;
             assert_eq!(
                 frozen.units.0[0]
                     .replicas
@@ -8211,7 +8212,7 @@ async fn configured_failover_and_supported_repair_track_every_survivor_and_commi
             let reply = effects(&executor);
             assert!(matches!(reply.as_slice(), [Effect::RemoveReplicaReply(r)] if r.error == 0));
             run(&executor, fm_remove_idle(build.clone())).await;
-            assert_eq!(effects(&executor), reply);
+            assert_eq!(effects(&executor), removal_echo(&build));
             assert_eq!(state(&executor).runtime, promoted.runtime);
             assert_eq!(state(&executor).usage, promoted.usage);
             assert_eq!(state(&executor).body, promoted.body);
@@ -15417,8 +15418,45 @@ async fn fm_idle_replacement_requires_completed_removal_and_ignores_predecessor_
     finish(&store, &executor).await;
 }
 
+fn removal_echo(request: &RemoveReplica) -> Vec<Effect> {
+    vec![Effect::RemoveReplicaReply(RemoveReplicaReply {
+        unit: request.unit.clone(),
+        replica: request.replica.clone(),
+        error: 0,
+    })]
+}
+
 #[tokio::test]
-async fn fm_remove_idle_retries_failed_and_pending_builds_and_replays_only_semantic_success() {
+async fn fm_remove_unknown_idle_echoes_without_creating_completion_evidence() {
+    let (store, executor, _) = setup(WAIT).await;
+    executor.bind_peer(peer_source()).unwrap();
+    make_ready(&executor, &primary_body()).await;
+    let primary = state(&executor);
+    let request = fm_idle_request(&primary);
+    for change in [
+        |r: &mut RemoveReplica| r.replica.current_role = NativeReplicaRole::Secondary,
+        |r: &mut RemoveReplica| r.replica.node.instance += 1,
+        |r: &mut RemoveReplica| r.unit.current.configuration += 1,
+        |r: &mut RemoveReplica| r.service.instance += 1,
+    ] {
+        let mut changed = request.clone();
+        change(&mut changed);
+        assert!(executor
+            .submit(fm_remove_idle(changed))
+            .unwrap()
+            .wait(WAIT)
+            .await
+            .is_err());
+    }
+    assert!(effects(&executor).is_empty());
+    run(&executor, fm_remove_idle(request.clone())).await;
+    assert_eq!(effects(&executor), removal_echo(&request));
+    assert_eq!(state(&executor), primary);
+    finish(&store, &executor).await;
+}
+
+#[tokio::test]
+async fn fm_remove_idle_retries_failed_and_pending_builds_and_echoes_after_success() {
     for outcome in [None, Some(-993), Some(0)] {
         let (store, executor, _) = setup(WAIT).await;
         executor.bind_peer(peer_source()).unwrap();
@@ -15427,12 +15465,6 @@ async fn fm_remove_idle_retries_failed_and_pending_builds_and_replays_only_seman
         make_ready(&executor, &primary_body()).await;
         let primary = state(&executor);
         let mut request = fm_idle_request(&primary);
-        assert!(executor
-            .submit(fm_remove_idle(request.clone()))
-            .unwrap()
-            .wait(WAIT)
-            .await
-            .is_err());
         assert!(state(&executor).remote_idles.is_empty());
         run(&executor, fm_add_idle(request.clone())).await;
         effects(&executor);
@@ -15597,8 +15629,27 @@ async fn fm_remove_idle_retries_failed_and_pending_builds_and_replays_only_seman
             error: 0,
         })];
         assert_eq!(effects(&executor), reply);
+        let retired = state(&executor);
         run(&executor, fm_remove_idle(request.clone())).await;
-        assert_eq!(effects(&executor), reply);
+        let actions = executor.take_effects();
+        let [echo] = actions.as_slice() else {
+            panic!("a completed retry should only echo the request")
+        };
+        let Effect::RemoveReplicaReply(echoed) = &echo.effect else {
+            panic!("retry repeated application work")
+        };
+        assert_eq!(echoed.replica, request.replica);
+        let idle = retired.remote_idle(&request.replica.node).unwrap();
+        let rap = idle.removal.as_ref().unwrap().rap_operation.unwrap();
+        let original = idle.remove_reply().unwrap();
+        assert!(idle.matches_remove_reply(rap, &original));
+        assert!(idle.matches_remove_reply(echo.operation, echoed));
+        assert!(!idle.matches_remove_reply(rap, echoed));
+        assert!(!idle.matches_remove_reply(echo.operation, &original));
+        let mut changed = echoed.clone();
+        changed.replica.replication_endpoint = "foreign".into();
+        assert!(!idle.matches_remove_reply(echo.operation, &changed));
+        assert_eq!(state(&executor), retired);
         assert_eq!(
             run(
                 &executor,
@@ -16012,12 +16063,8 @@ async fn failed_peer_creation_is_retired_by_original_fm_removal_without_rap_or_r
     make_ready(&executor, &primary_body()).await;
     let primary = state(&executor);
     let request = fm_idle_request(&primary);
-    assert!(executor
-        .submit(fm_remove_idle(request.clone()))
-        .unwrap()
-        .wait(WAIT)
-        .await
-        .is_err());
+    run(&executor, fm_remove_idle(request.clone())).await;
+    assert_eq!(effects(&executor), removal_echo(&request));
     run(&executor, fm_add_idle(request.clone())).await;
     effects(&executor);
     let mut failed = CreateReplicaReply {

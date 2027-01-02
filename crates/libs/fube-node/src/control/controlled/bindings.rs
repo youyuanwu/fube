@@ -331,6 +331,20 @@ impl ControlledNode {
     }
 
     pub(super) fn continuation(&self) -> Result<Option<Box<Configuration>>> {
+        self.continuation_with_idle_check(|_, idle| Self::unresolved_idle(idle))
+    }
+
+    pub(super) fn unresolved_idle(idle: &ra::RemoteIdle) -> bool {
+        match &idle.removal {
+            Some(removal) => removal.result.is_none(),
+            None => idle.fm_request.is_some() && idle.add_reply().is_none(),
+        }
+    }
+
+    pub(super) fn continuation_with_idle_check(
+        &self,
+        blocks: impl Fn(&ra::EntityState, &ra::RemoteIdle) -> bool,
+    ) -> Result<Option<Box<Configuration>>> {
         let snapshot = self.snapshot();
         if snapshot.fenced {
             return Err("fenced replica".into());
@@ -339,12 +353,7 @@ impl ControlledNode {
             return Ok(None);
         };
         if state.phase != ra::Phase::Ready
-            || state.remote_idles.iter().any(|r| {
-                r.removal
-                    .as_ref()
-                    .is_some_and(|removal| removal.result.is_none())
-                    || (r.removal.is_none() && r.fm_request.is_some() && r.add_reply().is_none())
-            })
+            || state.remote_idles.iter().any(|r| blocks(&state, r))
             || state
                 .swap
                 .as_ref()

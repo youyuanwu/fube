@@ -3421,9 +3421,12 @@ fn fm_idle_removal_keeps_pending_until_matching_reply_and_never_resurrects_add()
             }
             ledger.idle_removal_reply(0, stale).unwrap();
         }
-        let mut invalid = reply.clone();
-        invalid.replica.state = NativeReplicaState::Ready;
-        assert!(ledger.idle_removal_reply(0, invalid).is_err());
+        let mut no_pending = ledger.clone();
+        no_pending.catalog.edit_replica(&request.unit.id, &request.replica.node, |r| {
+            r.flags.pending_remove = false;
+        }).unwrap();
+        no_pending.idle_removal_reply(0, reply.clone()).unwrap();
+        assert!(no_pending.idle_removal.as_ref().unwrap().reply.is_none());
         assert_eq!(ledger.idle_removal_status()["state"], "pending");
         assert!(ledger.idle_removal_retry(0, now + Duration::from_secs(10)).is_none());
         assert_eq!(ledger.idle_removal_retry(0, now + Duration::from_secs(11)), Some(request.clone()));
@@ -3453,7 +3456,7 @@ fn fm_idle_removal_keeps_pending_until_matching_reply_and_never_resurrects_add()
 }
 
 #[test]
-fn fm_in_create_removal_requires_exact_echo_and_keeps_completion_separate_from_open() {
+fn fm_accepts_idle_removal_echo_and_keeps_completion_separate_from_open() {
     for lost in [false, true] {
         let mut ledger = Ledger::new(peer_idle_launches());
         for placement in &mut ledger.placements {
@@ -3473,15 +3476,14 @@ fn fm_in_create_removal_requires_exact_echo_and_keeps_completion_separate_from_o
         let reply = RemoveReplicaReply {
             unit: request.unit.clone(), replica: request.replica.clone(), error: 0,
         };
-        for field in 0..3 {
-            let mut invalid = reply.clone();
-            match field {
-                0 => invalid.replica.state = NativeReplicaState::Ready,
-                1 => invalid.replica.replication_endpoint = "unobserved".into(),
-                _ => invalid.replica.last_lsn += 1,
-            }
-            assert!(ledger.idle_removal_reply(0, invalid).is_err());
-        }
+        // FM consumes the pending lifetime, not a particular RAP description.
+        let mut other = ledger.clone();
+        let mut ready = reply.clone();
+        ready.replica.state = NativeReplicaState::Ready;
+        other.idle_removal_reply(0, ready.clone()).unwrap();
+        other.idle_removal_reply(0, reply.clone()).unwrap();
+        assert_eq!(other.idle_removal.as_ref().unwrap().reply.as_ref(), Some(&ready));
+        assert!(!other.placements[1].created);
         ledger.idle_removal_reply(1, reply.clone()).unwrap();
         assert_eq!(ledger.idle_removal_status()["pending_remove"], true);
         assert_eq!(ledger.idle_removal_retry(0, now + Duration::from_secs(11)), Some(removing));
@@ -3542,7 +3544,10 @@ fn failed_fm_add_marks_pending_remove_and_preserves_error_after_exact_cleanup_re
         let mut rap_success = reply.clone();
         rap_success.replica.state = NativeReplicaState::Dropped;
         rap_success.replica.replication_endpoint = "127.0.0.1:23457".into();
-        assert!(ledger.idle_removal_reply(0, rap_success).is_err());
+        let mut duplicate = ledger.clone();
+        duplicate.idle_removal_reply(0, rap_success).unwrap();
+        assert_eq!(duplicate.idle_removal_status()["pending_remove"], false);
+        assert_eq!(duplicate.idle_status()["error"], -993);
         let mut stale = reply.clone();
         stale.replica.instance -= 1;
         ledger.idle_removal_reply(0, stale).unwrap();
@@ -4300,7 +4305,11 @@ async fn fm_add_idle_copies_real_state_and_recovers_lost_reply_without_resurrect
                 assert_eq!(retry, remove_request);
                 cluster.send_idle_removal(&retry).await?;
                 until(&mut cluster, |cluster| cluster.ledger.idle_removal_status()["removed"] == true).await;
-                assert_eq!(cluster.ledger.idle_removal.as_ref().unwrap().reply.as_ref(), Some(&removed));
+                let echoed = cluster.ledger.idle_removal.as_ref().unwrap().reply.as_ref().unwrap();
+                assert_eq!(echoed.error, 0);
+                assert_eq!(echoed.unit, retry.unit);
+                assert_eq!(echoed.replica, retry.replica);
+                assert_ne!(echoed, &removed);
                 assert_eq!(cluster.remove_idle_replica_via_fm().await?["state"], "removed");
                 assert_eq!(cluster.ledger.idle_status()["state"], "cancelled");
                 cluster.ledger.idle_reply(0, dropped)?;
@@ -7208,6 +7217,16 @@ async fn logical_node_retires_failed_repair_idle() {
 }
 
 #[tokio::test]
+async fn logical_node_echoes_frozen_idle_removal_after_fm_loss() {
+    use logical::process::Cut;
+    for loss in [Loss::PrimaryExit, Loss::SecondaryExit] {
+        for cut in [Cut::FrozenInBuild, Cut::FrozenReady] {
+            logical_process_case(loss, &[cut]).await;
+        }
+    }
+}
+
+#[tokio::test]
 async fn logical_node_recovers_failed_repair_idle_retirement() {
     use logical::process::Cut;
     for loss in [Loss::PrimaryExit, Loss::SecondaryExit] {
@@ -7289,6 +7308,32 @@ async fn logical_node_recovers_before_first_repair_idle_removal() {
         for cut in [Cut::BeforeRemovalUnaccepted, Cut::BeforeRemovalReady] {
             logical_process_case(loss, &[cut]).await;
         }
+    }
+}
+
+#[tokio::test]
+async fn logical_node_removes_exited_repair_idle_without_retrying_held_add() {
+    use logical::process::Cut;
+    for loss in [Loss::PrimaryExit, Loss::SecondaryExit] {
+        for cut in [Cut::BeforeRemovalUnsent, Cut::UnsentAddInDrop, Cut::InterruptedUnsentAdd] {
+            logical_process_case(loss, &[cut]).await;
+        }
+    }
+}
+
+#[tokio::test]
+async fn logical_node_reports_unfinished_repair_copy_before_successor_fm_removal() {
+    use logical::process::Cut;
+    for loss in [Loss::PrimaryExit, Loss::SecondaryExit] {
+        logical_process_case(loss, &[Cut::BeforeRemovalCopy]).await;
+    }
+}
+
+#[tokio::test]
+async fn logical_node_successor_retries_pending_remove_after_copy_cancellation() {
+    use logical::process::Cut;
+    for loss in [Loss::PrimaryExit, Loss::SecondaryExit] {
+        logical_process_case(loss, &[Cut::CopyThenInDrop]).await;
     }
 }
 

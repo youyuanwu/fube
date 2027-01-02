@@ -73,36 +73,88 @@ async fn reject(executor: &Executor, command: Command) {
     assert_eq!(state(executor), before);
 }
 
+fn pending_drop(add: &AddReplica) -> RemoveReplica {
+    let mut down = add.clone();
+    down.replica.up = false;
+    down.replica.current_role = NativeReplicaRole::None;
+    down.replica.state = NativeReplicaState::Dropped;
+    down
+}
+
 #[tokio::test]
-async fn local_removal_retry_requires_the_exact_pending_fm_intent() {
+async fn fm_down_descriptor_removes_only_the_exact_opened_repair_idle() {
+    let (store, executor, hooks) = setup(WAIT).await;
+    let add = repair(&executor, &hooks, false).await;
+    let down = pending_drop(&add);
+    reject(&executor, fm_remove_idle(down.clone())).await;
+    let mut completion = open(&executor, &add).await;
+    for change in [
+        |r: &mut Replica| r.id += 1,
+        |r: &mut Replica| r.instance += 1,
+        |r: &mut Replica| r.current_role = NativeReplicaRole::Secondary,
+        |r: &mut Replica| r.up = true,
+    ] {
+        let mut changed = down.clone();
+        change(&mut changed.replica);
+        reject(&executor, fm_remove_idle(changed)).await;
+    }
+    run(&executor, fm_remove_idle(down.clone())).await;
+    let cleanup = effects(&executor);
+    completion.remote.state = NativeReplicaState::Dropped;
+    assert!(matches!(cleanup.as_slice(),
+        [Effect::RemoveIdle { replica, .. }] if **replica == completion.remote));
+    reject(&executor, fm_remove_idle(add)).await;
+    run(&executor, fm_remove_idle(down)).await;
+    assert_eq!(effects(&executor), cleanup);
+    run(
+        &executor,
+        Command::CompleteRemoval(Box::new(completion.clone())),
+    )
+    .await;
+    assert!(matches!(effects(&executor).as_slice(),
+        [Effect::RemoveReplicaReply(r)] if r.replica == completion.remote));
+    finish(&store, &executor).await;
+}
+
+#[tokio::test]
+async fn fm_removal_retry_requires_the_exact_pending_lifetime() {
     let (store, executor, hooks) = setup(WAIT).await;
     let old = repair(&executor, &hooks, true).await;
     let mut completion = open(&executor, &old).await;
-    let retry = || Command::RetryPendingRemoval(Box::new(old.clone()));
-    reject(&executor, retry()).await;
-    run(&executor, fm_remove_idle(old.clone())).await;
+    let retry = || fm_remove_idle(pending_drop(&old));
+    run(&executor, retry()).await;
     let original = effects(&executor);
     assert!(matches!(original.as_slice(), [Effect::RemoveIdle { .. }]));
     let pending = state(&executor);
-    let mut changed = old.clone();
-    changed.replica.state = NativeReplicaState::Ready;
-    reject(&executor, Command::RetryPendingRemoval(Box::new(changed))).await;
+    reject(&executor, fm_remove_idle(old.clone())).await;
     run(&executor, retry()).await;
     assert_eq!(effects(&executor), original);
-    assert_eq!(state(&executor), pending);
+    assert!(
+        state(&executor)
+            .pending_repair_removal()
+            .unwrap()
+            .fm_operation
+            .unwrap()
+            > pending
+                .pending_repair_removal()
+                .unwrap()
+                .fm_operation
+                .unwrap()
+    );
     completion.remote.state = NativeReplicaState::Dropped;
     run(
         &executor,
         Command::CompleteRemoval(Box::new(completion.clone())),
     )
     .await;
-    assert!(matches!(
-        effects(&executor).as_slice(),
-        [Effect::RemoveReplicaReply(_)]
-    ));
-    reject(&executor, retry()).await;
+    let reply = effects(&executor);
+    assert!(
+        matches!(reply.as_slice(), [Effect::RemoveReplicaReply(r)] if r.replica == completion.remote)
+    );
+    run(&executor, retry()).await;
+    assert_eq!(effects(&executor), removal_echo(&pending_drop(&old)));
 
-    // The next failed repair shares the epoch, but neither the old local
+    // The next failed repair shares the epoch, but neither the old FM
     // retry nor a late success can complete its pending removal.
     let next = successor(&old);
     executor
@@ -111,12 +163,12 @@ async fn local_removal_retry_requires_the_exact_pending_fm_intent() {
     run(&executor, fm_add_idle(next.clone())).await;
     effects(&executor);
     let mut current = open(&executor, &next).await;
-    run(&executor, fm_remove_idle(next.clone())).await;
+    run(&executor, fm_remove_idle(pending_drop(&next))).await;
     let pending = effects(&executor);
     assert!(matches!(pending.as_slice(), [Effect::RemoveIdle { .. }]));
     reject(&executor, retry()).await;
     reject(&executor, Command::CompleteRemoval(Box::new(completion))).await;
-    run(&executor, Command::RetryPendingRemoval(Box::new(next))).await;
+    run(&executor, fm_remove_idle(pending_drop(&next))).await;
     assert_eq!(effects(&executor), pending);
     current.remote.state = NativeReplicaState::Dropped;
     run(
@@ -132,18 +184,20 @@ async fn local_removal_retry_requires_the_exact_pending_fm_intent() {
 }
 
 #[tokio::test]
-async fn repeated_rap_errors_preserve_the_original_repair_removal() {
+async fn repeated_rap_errors_require_fresh_fm_retries_for_the_same_repair() {
     let (store, executor, hooks) = setup(WAIT).await;
     let old = repair(&executor, &hooks, false).await;
     let mut completion = open(&executor, &old).await;
     completion.remote.state = NativeReplicaState::Dropped;
-    run(&executor, fm_remove_idle(old.clone())).await;
+    let down = pending_drop(&old);
+    run(&executor, fm_remove_idle(down.clone())).await;
     let original = effects(&executor);
     assert!(matches!(original.as_slice(), [Effect::RemoveIdle { .. }]));
-    let intent = state(&executor)
+    let mut intent = state(&executor)
         .pending_repair_removal()
         .unwrap()
-        .fm_operation;
+        .fm_operation
+        .unwrap();
     for error in [-991, -992] {
         completion.error = error;
         run(
@@ -155,21 +209,19 @@ async fn repeated_rap_errors_preserve_the_original_repair_removal() {
         let failed = state(&executor);
         let removal = failed.pending_repair_removal().unwrap();
         assert_eq!(removal.result, Some(error));
-        assert_eq!(removal.fm_operation, intent);
+        assert_eq!(removal.fm_operation, Some(intent));
         assert_eq!(removal.rap_operation, None);
-        let mut changed = old.clone();
+        let mut changed = down.clone();
         changed.replica.instance += 1;
-        reject(&executor, Command::RetryPendingRemoval(Box::new(changed))).await;
-        run(
-            &executor,
-            Command::RetryPendingRemoval(Box::new(old.clone())),
-        )
-        .await;
+        reject(&executor, fm_remove_idle(changed)).await;
+        run(&executor, fm_remove_idle(down.clone())).await;
         assert_eq!(effects(&executor), original);
-        assert_eq!(
-            state(&executor).pending_repair_removal().unwrap().result,
-            None
-        );
+        let current = state(&executor);
+        let retry = current.pending_repair_removal().unwrap();
+        assert_eq!(retry.result, None);
+        assert_eq!(retry.fm_request.as_deref(), Some(&down));
+        assert!(retry.fm_operation.unwrap() > intent);
+        intent = retry.fm_operation.unwrap();
     }
     completion.error = 0;
     run(&executor, Command::CompleteRemoval(Box::new(completion))).await;
@@ -178,7 +230,7 @@ async fn repeated_rap_errors_preserve_the_original_repair_removal() {
         [Effect::RemoveReplicaReply(_)]
     ));
     assert!(state(&executor).pending_repair_removal().is_none());
-    reject(&executor, Command::RetryPendingRemoval(Box::new(old))).await;
+    reject(&executor, fm_remove_idle(old)).await;
     finish(&store, &executor).await;
 }
 
@@ -207,7 +259,7 @@ async fn retired_repair_idle_is_replaced_only_by_a_fresh_fm_add() {
         );
         reject(&executor, fm_add_idle(next.clone())).await;
         run(&executor, fm_remove_idle(old.clone())).await;
-        assert_eq!(effects(&executor), reply);
+        assert_eq!(effects(&executor), removal_echo(&old));
         let before = state(&executor);
         executor
             .replace_peer_after_fencing(&old.replica.node, next.replica.node.clone())

@@ -727,9 +727,10 @@ Primary for its original pending/failed FM creation or an opened manual/FM-owned
 The original request is frozen and retried on the native 10/60-second cadence.
 After Open, RA publishes InDrop intent before dispatching RAP removal, cancelling an
 in-flight build first and retaining ordinary errors for retry. Terminal success
-emits RemoveReplicaReply with the RAP Dropped descriptor; duplicate FM requests
-replay that reply without another user removal. RA retains a session-only
-incarnation tombstone rather than authorizing replacement.
+emits RemoveReplicaReply with the RAP Dropped descriptor. A duplicate request
+after removal [echoes its incoming descriptor](RustRaPort.md#r26-idempotent-idle-removal)
+without another user removal. RA retains a session-only incarnation tombstone
+as evidence rather than authorizing replacement.
 
 Only the matching original Primary/FT/remote-incarnation success clears FM's
 pending-remove obligation ([fm-processor:201–214][fm-processor]). Diagnostic RAP
@@ -750,8 +751,9 @@ creation bookkeeping was cancelled, not that the destination never opened.
 An already dispatched CreateReplica can Open before or after cancellation;
 the original destination remains owned until explicit cleanup or shutdown.
 If Open wins at the Primary, the existing RAP branch applies instead.
-FM accepts only the exact frozen echo for this branch and reports
-`completion=creation_cancelled`, distinct from `replicator_removed`.
+FM accepts success for the matching pending lifetime. The original-session
+profile labels an InBuild echo `completion=creation_cancelled`; that wire
+shape alone does not establish whether RAP previously removed an Idle.
 
 An original CreateReplicaReply error aborts creation in
 [RA:2898–2910][ra-main], removing its native entry through AbortAddIdleReplica

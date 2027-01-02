@@ -195,7 +195,6 @@ enum Work {
     BuildIdle(PartitionId),
     Built(ra::BuildCompletion),
     RemoveIdle(PartitionId),
-    RetryPendingRemoval(Box<RemoveReplica>),
     Removed(ra::RemovalCompletion),
     PeerIdle(PartitionId, Replica),
     PeerCreate(Arc<CreateReplica>, NodeInstance, GenerationHeader),
@@ -2255,10 +2254,6 @@ impl Node {
             generation.clone(),
         ))
     }
-    pub(crate) fn retry_pending_removal(&mut self, body: &RemoveReplica) -> Result<()> {
-        self.enqueue(Work::RetryPendingRemoval(Box::new(body.clone())))?;
-        Ok(())
-    }
     fn admit_remote_control(
         &self,
         body: &AddInstance,
@@ -2647,7 +2642,6 @@ impl Node {
                 generation: generation.clone(),
             },
             Work::RemoveIdle(unit) => ra::Command::RemoveRemoteIdle(unit.clone()),
-            Work::RetryPendingRemoval(body) => ra::Command::RetryPendingRemoval(body.clone()),
             Work::Removed(event) => ra::Command::CompleteRemoval(Box::new(event.clone())),
             Work::PeerIdle(unit, replica) => ra::Command::CreateRemoteIdle {
                 unit: unit.clone(),
@@ -2784,7 +2778,7 @@ impl Node {
             ),
         }
     }
-    /// A cached removal reply belongs to the retry's ticket, but must still
+    /// A removal echo belongs to the retry's ticket, but must still
     /// trace back to this Idle's successful RAP completion on the same Node.
     pub(crate) fn matches_rap_result(&self, result: &ra::Dispatched) -> bool {
         let Some(rap) = self.completed_rap else {
@@ -2798,7 +2792,7 @@ impl Node {
             && result.operation >= rap
             && snapshot.committed.is_some_and(|state| {
                 state.remote_idle(&reply.replica.node).is_some_and(|idle| {
-                    idle.remove_reply().as_ref() == Some(reply)
+                    idle.matches_remove_reply(result.operation, reply)
                         && idle.removal.as_ref().is_some_and(|m| {
                             m.rap_operation == Some(rap)
                                 && m.fm_operation.is_some_and(|op| op < rap)

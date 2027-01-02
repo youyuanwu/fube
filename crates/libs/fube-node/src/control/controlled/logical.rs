@@ -47,6 +47,8 @@ pub struct LogicalNode {
     active_generation: GenerationNumber,
     recovery_peers: Vec<(BindingId, bool)>,
     replay: Option<replay::Replay>,
+    // A submitted removal may commit after its FM route has been revoked.
+    pending_drop: Option<(ActionId, u64)>,
     interrupted_removal: Option<replay::InterruptedRemoval>,
 }
 
@@ -63,6 +65,7 @@ impl LogicalNode {
                 active_generation: inner.fm_session().generation,
                 recovery_peers: vec![],
                 replay: None,
+                pending_drop: None,
                 interrupted_removal: None,
                 inner,
                 phase: RoutePhase::Active,
@@ -270,7 +273,7 @@ impl LogicalNode {
                 if duplicate || header != link.generation() {
                     return Err("generation update outside logical FM grant".into());
                 }
-                // Do not freeze an incomplete copy or a private transition.
+                // Do not freeze a private transition or unresolved peer traffic.
                 if !self.inventory_ready() {
                     self.retained = Some(Box::new(frame));
                     return Ok(());
@@ -326,7 +329,16 @@ impl LogicalNode {
                         && c.request.unit == s.body.unit
                 });
         }
-        s.pending_repair_removal().is_none() && matches!(self.inner.continuation(), Ok(None))
+        matches!(
+            self.inner.continuation_with_idle_check(|state, idle| {
+                let pending = idle.removal.as_ref().is_some_and(|m| {
+                    m.result != Some(0) && state.pending_repair_removal() == Some(m)
+                });
+                (ControlledNode::unresolved_idle(idle) || pending)
+                    && !self.reportable_repair_idle(state, idle)
+            }),
+            Ok(None)
+        )
     }
 
     /// Check every participant before sending any GenerationUpdate. A local
@@ -382,6 +394,14 @@ impl LogicalNode {
     pub fn drive(&mut self, now: Instant) -> Result<()> {
         self.inner.drive()?;
         self.inner.collect(now)?;
+        if let Some((held, command)) = self.pending_drop {
+            if self.inner.node.execution_quiescent() {
+                self.inner
+                    .core
+                    .retire_removed_add(&self.inner.node, held, command)?;
+                self.pending_drop = None;
+            }
+        }
         if let Err(error) = self.check_route() {
             return self.fence_error(error);
         }

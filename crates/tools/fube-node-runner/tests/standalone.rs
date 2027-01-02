@@ -1196,15 +1196,17 @@ impl FmFixture {
                     assert!(self.repair_cancelled);
                     let build = self.repair_build.as_ref().unwrap();
                     assert_eq!(body.unit, build.unit);
-                    let mut expected = build.replica.clone();
-                    expected.state = NativeReplicaState::Dropped;
-                    expected.replication_endpoint = body.replica.replication_endpoint.clone();
-                    assert!(!expected.replication_endpoint.is_empty());
-                    assert_eq!(body.replica, expected);
                     assert_eq!(body.error, 0);
                     if self.hold_removal {
+                        let mut expected = build.replica.clone();
+                        expected.state = NativeReplicaState::Dropped;
+                        expected.replication_endpoint = body.replica.replication_endpoint.clone();
+                        assert!(!expected.replication_endpoint.is_empty());
+                        assert_eq!(body.replica, expected);
                         self.held_removal = Some(body);
                     } else {
+                        // The Idle is now absent. RA echoes the retry, not RAP's result.
+                        assert_eq!(body.replica, build.replica);
                         self.removals.push(body);
                     }
                 }
@@ -4531,7 +4533,8 @@ async fn cancel_repair_with_lfum(
     )
     .await;
     fm.until(fixture, |fm| fm.removals.len() == 2).await;
-    assert_eq!(fm.removals[1], removed);
+    assert_eq!(fm.removals[1].replica, build.replica);
+    assert_ne!(fm.removals[1], removed);
     assert_eq!(fm.configured.len(), configured);
     assert_eq!(fm.builds.len(), builds);
     assert_eq!(

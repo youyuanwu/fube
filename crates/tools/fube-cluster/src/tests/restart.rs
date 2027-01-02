@@ -1898,18 +1898,16 @@ async fn lost_rebuild_idle(phase: IdleLoss) {
                 late.replica.replication_endpoint
             );
         }
-        if accepted {
-            let mut foreign = removed.clone();
-            foreign.replica.replication_endpoint = "127.0.0.1:1".into();
-            cluster.ledger.idle_removal_reply(0, foreign)?;
-        }
+        let mut foreign = removed.clone();
+        foreign.replica.node.instance += 1;
+        cluster.ledger.idle_removal_reply(0, foreign)?;
         let mut stale = removed.clone();
         stale.replica.instance -= 1;
         cluster.ledger.idle_removal_reply(0, stale)?;
         cluster.ledger.idle_removal_reply(1, removed.clone())?;
-        let mut unopened = removed;
-        unopened.replica = build.replica.clone();
-        cluster.ledger.idle_removal_reply(0, unopened)?;
+        let mut failed = removed.clone();
+        failed.error = -1;
+        cluster.ledger.idle_removal_reply(0, failed)?;
         cluster.ledger.idle_reply(0, late.clone())?;
         assert_eq!(cluster.ledger.repair_status()["built"], accepted);
         assert_eq!(cluster.ledger.repair_status()["pending_remove"], true);
@@ -1925,6 +1923,12 @@ async fn lost_rebuild_idle(phase: IdleLoss) {
         }
         assert_eq!(retry, expected);
         cluster.send_idle_removal(&retry).await?;
+        let incoming =
+            hold_peer_loss_incoming(&mut cluster, 0, "RemoveReplicaReply", budget).await?;
+        let (echoed, _) = decode_remove_replica_reply(&incoming.message).map_err(err)?;
+        assert_eq!(echoed.replica, retry.replica);
+        assert_ne!(echoed, removed);
+        cluster.receive_message(0, incoming).await?;
         let cancelled = cluster.wait_operation("cancel", budget).await?;
         assert_eq!(cancelled["state"], "complete");
         assert_eq!(cluster.ledger.result("build")["state"], "cancelled");
@@ -5167,6 +5171,7 @@ fn scoped_cancellation_owns_the_exact_pending_rebuild() {
     let repair = ledger.repair.as_mut().unwrap();
     repair.profile = Some(repair.old_profile.clone());
     repair.host_requested = true;
+    ledger.catalog.propose_replica(&repair.build.body).unwrap();
     ledger.placements[0].loss_reported = false;
     let cancel = Command {
         op: "cancel".into(),
