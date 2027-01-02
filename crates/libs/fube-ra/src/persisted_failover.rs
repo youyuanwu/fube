@@ -75,7 +75,7 @@ fn identity(r: &Replica) -> Replica {
     result
 }
 
-fn next_epoch(old: Epoch) -> Result<Epoch> {
+pub(super) fn next_epoch(old: Epoch) -> Result<Epoch> {
     let configuration = old
         .configuration
         .checked_add(0x1_0000_0001)

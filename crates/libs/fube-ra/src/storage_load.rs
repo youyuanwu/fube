@@ -32,6 +32,7 @@ const MEMBERSHIP_FORMAT: u32 = 5;
 const UNCONFIRMED_PEER_FORMAT: u32 = 6;
 const QUORUM_FORMAT: u32 = 7;
 const QUORUM_ADMISSION_FORMAT: u32 = 8;
+const QUORUM_SURVIVORS_FORMAT: u32 = 9;
 
 #[derive(Serialize, Deserialize)]
 struct MembershipRecord<T, M = Membership> {
@@ -61,7 +62,11 @@ fn encode_quorum(
 ) -> Result<Vec<u8>> {
     membership.validate(body, phase)?;
     let mut base = stored(body, phase, None, false);
-    base.format = QUORUM_FORMAT;
+    base.format = if membership.remotes.0.len() == 1 {
+        QUORUM_SURVIVORS_FORMAT
+    } else {
+        QUORUM_FORMAT
+    };
     to_vec(&MembershipRecord {
         base: Inline(base),
         membership,
@@ -201,7 +206,10 @@ pub(in crate::entity) fn encode_live_members(state: &EntityState) -> Result<Vec<
                 .cloned()
                 .collect(),
         );
-        let history = local_history(state)?;
+        let history = match state.primary_deactivation {
+            Some((epoch, catchup_lsn)) => ReplicaDeactivationInfo { epoch, catchup_lsn },
+            None => local_history(state)?,
+        };
         if state.persisted_membership().is_some() && body.unit.previous == Epoch::default() {
             return encode_quorum(body, phase, &QuorumMembership { remotes, history });
         }
@@ -407,15 +415,19 @@ fn fixup(
             membership = Some(Box::new(decoded.membership));
             (decoded.base.0, None, canonical)
         }
-        QUORUM_FORMAT => {
+        QUORUM_FORMAT | QUORUM_SURVIVORS_FORMAT => {
             let decoded: MembershipRecord<AddInstance, QuorumMembership> =
                 from_slice_with_budget(&record.value, &mut charge).map_err(invalid)?;
+            let expected = if header.format == QUORUM_FORMAT { 2 } else { 1 };
+            if decoded.membership.remotes.0.len() != expected {
+                return Err(Failure::Admission("wrong persisted quorum member count"));
+            }
             let canonical = to_vec(&decoded);
             quorum = Some(Box::new(decoded.membership));
             (decoded.base.0, None, canonical)
         }
         QUORUM_ADMISSION_FORMAT => {
-            return Err(Failure::Unsupported("interrupted persisted 3/2 admission"));
+            return Err(Failure::Unsupported("interrupted persisted 3/2 transition"));
         }
         _ => return Err(Failure::Unsupported("unsupported stored FT format")),
     };
@@ -546,7 +558,7 @@ fn fixup(
             )
         );
     let (target, minimum) = match saved.format {
-        QUORUM_FORMAT => (3, 2),
+        QUORUM_FORMAT | QUORUM_SURVIVORS_FORMAT => (3, 2),
         ENTITY_FORMAT if quorum_drop => (3, 2),
         ENTITY_FORMAT => (1, 1),
         _ => (2, 1),

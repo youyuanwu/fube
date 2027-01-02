@@ -81,8 +81,14 @@ impl EntityState {
                 return false;
             }
             if self.body.unit.target == 3 {
-                return c.replicas.0.len() == 3
-                    && c.replicas.0.iter().all(|r| r.current_role.is_active());
+                return matches!(c.replicas.0.len(), 2 | 3)
+                    && c.replicas.0.iter().all(|r| {
+                        r.current_role.is_active()
+                            || (c.unit.previous != Epoch::default()
+                                && r.previous_role == NativeReplicaRole::Primary
+                                && r.current_role == NativeReplicaRole::None
+                                && !r.up)
+                    });
             }
             c.replicas.0.len() == 2
                 && c.replicas.0.iter().all(|r| {

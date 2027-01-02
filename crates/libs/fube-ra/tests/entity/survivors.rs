@@ -77,7 +77,7 @@ async fn query_pair(candidate: &Executor, peer: &Executor, actions: &[Effect]) -
     query_pair_at(candidate, peer, actions, 8, 8).await
 }
 
-async fn query_pair_at(
+pub(super) async fn query_pair_at(
     candidate: &Executor,
     peer: &Executor,
     actions: &[Effect],
@@ -114,7 +114,7 @@ async fn query_pair_at(
     *body
 }
 
-fn progress(reply: GetLsnReply) -> Command {
+pub(super) fn progress(reply: GetLsnReply) -> Command {
     Command::GetLsnReply {
         source: reply.replica.replica.node.clone(),
         generation: generation_header(7),
@@ -430,7 +430,7 @@ async fn changed_state_restarts_every_ready_survivor_only_after_commit() {
     finish(&store, &executor).await;
 }
 
-async fn complete_pair(
+pub(super) async fn complete_pair(
     candidate: &Executor,
     peer: &Executor,
     catchup: ConfigurationCompletion,
@@ -476,6 +476,7 @@ async fn complete_pair(
             _ => None,
         })
         .unwrap();
+    let delayed = reply.clone();
     run(candidate, deactivate_ack(reply)).await;
     if !changed {
         let [Effect::PeerActivate { body, .. }]: [Effect; 1] =
@@ -483,6 +484,22 @@ async fn complete_pair(
         else {
             panic!("unchanged state must activate the surviving Secondary")
         };
+        if body.configuration.service.persisted {
+            // A closed/identity-only response cannot confirm an active voter.
+            assert_eq!(
+                run(
+                    candidate,
+                    Command::ActivateReply {
+                        source: target.clone(),
+                        generation: generation_header(7),
+                        body: Box::new(delayed),
+                    }
+                )
+                .await,
+                Disposition::IgnoredStale
+            );
+            assert!(effects(candidate).is_empty());
+        }
         run(
             peer,
             Command::Activate {

@@ -113,7 +113,7 @@ fn intent(primary: &Executor, first: &AddReplica, second: &AddReplica) -> Config
     config
 }
 
-async fn reload((mut store, executor, _): Member, node: NodeInstance) {
+async fn reload((mut store, executor, _): Member, node: NodeInstance, count: usize) {
     executor.close(WAIT).await.unwrap();
     let mut model = StandbyDiscovery::load(
         &NodeInstance {
@@ -130,7 +130,8 @@ async fn reload((mut store, executor, _): Member, node: NodeInstance) {
     assert!(storage_load::start(&mut model, false).is_empty());
     let report = model.take_report(0).unwrap().unwrap();
     let info = &report.replicas.0[0];
-    assert_eq!(info.replicas.0.len(), 3);
+    assert_eq!(info.replicas.0.len(), count);
+    assert_eq!((info.unit.target, info.unit.minimum), (3, 2));
     assert_eq!(info.replicas.0[0].description.node.id, node.id);
     assert_eq!(
         info.replicas.0[0].description.state,
@@ -144,8 +145,7 @@ async fn reload((mut store, executor, _): Member, node: NodeInstance) {
     store.close().await.unwrap();
 }
 
-#[tokio::test]
-async fn both_copies_and_both_activation_commits_precede_end_and_stable_reload() {
+async fn admitted_quorum() -> [Member; 3] {
     let a = primary().await;
     let b = owner(1).await;
     let c = owner(2).await;
@@ -249,8 +249,114 @@ async fn both_copies_and_both_activation_commits_precede_end_and_stable_reload()
         stable.persisted_membership(),
         state(&c.1).persisted_membership()
     );
-    for (member, node) in [a, b, c].into_iter().zip(nodes()) {
-        reload(member, node).await;
+    [a, b, c]
+}
+
+#[tokio::test]
+async fn both_copies_and_both_activation_commits_precede_end_and_stable_reload() {
+    for (member, node) in admitted_quorum().await.into_iter().zip(nodes()) {
+        reload(member, node, 3).await;
+    }
+}
+
+#[tokio::test]
+async fn redirected_persisted_loss_needs_two_fresh_votes_and_keeps_minimum_on_reload() {
+    use survivors::{complete_pair, progress, query_pair_at};
+    let [a, b, c] = admitted_quorum().await;
+    let candidate = &nodes()[1];
+    let fm = b.1.fm_session();
+    assert!(b
+        .1
+        .bind_persisted_quorum_loss(&state(&a.1), candidate, &fm)
+        .is_err());
+    run(
+        &a.1,
+        Command::CloseLocal {
+            unit: state(&a.1).body.unit.id.clone(),
+            mode: CloseMode::Close,
+        },
+    )
+    .await;
+    let [Effect::Close { body, .. }] = &effects(&a.1)[..] else {
+        panic!("expected Primary close");
+    };
+    run(
+        &a.1,
+        Command::CompleteClose(Box::new(CloseCompletion {
+            unit: body.unit.clone(),
+            replica: body.replica.clone(),
+            error: 0,
+        })),
+    )
+    .await;
+    effects(&a.1);
+    let old = state(&a.1);
+    assert!(old.down_standby());
+    finish(&a.0, &a.1).await;
+    let mut wrong = (*old).clone();
+    wrong.primary_deactivation.as_mut().unwrap().1 += 1;
+    assert!(b
+        .1
+        .bind_persisted_quorum_loss(&wrong, candidate, &fm)
+        .is_err());
+    let first =
+        b.1.bind_persisted_quorum_loss(&old, candidate, &fm)
+            .unwrap();
+    assert_eq!(
+        first,
+        c.1.bind_persisted_quorum_loss(&old, candidate, &fm)
+            .unwrap()
+    );
+    let mut invalid = first.configuration.clone();
+    invalid.replicas.0[0].state = NativeReplicaState::Dropped;
+    assert_eq!(
+        run(&b.1, reconfigure(invalid)).await,
+        Disposition::IgnoredStale
+    );
+    run(&b.1, reconfigure(first.configuration.clone())).await;
+    let sample = query_pair_at(&b.1, &c.1, &effects(&b.1), 7, 8).await;
+    let mut wrong = sample.clone();
+    wrong.deactivation.catchup_lsn += 1;
+    assert_eq!(run(&b.1, progress(wrong)).await, Disposition::IgnoredStale);
+    assert_eq!(state(&b.1).swap.as_ref().unwrap().stage, SwapStage::GetLsn);
+    run(&b.1, progress(sample.clone())).await;
+    let change = effects(&b.1);
+    let [Effect::ChangeConfiguration(change)] = &change[..] else {
+        panic!("expected redirect to C");
+    };
+    assert_eq!(change.replicas.0[2].last_lsn, 8);
+    let mut next = first.configuration;
+    next.unit.current.configuration += 0x1_0000_0001;
+    next.replicas.0[0].first_lsn = 0;
+    next.replicas.0[1].current_role = NativeReplicaRole::Secondary;
+    next.replicas.0[2].current_role = NativeReplicaRole::Primary;
+    next.replicas.0[2].first_lsn = 1;
+    next.replicas.0[2].last_lsn = 9;
+    assert_eq!(
+        run(&c.1, reconfigure(next.clone())).await,
+        Disposition::IgnoredStale
+    );
+    next.replicas.0[2].last_lsn = 8;
+    run(&c.1, reconfigure(next.clone())).await;
+    let fresh = query_pair_at(&c.1, &b.1, &effects(&c.1), 8, 7).await;
+    assert_eq!(run(&c.1, progress(sample)).await, Disposition::IgnoredStale);
+    assert_eq!(state(&c.1).swap.as_ref().unwrap().stage, SwapStage::GetLsn);
+    run(&c.1, progress(fresh)).await;
+    let mut catchup = configured(&effects(&c.1));
+    catchup.local.service_endpoint = "promoted-c".into();
+    complete_pair(&c.1, &b.1, catchup, false).await;
+    let done = effects(&c.1);
+    assert!(matches!(&done[..], [Effect::DoReconfigurationReply(reply)]
+        if reply.replicas.0.len() == 2 && reply.unit.previous == Epoch::default()
+        && reply.replicas.0.iter().all(|r| (r.first_lsn, r.last_lsn) == (-1, -1))));
+    run(&c.1, reconfigure(next.clone())).await;
+    assert_eq!(effects(&c.1), done);
+    for (member, node) in [b, c].into_iter().zip(nodes().into_iter().skip(1)) {
+        assert_eq!(
+            state(&member.1).primary_deactivation,
+            Some((next.unit.current, 8))
+        );
+        reload(member, node, 2).await;
     }
 }
 

@@ -8,7 +8,7 @@ mod process;
 #[path = "rejoin.rs"]
 pub(super) mod rejoin;
 
-fn kill_host(node: &Node) {
+pub(super) fn kill_host(node: &Node) {
     let pid = node.activation().process_status().unwrap().pid;
     assert!(std::process::Command::new("kill")
         .args(["-KILL", &pid.to_string()])

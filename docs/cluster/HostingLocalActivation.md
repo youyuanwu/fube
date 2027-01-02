@@ -370,8 +370,14 @@ uses three application processes, real IPC and data transport, SQLite RA
 stores and independent KTL logs. After both Secondaries apply a TStore
 write, it closes C without changing membership and pauses B. The next
 write remains pending until B resumes, then A and B report the same
-committed version. This tests the original Primary's write quorum, not
-Primary loss, Node restart or recovery of interrupted admission.
+committed version.
+
+For [first Primary loss](RustRaPort.md#r28-persisted-three-replica-recovery),
+observe A's app-host exit and committed Down StandBy, drain and retire A
+and close its executor. Call `Node::bind_persisted_quorum_loss` on B and
+C with the same retired Node and candidate. Compare both returned intents
+before explicit FM dispatch. A's original Node is needed as evidence;
+this is not independent Node process loss or interrupted-admission recovery.
 
 ### Persisted Secondary Node loss
 

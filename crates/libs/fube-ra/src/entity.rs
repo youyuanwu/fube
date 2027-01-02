@@ -73,6 +73,8 @@ mod peer;
 mod persisted_failover;
 #[path = "persisted_primary.rs"]
 mod persisted_primary;
+#[path = "persisted_quorum.rs"]
+mod persisted_quorum;
 #[path = "reconfiguration.rs"]
 mod reconfiguration;
 #[path = "swap.rs"]
@@ -1235,6 +1237,7 @@ struct View {
     peers: Vec<NodeInstance>,
     recovery_peer: Option<replica_upload::PairBinding>,
     persisted_failover: Option<persisted_failover::Loss>,
+    quorum_loss: Option<persisted_quorum::Loss>,
     persisted_return: Option<persisted_failover::Return>,
     former_primary: bool,
     interrupted_rejoin: Option<Box<Replica>>,
@@ -2532,6 +2535,13 @@ fn transition(
         return Ok(Transition::ignored(Disposition::IgnoredStale));
     }
     if let Some(current) = state.filter(|s| s.body.service.persisted) {
+        if config.persisted_quorum {
+            if let Some(result) =
+                persisted_quorum::transition(work, current, admission, config, view)
+            {
+                return result;
+            }
+        }
         if let Some(result) = persisted_failover::transition(work, current, admission, view) {
             return result;
         }

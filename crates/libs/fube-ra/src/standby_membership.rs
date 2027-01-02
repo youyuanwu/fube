@@ -30,13 +30,11 @@ pub(super) fn quorum_profile(body: &AddInstance) -> bool {
 
 impl QuorumMembership {
     pub(super) fn validate(&self, body: &AddInstance, phase: Phase) -> Result<()> {
-        let invalid = Failure::Admission("invalid stable persisted 3/2 membership");
-        let [first, second] = self.remotes.0.as_slice() else {
-            return Err(invalid);
-        };
         let local = &body.replica;
-        let members = [local, first, second];
+        let members = std::iter::once(local).chain(&self.remotes.0);
         if !quorum_profile(body)
+            || !matches!(self.remotes.0.len(), 1 | 2)
+            || (self.remotes.0.len() == 1 && self.history.epoch != body.unit.current)
             || !rebuild::valid_history(&self.history, body.unit.current)
             || self.history.epoch.primary() != body.unit.current.primary()
             || !matches!(
@@ -46,20 +44,27 @@ impl QuorumMembership {
                     | (Phase::Opening, StandBy, true)
             )
             || self.remotes.0.iter().any(|r| !r.up || r.state != Ready)
-            || members.iter().filter(|r| r.current_role == Primary).count() != 1
-            || members.iter().enumerate().any(|(i, r)| {
+            || members
+                .clone()
+                .filter(|r| r.current_role == Primary)
+                .count()
+                != 1
+            || members.clone().enumerate().any(|(i, r)| {
                 r.node.instance == 0
                     || r.id < 0
                     || r.instance < 0
                     || r.previous_role != NativeReplicaRole::None
                     || !matches!(r.current_role, Primary | Secondary)
                     || (r.current_role != Primary && !r.service_endpoint.is_empty())
-                    || members[..i]
-                        .iter()
+                    || members
+                        .clone()
+                        .take(i)
                         .any(|other| other.node.id == r.node.id || other.id == r.id)
             })
         {
-            return Err(invalid);
+            return Err(Failure::Admission(
+                "invalid stable persisted 3/2 membership",
+            ));
         }
         Ok(())
     }

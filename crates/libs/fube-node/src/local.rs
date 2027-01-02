@@ -1091,6 +1091,54 @@ impl Node {
     pub fn bind_peers(&self, sources: Vec<NodeInstance>) -> Result<()> {
         Ok(self.ra.bind_peers(sources)?)
     }
+
+    /// Pin a common first election after the original local Primary has
+    /// drained. The caller still owns FM retirement and explicit dispatch.
+    pub fn bind_persisted_quorum_loss(
+        &self,
+        retired: &Node,
+        candidate: &NodeInstance,
+    ) -> Result<DoReconfiguration> {
+        if self.activation.profile() != h::local::Profile::PersistedStatefulQuorum
+            || retired.activation.profile() != self.activation.profile()
+            || !self.live.load(Ordering::SeqCst)
+            || self.failure_fenced
+            || !self.execution_quiescent()
+            || !retired.quiescent()
+            || !retired.ra.closed_cleanly()
+            || retired.fm_session() != self.fm_session()
+        {
+            return Err(Error::Unsupported);
+        }
+        retired.activation.check_persisted_retirement()?;
+        let selected = self.selected.as_ref().ok_or(Error::Unsupported)?;
+        let snapshot = retired.snapshot(selected.unit.id.guid.0);
+        if snapshot.fenced {
+            return Err(Error::Busy);
+        }
+        let old = snapshot.committed.ok_or(Error::Unsupported)?;
+        Ok(self
+            .ra
+            .bind_persisted_quorum_loss(&old, candidate, &self.fm_session())?)
+    }
+
+    fn admit_quorum_peer(
+        &self,
+        unit: &FailoverUnit,
+        source: &NodeInstance,
+        generation: &GenerationHeader,
+    ) -> Result<()> {
+        if !self.live.load(Ordering::SeqCst)
+            || self.failure_fenced
+            || generation.for_fm_replica
+            || generation.number != self.generation_state().receive
+            || !self.ra.quorum_survivor(unit.id.guid.0, source)
+        {
+            return Err(Error::Unsupported);
+        }
+        Ok(())
+    }
+
     pub fn replace_peer_after_fencing(
         &self,
         previous: &NodeInstance,
@@ -1888,7 +1936,9 @@ impl Node {
         source: &NodeInstance,
         generation: &GenerationHeader,
     ) -> Result<u64> {
-        if self.persisted_pair() {
+        if self.activation.profile() == h::local::Profile::PersistedStatefulQuorum {
+            self.admit_quorum_peer(&body.unit, source, generation)?;
+        } else if self.persisted_pair() {
             if !self.live.load(Ordering::SeqCst)
                 || generation.for_fm_replica
                 || generation.number != self.generation_state().receive
@@ -1926,7 +1976,9 @@ impl Node {
         source: &NodeInstance,
         generation: &GenerationHeader,
     ) -> Result<u64> {
-        if self.activation.profile().persisted_replicated() {
+        if self.activation.profile() == h::local::Profile::PersistedStatefulQuorum {
+            self.admit_quorum_peer(&body.replica.unit, source, generation)?;
+        } else if self.persisted_pair() {
             let snapshot = self.snapshot(body.replica.unit.id.guid.0);
             if !self.live.load(Ordering::SeqCst)
                 || generation.for_fm_replica
@@ -1986,6 +2038,7 @@ impl Node {
                     !s.accepts_persisted_promotion(&body)
                         && !self.ra.accepts_pair_recovery(&body)
                         && !self.ra.accepts_persisted_failover(&body)
+                        && !self.ra.accepts_quorum_failover(&body)
                 })
                 || to_vec(&body).map_err(|_| Error::Protocol)?.len() > ADD_BODY
             {
@@ -2060,6 +2113,16 @@ impl Node {
             {
                 return Err(Error::Unsupported);
             }
+        } else if self.activation.profile() == h::local::Profile::PersistedStatefulQuorum
+            && body
+                .configuration
+                .replicas
+                .0
+                .iter()
+                .any(|r| r.previous_role == NativeReplicaRole::Primary && !r.up)
+        {
+            self.admit_configuration(&body.configuration)?;
+            self.admit_quorum_peer(&body.configuration.unit, source, generation)?;
         } else if self.activation.profile().persisted_replicated() {
             self.admit_configuration(&body.configuration)?;
             let snapshot = self.ra.snapshot(body.configuration.unit.id.guid.0);
@@ -2092,7 +2155,13 @@ impl Node {
         source: &NodeInstance,
         generation: &GenerationHeader,
     ) -> Result<u64> {
-        if self.activation.is_persisted_successor() {
+        if self.activation.profile() == h::local::Profile::PersistedStatefulQuorum {
+            self.admit_configuration(&body.configuration)?;
+            self.admit_quorum_peer(&body.configuration.unit, source, generation)?;
+            if body.force {
+                return Err(Error::Unsupported);
+            }
+        } else if self.activation.is_persisted_successor() {
             let state =
                 self.recovery_peer_state(&body.configuration.unit.id, source, generation)?;
             // A delayed Phase 3 message can arrive after Activate. Let the
@@ -2157,7 +2226,9 @@ impl Node {
         source: &NodeInstance,
         generation: &GenerationHeader,
     ) -> Result<u64> {
-        if self.activation.is_persisted_successor() {
+        if self.activation.profile() == h::local::Profile::PersistedStatefulQuorum {
+            self.admit_quorum_peer(&body.unit, source, generation)?;
+        } else if self.activation.is_persisted_successor() {
             let state = self.recovery_peer_state(&body.unit.id, source, generation)?;
             if !state.owns_pair_progress(&generation.number) {
                 return Err(Error::Unsupported);
@@ -2898,6 +2969,9 @@ impl Node {
                         Work::Reopen(_) | Work::StandbyStatus(_) => true,
                         Work::Configured(..) | Work::Reconfigure(..) => {
                             self.activation.profile().persisted()
+                        }
+                        Work::ReplicaStatus(_) => {
+                            self.activation.profile() == h::local::Profile::PersistedStatefulQuorum
                         }
                         Work::GetLsn(..)
                         | Work::GetLsnReply(..)
