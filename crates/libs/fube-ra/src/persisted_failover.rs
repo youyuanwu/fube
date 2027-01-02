@@ -144,19 +144,25 @@ impl Executor {
         let state = owner(&view, old.unit.id.guid.0)?;
         let other = state.primary_loss_peer()?;
         let local = &state.body.replica;
+        let rejoining_idle = interrupted_secondary(&state.body);
+        let mut expected_unit = old.unit.clone();
         let pair_matches = match &view.recovery_peer {
             Some(binding) => {
-                // A committed local Activate can precede the Primary's receipt
-                // of ActivateReply. Only the reported state may differ.
+                // LFUM omits live progress. Before Activate, only the destination
+                // carries the temporary P/P and S/I roles at PC == CC.
+                let mut primary = without_progress(old.replica.clone());
                 let mut reported = local.clone();
-                if peer.remote.state == InBuild {
+                if rejoining_idle {
+                    expected_unit.previous = expected_unit.current;
+                    primary.previous_role = Primary;
+                    reported.previous_role = NativeReplicaRole::None;
+                    reported.current_role = Secondary;
+                } else if peer.remote.state == InBuild {
                     reported.state = InBuild;
                 }
-                // The rejoining Secondary learned the Primary from LFUM,
-                // which carries endpoints and identity but no live progress.
                 view.stats.effects == 0
-                    && binding.matches_rejoin_activation(state, &fm.generation, peer.remote.state)
-                    && other.remote == without_progress(old.replica.clone())
+                    && binding.matches_rejoining_survivor(state, &fm.generation, old, peer)
+                    && other.remote == primary
                     && peer.remote == reported
             }
             None => {
@@ -169,8 +175,8 @@ impl Executor {
             || view.persisted_failover.is_some()
             || !ready_persisted_pair(old)
             || old.replica.current_role != Primary
-            || !ready_persisted_secondary(&state.body)
-            || state.body.unit != old.unit
+            || !(ready_persisted_secondary(&state.body) || rejoining_idle)
+            || state.body.unit != expected_unit
             || state.body.service != old.service
             || other.history != peer.history
             || !pair_matches

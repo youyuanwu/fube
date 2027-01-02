@@ -26,13 +26,13 @@ impl Membership {
             && recovery_round(unit.previous, unit.current) == 1
             && local.previous_role == Secondary
             && local.current_role == Primary
-            && matches!(local.state, Ready | StandBy)
+            && matches!(local.state, InBuild | Ready | StandBy)
             && remote.previous_role == Primary
             && remote.current_role == NativeReplicaRole::None
             && !remote.up
             && remote.state == Ready
             && self.intermediate == Epoch::default()
-            && (self.history.epoch == unit.current
+            && ((local.state != InBuild && self.history.epoch == unit.current)
                 || !unit.previous.older_than(self.history.epoch));
         // Outside a reconfiguration the returning voter opens S/I with
         // PC == CC. The surviving Primary still has no PC.
@@ -151,6 +151,7 @@ impl Membership {
         if !roles
             || (!recovery
                 && !reopening
+                && !failing_over
                 && !refreshing
                 && (!matches!(local.state, StandBy | Ready) || remote.state != Ready))
             || unit.target != 2

@@ -332,7 +332,15 @@ pub(super) async fn rejoin_destination(
                         .unwrap();
                     publish(root, "held", held.as_bytes().to_vec());
                 }
-                drive_until(node, |_| root.join("reactivate").exists()).await;
+                drive_until(node, |_| {
+                    root.join("reactivate").exists() || root.join("undelivered-activate").exists()
+                })
+                .await;
+                if root.join("undelivered-activate").exists() {
+                    assert!(node.interrupted_secondary_report().is_ok());
+                    assert!(node.persisted_node_report().is_err());
+                    return;
+                }
                 return activate_replacement(node, root, primary, header).await;
             }
         }
@@ -550,6 +558,7 @@ pub(super) async fn rejoin_source(
                         track_activation(watch, source, &header, &body);
                     }
                     if cut == Stop::Copy {
+                        publish(root, "undelivered-activate", to_vec(&body).unwrap());
                         break 'drive;
                     }
                     publish(root, "reactivate", to_vec(&body).unwrap());

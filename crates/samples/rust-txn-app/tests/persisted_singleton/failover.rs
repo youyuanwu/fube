@@ -119,7 +119,9 @@ async fn original_primary(root: PathBuf) {
     drive_until(&mut node, |_| root.join("secondary-lfum").exists()).await;
     let mut down = super::binding();
     down.fm.generation.generation += 2;
-    let cut = if root.join("hold-activation").exists() {
+    let cut = if root.join("withhold-activate").exists() {
+        Stop::Copy
+    } else if root.join("hold-activation").exists() {
         Stop::Secondary
     } else if root.join("withhold-activate-reply").exists() {
         Stop::Activated
@@ -129,7 +131,7 @@ async fn original_primary(root: PathBuf) {
     let (_, withheld) = interrupted::rejoin_source(&mut node, &root, &mut down, cut, None).await;
     let state = node.snapshot(id).committed.unwrap();
     let peer = &state.persisted_membership().unwrap().replicas.0[1];
-    if matches!(cut, Stop::Secondary | Stop::Activated) {
+    if matches!(cut, Stop::Copy | Stop::Secondary | Stop::Activated) {
         assert_eq!(
             state.pair_recovery_stage(),
             Some(ra::PairRecoveryStage::Activate)
@@ -192,11 +194,12 @@ fn loss_intent(state: &ra::EntityState) -> DoReconfiguration {
         r.last_lsn = -1;
         r.service_endpoint.clear();
         r.replication_endpoint.clear();
-        r.previous_role = r.current_role;
         if r.current_role == NativeReplicaRole::Primary {
+            r.previous_role = NativeReplicaRole::Primary;
             r.current_role = NativeReplicaRole::None;
             r.up = false;
         } else {
+            r.previous_role = NativeReplicaRole::Secondary;
             r.current_role = NativeReplicaRole::Primary;
         }
     }
@@ -279,6 +282,7 @@ async fn failover(
 ) -> String {
     let fm = node.fm_session().source;
     let id = intent.configuration.unit.id.guid.0;
+    let initial_state = node.snapshot(id).committed.unwrap().body.replica.state;
     for change in [
         |c: &mut Configuration| c.replicas.0[1].state = NativeReplicaState::Dropped,
         |c: &mut Configuration| c.replicas.0[1].up = true,
@@ -300,17 +304,19 @@ async fn failover(
             for effect in drive(node) {
                 match effect {
                     ra::Effect::QueryReplicaStatus { body, .. } => {
-                        assert_eq!(body.replica.state, NativeReplicaState::Ready);
+                        assert_eq!(body.replica.state, initial_state);
                         steps.push("status");
                     }
-                    ra::Effect::UpdateConfiguration { flags, .. }
+                    ra::Effect::UpdateConfiguration { flags, local, .. }
                         if flags == NativeProxyFlags::CATCH_UP =>
                     {
+                        assert_eq!(local.state, initial_state);
                         steps.push("catchup")
                     }
-                    ra::Effect::UpdateConfiguration { flags, .. }
+                    ra::Effect::UpdateConfiguration { flags, local, .. }
                         if flags == NativeProxyFlags::END_RECONFIGURATION =>
                     {
+                        assert_eq!(local.state, NativeReplicaState::Ready);
                         steps.push("end")
                     }
                     ra::Effect::DoReconfigurationReply(reply) => break 'wait reply,
@@ -375,6 +381,11 @@ async fn late_activation_after_primary_fencing_waits_for_fm_intent() {
     run_failover(Loss::ActivationBeforeIntent).await;
 }
 
+#[tokio::test]
+async fn copied_secondary_survives_primary_loss_before_activate_delivery() {
+    run_failover(Loss::BeforeActivate).await;
+}
+
 #[derive(PartialEq)]
 enum Loss {
     Stable,
@@ -383,12 +394,14 @@ enum Loss {
     WithheldActivateReply,
     PendingActivation,
     ActivationBeforeIntent,
+    BeforeActivate,
 }
 
 async fn run_failover(loss: Loss) {
     let divergent = loss == Loss::Divergent;
     let callback_pending = matches!(loss, Loss::PendingActivation | Loss::ActivationBeforeIntent);
-    let in_build = loss == Loss::WithheldActivateReply || callback_pending;
+    let in_build =
+        matches!(loss, Loss::WithheldActivateReply | Loss::BeforeActivate) || callback_pending;
     let first = Fixture::new(2);
     let second = Fixture::new(2);
     let root = &first.0;
@@ -447,7 +460,9 @@ async fn run_failover(loss: Loss) {
             number: binding.fm.generation.clone(),
             for_fm_replica: false,
         };
-        if loss == Loss::WithheldActivateReply {
+        if loss == Loss::BeforeActivate {
+            publish(root, "withhold-activate", vec![]);
+        } else if loss == Loss::WithheldActivateReply {
             publish(root, "withhold-activate-reply", vec![]);
         } else if callback_pending {
             publish(root, "hold-activation", vec![]);
@@ -469,7 +484,14 @@ async fn run_failover(loss: Loss) {
         survivor_store = Arc::new(store);
     }
     let mut intent = loss_intent(&survivor.snapshot(id).committed.unwrap());
-    if in_build {
+    if loss == Loss::BeforeActivate {
+        let state = survivor.snapshot(id).committed.unwrap();
+        assert!(ra::interrupted_secondary(&state.body));
+        assert_eq!(
+            intent.configuration.replicas.0[0].state,
+            NativeReplicaState::InBuild
+        );
+    } else if in_build {
         assert_eq!(
             intent.configuration.replicas.0[0].state,
             NativeReplicaState::Ready
@@ -516,6 +538,12 @@ async fn run_failover(loss: Loss) {
             .reconfigure_from_fm(guessed, &binding.fm.source, &header)
             .is_err());
     }
+    if loss == Loss::BeforeActivate {
+        let delayed = from_slice(&interrupted::read(root, "undelivered-activate").await).unwrap();
+        assert!(survivor
+            .activate_replica_from_peer(delayed, &binding.local, &header)
+            .is_err());
+    }
     if callback_pending {
         supersede_activation(
             &mut survivor,
@@ -527,6 +555,13 @@ async fn run_failover(loss: Loss) {
         .await;
     }
     let address = failover(&mut survivor, &intent, &header).await;
+    if loss == Loss::BeforeActivate {
+        assert!(!survivor
+            .activation()
+            .logs()
+            .iter()
+            .any(|line| line.contains(" role=ActiveSecondary ")));
+    }
     let shared = survivor
         .snapshot(id)
         .committed

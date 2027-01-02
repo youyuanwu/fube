@@ -123,6 +123,9 @@ impl EntityState {
     }
 
     pub(in crate::entity) fn primary_loss_peer(&self) -> Result<PersistedPeer> {
+        if interrupted_secondary(&self.body) {
+            return self.interrupted_secondary_peer();
+        }
         self.checked_pair_peer(true)
     }
 

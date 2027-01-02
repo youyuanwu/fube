@@ -36,25 +36,43 @@ impl Rejoin {
 }
 
 impl PairBinding {
-    pub(in crate::entity) fn matches_rejoin_activation(
+    pub(in crate::entity) fn matches_rejoining_survivor(
         &self,
         state: &EntityState,
         generation: &GenerationNumber,
-        reported: NativeReplicaState,
+        old: &AddInstance,
+        peer: &PersistedPeer,
     ) -> bool {
         let Some(round) = &state.pair_recovery else {
             return false;
         };
+        if !self.rejoin
+            || self.candidate
+            || !self.active(state, generation)
+            || round.generation != *generation
+        {
+            return false;
+        }
         let request = match &round.work {
-            Round::Activating(request) if reported == InBuild => request,
+            Round::Idle(build) if interrupted_secondary(&state.body) => {
+                // The Primary retains N/S while the opened destination is S/I.
+                let create = &build.request.replica.0;
+                let mut primary = self.peer.clone();
+                primary.previous_role = Primary;
+                return peer.remote.state == InBuild
+                    && state
+                        .persisted_membership()
+                        .is_some_and(|c| c.replicas.0[0] == primary)
+                    && create.unit == old.unit
+                    && create.service == old.service
+                    && create.replica == peer.remote
+                    && build.request.deactivation == peer.history;
+            }
+            Round::Activating(request) if peer.remote.state == InBuild => request,
             Round::Active(request) => request,
             _ => return false,
         };
-        self.rejoin
-            && !self.candidate
-            && self.active(state, generation)
-            && round.generation == *generation
-            && state.persisted_membership() == Some(&request.configuration)
+        state.persisted_membership() == Some(&request.configuration)
             && request.configuration.replicas.0[0] == self.peer
     }
 

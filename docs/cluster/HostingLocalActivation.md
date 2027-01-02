@@ -432,6 +432,14 @@ fencing, deliver the new FM reconfiguration without waiting for a peer
 reply. Retry that intent if the role callback kept RAP busy. Only status
 for the new epoch can start catch-up.
 
+For [R11m](RustRaPort.md#r11m-primary-loss-before-activate-delivery),
+use the Primary watch captured **after Build**, while Activate is still
+undelivered. The survivor must be the same configured Secondary opened
+as S/I, not a new Idle allocation. Fence the old route and send the
+S/P InBuild failover command directly. Do not deliver the old Activate
+or synthesize a Secondary role change. Expect InBuild through status
+and catch-up, then Ready at End.
+
 ### Persisted pair host replacement
 
 After stable P/S admission, [R8g](RustRaPort.md#r8g-configured-pair-app-host-crashes)

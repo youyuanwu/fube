@@ -337,7 +337,8 @@ pub(super) fn transition(
     }
     apply_result(Arc::make_mut(&mut state.body), r, next)?;
     if failover && next == Catchup {
-        Arc::make_mut(&mut state.body).replica.state = NativeReplicaState::Ready;
+        // Status supplies progress, not completion of an InBuild promotion.
+        Arc::make_mut(&mut state.body).replica.state = local.state;
     }
     if next == End {
         state.primary_deactivation = Some((body.unit.current, r.last_lsn));
