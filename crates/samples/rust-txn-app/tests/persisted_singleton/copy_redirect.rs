@@ -3,10 +3,35 @@ use interrupted::{receive_inventory, send_inventory};
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Cut {
+    CandidateStatus,
     BeforeQuery,
     BeforeStatus,
     BeforeReply,
     AfterRedirect,
+}
+
+impl Cut {
+    fn missed_query(self) -> bool {
+        matches!(self, Self::CandidateStatus | Self::BeforeQuery)
+    }
+}
+
+#[tokio::test]
+async fn candidate_node_lost_during_partial_copy_local_status() {
+    lose_primary(
+        Stop::MidPartialCopy,
+        RecoveryOrder::LoseRedirect(Cut::CandidateStatus),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn candidate_node_lost_during_full_copy_local_status() {
+    lose_primary(
+        Stop::MidFullCopy,
+        RecoveryOrder::LoseRedirect(Cut::CandidateStatus),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -115,13 +140,33 @@ pub(super) async fn sender(
     let remote = receive_inventory(root, "former-report", &header).await;
     let peer = &remote.units.0[0].replicas.0[0].description.node;
     node.bind_persisted_recovery_peer(peer, &remote).unwrap();
-    let retry = from_slice(&read(root, "retry").await).unwrap();
-    node.reconfigure_from_fm(retry, &fm.source, &header)
+    let retry: DoReconfiguration = from_slice(&read(root, "retry").await).unwrap();
+    assert!(node.pending_copy_election_report().is_err());
+    let paused = root
+        .join("hold-candidate-status")
+        .exists()
+        .then(|| PausedHost::pause(&node));
+    node.reconfigure_from_fm(retry.clone(), &fm.source, &header)
         .unwrap();
-    assert!(matches!(
-        next(&mut node).await,
-        ra::Effect::QueryReplicaStatus { .. }
-    ));
+    let ra::Effect::QueryReplicaStatus { body, .. } = next(&mut node).await else {
+        panic!("missing candidate status");
+    };
+    if let Some(_host) = paused {
+        let state = node.snapshot(id).committed.unwrap();
+        assert_eq!(state.body.unit, retry.configuration.unit);
+        assert_eq!(state.body, body);
+        assert_eq!(
+            state.pair_recovery_stage(),
+            Some(ra::PairRecoveryStage::Status)
+        );
+        assert_eq!((body.replica.first_lsn, body.replica.last_lsn), (-1, -1));
+        assert!(body.replica.service_endpoint.is_empty());
+        assert!(node.redirected_secondary_report().is_err());
+        let report = node.pending_copy_election_report().unwrap();
+        publish(root, "query-watch", serde_json::to_vec(&report).unwrap());
+        tokio::time::sleep(WAIT).await;
+        panic!("candidate was not terminated during local status");
+    }
     let ra::Effect::PeerGetLsn { target, body } = next(&mut node).await else {
         panic!("missing progress query");
     };
@@ -174,8 +219,8 @@ enum PeerStatus {
 
 pub(super) struct Redirect {
     cut: Cut,
-    previous: NodeInstance,
-    query: GetLsn,
+    retry: DoReconfiguration,
+    query: Option<GetLsn>,
     status: PeerStatus,
 }
 
@@ -237,9 +282,18 @@ pub(super) async fn interrupt(
     let previous = b.replicas.0[0].description.node.clone();
     p.bind_persisted_recovery_peer(&previous, &remote).unwrap();
     let retry = retry_intent(&local.units.0[0], b);
+    if cut == Cut::CandidateStatus {
+        publish(root, "hold-candidate-status", vec![]);
+    }
     publish(root, "retry", to_vec(&retry).unwrap());
-    let query: GetLsn = from_slice(&read(root, "query").await).unwrap();
-    let status = peer_status(p, &previous, &query, header, cut).await;
+    let (query, status) = if cut == Cut::CandidateStatus {
+        (None, PeerStatus::Undelivered)
+    } else {
+        let query: GetLsn = from_slice(&read(root, "query").await).unwrap();
+        assert_eq!(query.unit, retry.configuration.unit);
+        let status = peer_status(p, &previous, &query, header, cut).await;
+        (Some(query), status)
+    };
     let mut down = binding();
     down.local.instance += 2;
     down.fm.generation = header.number.clone();
@@ -251,7 +305,7 @@ pub(super) async fn interrupt(
         PersistedNodeWatch::observe(opts, child.status(), down.clone(), report).unwrap()
     };
     let mut watch = observe(&read(root, "query-watch").await);
-    assert_eq!(watch.ready().unit, query.unit);
+    assert_eq!(watch.ready().unit, retry.configuration.unit);
     assert_eq!(
         watch.ready().replica.current_role,
         NativeReplicaRole::Primary
@@ -263,7 +317,7 @@ pub(super) async fn interrupt(
         };
         publish(root, "answer", to_vec(answer).unwrap());
         let change: Configuration = from_slice(&read(root, "change").await).unwrap();
-        assert_eq!(change.unit, query.unit);
+        assert_eq!(change.unit, retry.configuration.unit);
         assert_eq!(change.replicas.0[0].last_lsn, -1);
         assert_eq!(change.replicas.0[1].current_role, NativeReplicaRole::None);
         assert_eq!(
@@ -298,7 +352,7 @@ pub(super) async fn interrupt(
         start,
         Redirect {
             cut,
-            previous,
+            retry,
             query,
             status,
         },
@@ -313,31 +367,32 @@ impl Redirect {
         header: &GenerationHeader,
         commit: i64,
     ) -> DoReconfiguration {
-        let id = self.query.unit.id.guid.0;
+        let attempted = &self.retry.configuration;
+        let id = attempted.unit.id.guid.0;
         let a = upload_pair_inventory(p, id, header).await;
         let b = upload_pair_inventory(s, id, header).await;
         let primary = &a.units.0[0].replicas.0[0].description;
         let pending = self.cut != Cut::AfterRedirect;
         let secondary = &b.units.0[0].replicas.0[usize::from(!pending)].description;
-        if self.cut == Cut::BeforeQuery {
+        if self.cut.missed_query() {
             let survivor = &a.units.0[0];
             assert_eq!(survivor.unit.previous, Epoch::default());
-            assert_eq!(survivor.unit.current, self.query.unit.previous);
+            assert_eq!(survivor.unit.current, attempted.unit.previous);
             assert_eq!(primary.previous_role, NativeReplicaRole::None);
             assert_eq!(
                 survivor.replicas.0[1].description.instance + 2,
                 secondary.instance
             );
         } else {
-            assert_eq!(a.units.0[0].unit, self.query.unit);
+            assert_eq!(a.units.0[0].unit, attempted.unit);
         }
-        assert_eq!(b.units.0[0].unit, self.query.unit);
+        assert_eq!(b.units.0[0].unit, attempted.unit);
         assert_eq!(primary, &p.snapshot(id).committed.unwrap().body.replica);
-        assert_eq!(primary.node, self.query.replica.node);
-        assert_eq!(primary.instance, self.query.replica.instance);
+        assert_eq!(primary.node, attempted.replicas.0[1].node);
+        assert_eq!(primary.instance, attempted.replicas.0[1].instance);
         assert_eq!(primary.state, NativeReplicaState::StandBy);
         assert_eq!((primary.first_lsn, primary.last_lsn), (-1, -1));
-        let old = &self.previous;
+        let old = &attempted.replicas.0[0].node;
         type Bind =
             fn(&mut Node, &NodeInstance, &NodeInstance, &ra::LfumInventory) -> Result<(), Error>;
         let (bind, wrong_cut): (Bind, Bind) = if pending {
@@ -353,7 +408,7 @@ impl Redirect {
         };
         assert!(wrong_cut(p, old, &secondary.node, &b).is_err());
         assert!(wrong_cut(s, old, &primary.node, &a).is_err());
-        if self.cut == Cut::BeforeQuery {
+        if self.cut.missed_query() {
             let mut wrong = b.clone();
             wrong.units.0[0].unit.current.configuration += 0x1_0000_0001;
             assert!(bind(p, old, &secondary.node, &wrong).is_err());
@@ -410,12 +465,15 @@ impl Redirect {
         bind(p, old, &secondary.node, &b).unwrap();
         bind(s, old, &primary.node, &a).unwrap();
         assert!(drive(p).is_empty() && drive(s).is_empty());
-        assert!(p
-            .get_lsn_from_peer(self.query.clone(), old, header)
+        assert!(s
+            .reconfigure_from_fm(self.retry.clone(), &a.source, header)
             .is_err());
-        assert!(p
-            .get_lsn_from_peer(self.query.clone(), &secondary.node, header)
-            .is_err());
+        if let Some(query) = self.query {
+            assert_eq!(primary.node, query.replica.node);
+            assert_eq!(primary.instance, query.replica.instance);
+            assert!(p.get_lsn_from_peer(query.clone(), old, header).is_err());
+            assert!(p.get_lsn_from_peer(query, &secondary.node, header).is_err());
+        }
         let chosen = match self.status {
             PeerStatus::Undelivered => {
                 assert_eq!(
@@ -452,9 +510,9 @@ impl Redirect {
         };
         let mut intent = DoReconfiguration::default();
         let config = &mut intent.configuration;
-        config.unit = self.query.unit;
+        config.unit = self.retry.configuration.unit;
         config.unit.current.configuration += 0x1_0000_0001;
-        config.service = self.query.service;
+        config.service = self.retry.configuration.service;
         config.replicas.0 = vec![chosen, secondary.clone()];
         for r in &mut config.replicas.0 {
             r.state = NativeReplicaState::InBuild;

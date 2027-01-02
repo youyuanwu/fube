@@ -499,6 +499,12 @@ survivor's unchanged stable report and the replacement's E/E2 report to
 query or rewrite either report. Only the next FM retry can advance the
 survivor's epoch.
 
+For [R11u](RustRaPort.md#r11u-candidate-node-loss-during-local-status),
+`pending_copy_election_report` is also valid while the candidate waits
+for local RAP status after committing E/E2. It is not valid at peer
+binding alone. Fence the candidate and use the R11t sequence without
+waiting for a local result or assuming a peer query was sent.
+
 ### Persisted pair host replacement
 
 After stable P/S admission, [R8g](RustRaPort.md#r8g-configured-pair-app-host-crashes)

@@ -335,7 +335,8 @@ impl Node {
         self.report_persisted(Observation::Redirect)
     }
 
-    /// Pin the candidate while its PC-only GetLSNReply is still outstanding.
+    /// Pin the committed PC-only candidate while waiting for local status
+    /// or the peer's GetLSNReply. Neither result is part of the observation.
     pub fn pending_copy_election_report(&self) -> Result<PersistedNodeReport> {
         if !self.persisted_pair() {
             return Err(Error::Unsupported);

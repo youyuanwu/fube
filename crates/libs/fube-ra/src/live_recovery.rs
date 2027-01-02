@@ -251,9 +251,13 @@ impl EntityState {
     pub fn pending_copy_election_peer(&self) -> Result<PersistedPeer> {
         if !matches!(
             self.pair_recovery.as_ref().map(|r| &r.work),
-            Some(Round::Selecting(_, Primary, Stage::GetLsn { .. }))
+            Some(Round::Selecting(
+                _,
+                Primary,
+                Stage::Status | Stage::GetLsn { .. }
+            ))
         ) {
-            return Err(Failure::Admission("expected outstanding PC-only GetLSN"));
+            return Err(Failure::Admission("expected pending PC-only election"));
         }
         self.copy_election_peer()
     }
