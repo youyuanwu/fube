@@ -11,7 +11,11 @@ enum Predecessor<'a> {
     Retired(&'a Record),
     CrashedPrimary(&'a AddInstance),
     Reserved(&'a Record, u64),
-    InterruptedSecondary(&'a Record, Option<&'a Record>, u64),
+    InterruptedSecondary {
+        idle: &'a Record,
+        activated: Option<&'a Record>,
+        observed: &'a mut Replica,
+    },
     Interrupted(&'a SingletonRecovery),
 }
 
@@ -485,7 +489,7 @@ fn fixup(
     replica.service_endpoint.clear();
     replica.replication_endpoint.clear();
     if let Some(mut member) = membership {
-        if matches!(observed, Some(Predecessor::InterruptedSecondary(..))) {
+        if matches!(observed, Some(Predecessor::InterruptedSecondary { .. })) {
             // S/I with PC == CC is a temporary build role, not a new
             // configuration. Reopen the original voter without a vote.
             body.unit.previous = Epoch::default();
@@ -560,7 +564,7 @@ impl StandbyDiscovery {
         store: &mut store::Store,
         settings: Settings,
         now_ticks: Option<u64>,
-        expected: Option<Predecessor<'_>>,
+        mut expected: Option<Predecessor<'_>>,
     ) -> Result<Self> {
         settings.validate()?;
         let stats = store.stats();
@@ -574,7 +578,7 @@ impl StandbyDiscovery {
         }
         let interrupted = matches!(
             expected,
-            Some(Predecessor::Interrupted(_) | Predecessor::InterruptedSecondary(..))
+            Some(Predecessor::Interrupted(_) | Predecessor::InterruptedSecondary { .. })
         );
         let (local, previous, reservation) =
             restart::prepare(store, local, &owner, now_ticks, interrupted).await?;
@@ -582,15 +586,27 @@ impl StandbyDiscovery {
         let Output::Snapshot(records) = &*snapshot else {
             return Err(Failure::Admission("expected LFUM snapshot"));
         };
-        if let Some(check) = &expected {
+        if let Some(check) = &mut expected {
             let [record] = records.as_slice() else {
                 return Err(Failure::Admission("persisted predecessor mismatch"));
             };
             let matches = match check {
                 Predecessor::Retired(row) => record == *row,
                 Predecessor::Reserved(row, instance) => previous == *instance && record == *row,
-                Predecessor::InterruptedSecondary(idle, activated, instance) => {
-                    previous == *instance && (record == *idle || Some(record) == *activated)
+                Predecessor::InterruptedSecondary {
+                    idle,
+                    activated,
+                    observed,
+                } => {
+                    // Keep the pre-fixup evidence, not the reopened StandBy state.
+                    if previous != observed.node.instance {
+                        false
+                    } else if Some(record) == *activated {
+                        observed.state = NativeReplicaState::Ready;
+                        true
+                    } else {
+                        record == *idle
+                    }
                 }
                 Predecessor::CrashedPrimary(ready) => previous == ready.replica.node.instance,
                 Predecessor::Interrupted(recovery) => {

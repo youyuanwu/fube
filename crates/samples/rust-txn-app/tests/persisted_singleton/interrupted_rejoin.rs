@@ -35,6 +35,11 @@ async fn secondary_lost_again_before_activate_reply_acceptance() {
     singleton(Scenario::Rejoin(Some(Stop::Activated))).await;
 }
 
+#[tokio::test]
+async fn secondary_lost_again_during_primary_refresh() {
+    singleton(Scenario::Rejoin(Some(Stop::Refresh))).await;
+}
+
 pub(super) async fn write_suffix(
     root: &Path,
     primary: &str,
@@ -465,7 +470,10 @@ pub(super) async fn interrupt(
                 }
                 ra::Effect::BuildIdle { .. } if cut == Stop::Build => break 'drive,
                 ra::Effect::PeerActivate { body, .. }
-                    if matches!(cut, Stop::Copy | Stop::Secondary | Stop::Activated) =>
+                    if matches!(
+                        cut,
+                        Stop::Copy | Stop::Secondary | Stop::Activated | Stop::Refresh
+                    ) =>
                 {
                     let watch = watch.as_mut().unwrap();
                     let source = &p.units.0[0].replicas.0[0].description.node;
@@ -496,13 +504,27 @@ pub(super) async fn interrupt(
                         break 'drive;
                     }
                     publish(root, "reactivate", to_vec(&body).unwrap());
-                    if cut == Stop::Activated {
+                    if cut == Stop::Secondary {
+                        read(root, "activation-held").await;
+                    } else {
                         let reply: ActivateReply =
                             from_slice(&read(root, "reactivated").await).unwrap();
                         assert_eq!(reply.replica, body.configuration.replicas.0[1]);
+                        if cut == Stop::Refresh {
+                            // Drain any Add retry that raced Build completion.
+                            drive_until(primary, Node::execution_quiescent).await;
+                            primary
+                                .activate_reply_from_peer(reply, &down.local, &header)
+                                .unwrap();
+                            wait_committed(primary, id, |state| {
+                                state.pair_recovery_stage() == Some(ra::PairRecoveryStage::Refresh)
+                            })
+                            .await;
+                            // Dispatch the Ready vector, but don't pump its completion.
+                            primary.drive().unwrap();
+                            break 'drive;
+                        }
                         withheld = Some(reply);
-                    } else {
-                        read(root, "activation-held").await;
                     }
                     let state = primary.snapshot(id).committed.unwrap();
                     assert_eq!(
@@ -559,4 +581,57 @@ pub(super) async fn interrupt(
     ));
     down.fm.generation.generation += 1;
     (watch, withheld)
+}
+
+pub(super) async fn drain_refresh(primary: &mut Node, id: ra::EntityId, old: &NodeInstance) {
+    let state = primary.snapshot(id).committed.unwrap();
+    assert_eq!(
+        state.pair_recovery_stage(),
+        Some(ra::PairRecoveryStage::Refresh)
+    );
+    let config = state.persisted_membership().unwrap();
+    let secondary = &config.replicas.0[1];
+    assert_eq!(secondary.node, *old);
+    assert_eq!(secondary.state, NativeReplicaState::Ready);
+    let mut updated = false;
+    let mut replied = false;
+    let until = Instant::now() + WAIT;
+    loop {
+        primary.drive().unwrap();
+        for command in primary.take_command_receipts() {
+            command.result.unwrap();
+        }
+        for receipt in primary.take_effect_receipts() {
+            match receipt.dispatch.effect {
+                ra::Effect::UpdateConfiguration { body, flags, .. } => {
+                    assert!(matches!(
+                        receipt.disposition,
+                        fube_node::local::LocalDisposition::Written
+                    ));
+                    assert_eq!(body.as_ref(), config);
+                    assert_eq!(flags, NativeProxyFlags::NONE);
+                    updated = true;
+                }
+                ra::Effect::AddReplicaReply(reply) => {
+                    assert_eq!(reply.error, 0);
+                    assert_eq!(reply.replica, *secondary);
+                    replied = true;
+                }
+                other => panic!("unexpected refresh action: {other:?}"),
+            }
+        }
+        if primary
+            .snapshot(id)
+            .committed
+            .unwrap()
+            .pair_recovery_stage()
+            .is_none()
+            && primary.execution_quiescent()
+        {
+            assert!(updated && replied);
+            return;
+        }
+        assert!(Instant::now() < until, "{:?}", primary.activation().logs());
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
 }

@@ -386,6 +386,13 @@ the Idle watch through the role callback. Only the tracked configuration
 can explain a changed record; it is not an acknowledgment. After loss,
 follow the same fencing, StandBy and FM retry sequence as R11f.
 
+Keep that watch even after the Secondary sends `ActivateReply`. If the
+Primary still reports InBuild, follow R11f. If it accepted the reply
+and reports Ready, [R11i](RustRaPort.md#r11i-secondary-loss-during-primary-refresh)
+requires the matching Activate record on disk. Drain the old local
+effects before rebinding. The next FM Add replaces the configured
+instance without `RemoveIdle`; the old refresh cannot authorize Build.
+
 ### Persisted Primary Node loss
 
 For [R11d](RustRaPort.md#r11d-persisted-primary-node-loss), capture the

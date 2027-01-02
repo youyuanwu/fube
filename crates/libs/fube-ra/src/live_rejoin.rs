@@ -36,23 +36,30 @@ impl Rejoin {
 }
 
 impl PairBinding {
-    pub(in crate::entity::replica_upload::standby) fn interrupted_build(
+    pub(in crate::entity::replica_upload::standby) fn matches_prior_rejoin(
         &self,
         state: &EntityState,
         remote: &Replica,
         generation: &GenerationNumber,
     ) -> bool {
+        let Some(round) = &state.pair_recovery else {
+            return false;
+        };
+        let Round::Rejoin(rejoin) = &round.work else {
+            return false;
+        };
         let mut prior = self.peer.clone();
-        prior.state = InBuild;
+        prior.state = match rejoin.step {
+            Step::Build | Step::Activate => InBuild,
+            Step::Refresh | Step::Complete => Ready,
+            _ => return false,
+        };
         self.rejoin
             && self.candidate
+            && round.generation == self.generation
             && self.generation.older_than(generation)
             && self.active(state, &self.generation)
             && prior == *remote
-            && state.pair_recovery.as_ref().is_some_and(|round| {
-                round.generation == self.generation
-                    && matches!(&round.work, Round::Rejoin(r) if matches!(r.step, Step::Build | Step::Activate))
-            })
     }
 
     fn add(&self, state: &EntityState, request: &AddReplica) -> bool {

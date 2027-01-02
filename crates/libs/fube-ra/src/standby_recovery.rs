@@ -221,20 +221,6 @@ impl Executor {
         let primary = local.current_role == Primary;
         let member = storage_load::live_membership(state)?;
         member.validate(&state.body)?;
-        let interrupted = if let Some(binding) = &view.recovery_peer {
-            if !primary
-                || view.stats.effects != 0
-                || !binding.interrupted_build(state, &member.remote, &inventory.generation)
-            {
-                return Err(invalid());
-            }
-            true
-        } else {
-            if state.pair_recovery.is_some() {
-                return Err(invalid());
-            }
-            view.interrupted_secondary.is_some()
-        };
         if !self.shared.settings.persisted_pair
             || !view.accepting
             || !view.node.activation.activated
@@ -290,6 +276,22 @@ impl Executor {
         expected.last_lsn = -1;
         expected.service_endpoint.clear();
         expected.replication_endpoint.clear();
+        let prior_matches = if let Some(binding) = &view.recovery_peer {
+            primary
+                && view.stats.effects == 0
+                && binding.matches_prior_rejoin(state, old, &inventory.generation)
+        } else if state.pair_recovery.is_some() {
+            false
+        } else if let Some(observed) = &view.interrupted_secondary {
+            // Activate can commit locally before the Primary hears its reply.
+            let mut prior = observed.as_ref().clone();
+            if old.state == InBuild {
+                prior.state = InBuild;
+            }
+            !primary && prior == *old
+        } else {
+            old.state == Ready
+        };
         if expected != *saved
             || live.current_role != Primary
             || !live.up
@@ -298,8 +300,7 @@ impl Executor {
             || live.service_endpoint.is_empty()
             || live.replication_endpoint.is_empty()
             || old.node != *previous
-            || old.state != if interrupted { InBuild } else { Ready }
-            || (!primary && interrupted && view.interrupted_secondary.as_deref() != Some(old))
+            || !prior_matches
             || !old.up
             || !old.service_endpoint.is_empty()
             || (!primary && (old.first_lsn, old.last_lsn) != (-1, -1))

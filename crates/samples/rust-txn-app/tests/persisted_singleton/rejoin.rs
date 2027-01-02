@@ -393,6 +393,9 @@ pub(crate) async fn run(
         (watch, None)
     };
     let (startup, store) = fenced(root, &mut child, &mut watch, &down).await;
+    if cut == Some(Stop::Refresh) {
+        interrupted::drain_refresh(primary, id, &down.local).await;
+    }
     if cut == Some(Stop::Secondary) {
         fs::remove_file(root.join("data/hold-activation")).unwrap();
     }
@@ -452,6 +455,13 @@ pub(crate) async fn run(
     let survivor = &original.body.replica.node;
     let local = secondary.snapshot(id).committed.unwrap();
     let returning = &local.body.replica.node;
+    if matches!(cut, Some(Stop::Copy | Stop::Build)) {
+        let mut wrong = p.clone();
+        wrong.units.0[0].replicas.0[1].description.state = NativeReplicaState::Ready;
+        assert!(secondary
+            .bind_persisted_rejoin(&old, survivor, &wrong)
+            .is_err());
+    }
     if cut.is_some() {
         let mut wrong = p.clone();
         wrong.units.0[0].replicas.0[1]
@@ -491,7 +501,8 @@ pub(crate) async fn run(
     assert!(primary.add_replica_from_fm(stale, &fm, &header).is_err());
     let pending = request(address, "POST", "large/11");
     tokio::pin!(pending);
-    if cut.is_none() {
+    let ready_predecessor = cut.is_none() || cut == Some(Stop::Refresh);
+    if ready_predecessor {
         assert!(
             tokio::time::timeout(Duration::from_millis(150), &mut pending)
                 .await
@@ -509,7 +520,7 @@ pub(crate) async fn run(
         &intent,
         &header,
         withheld,
-        cut.is_none().then_some(&mut pending),
+        ready_predecessor.then_some(&mut pending),
     )
     .await;
     let version = pending.await["commit"].as_i64().unwrap();
@@ -605,7 +616,8 @@ async fn rebuild(
     let mut retry = Instant::now() + Duration::from_millis(100);
     let mut dropped = None;
     let mut completed = None;
-    let interrupted = before.rejoining_secondary();
+    let interrupted =
+        before.persisted_membership().unwrap().replicas.0[1].state == NativeReplicaState::InBuild;
     let mut removed = false;
     let mut activation = None;
     let mut opens = 0;

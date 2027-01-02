@@ -269,7 +269,7 @@ impl RestartBinding {
     }
 
     /// An issued same-CC Activate may or may not have committed before loss.
-    /// Neither outcome changes the Primary's outstanding InBuild description.
+    /// A committed Activate permits a Ready report from the surviving Primary.
     pub async fn open_observed_member(
         &self,
         path: impl AsRef<Path>,
@@ -320,8 +320,18 @@ impl RestartBinding {
         } else {
             None
         };
-        let predecessor = if interrupted {
-            Predecessor::InterruptedSecondary(&expected, activated.as_ref(), self.local.instance)
+        let mut prior = interrupted.then(|| {
+            let mut old = ready.replica.clone();
+            old.previous_role = NativeReplicaRole::None;
+            old.current_role = NativeReplicaRole::Secondary;
+            Box::new(old)
+        });
+        let predecessor = if let Some(observed) = prior.as_deref_mut() {
+            Predecessor::InterruptedSecondary {
+                idle: &expected,
+                activated: activated.as_ref(),
+                observed,
+            }
         } else {
             Predecessor::Reserved(&expected, self.local.instance)
         };
@@ -342,12 +352,7 @@ impl RestartBinding {
             id,
             ready.replica.current_role == NativeReplicaRole::Primary,
         );
-        if interrupted {
-            let mut old = ready.replica.clone();
-            old.previous_role = NativeReplicaRole::None;
-            old.current_role = NativeReplicaRole::Secondary;
-            reopen.interrupted_secondary = Some(Box::new(old));
-        }
+        reopen.interrupted_secondary = prior;
         Ok((store, reopen))
     }
 
