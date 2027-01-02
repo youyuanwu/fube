@@ -524,6 +524,14 @@ pub(crate) async fn run(
         request(&diagnostics, "GET", "diagnostics").await["provider"]["rows"]["11"],
         version
     );
+    let logs = secondary.activation().logs();
+    assert_eq!(
+        logs.iter()
+            .filter(|line| line.starts_with("ROLE node=") && line.contains(" role=ActiveSecondary "))
+            .count(),
+        1,
+        "{logs:?}"
+    );
     secondary
         .close(original.body.unit.id.clone(), ra::CloseMode::Close)
         .unwrap();
@@ -591,7 +599,7 @@ async fn rebuild(
     let mut completed = None;
     let interrupted = before.rejoining_secondary();
     let mut removed = false;
-    let mut role_changes = 0;
+    let mut activation = None;
     let mut opens = 0;
     loop {
         for effect in drive(p) {
@@ -630,6 +638,17 @@ async fn rebuild(
                     assert!(s
                         .activate_replica_from_peer(stale, primary, header)
                         .is_err());
+                    if let Some(expected) = &activation {
+                        assert_eq!(expected, &body.configuration);
+                    } else {
+                        activation = Some(body.configuration.clone());
+                        if interrupted {
+                            // An Add retry racing Build completion can resend Activate
+                            // before the first RAP update completes.
+                            s.activate_replica_from_peer((*body).clone(), primary, header)
+                                .unwrap();
+                        }
+                    }
                     s.activate_replica_from_peer(*body, primary, header)
                         .unwrap();
                 }
@@ -649,7 +668,11 @@ async fn rebuild(
         for effect in drive(s) {
             match effect {
                 ra::Effect::RuntimeOpen { .. } => opens += 1,
-                ra::Effect::UpdateConfiguration { .. } => role_changes += 1,
+                ra::Effect::UpdateConfiguration { body, flags, .. } => {
+                    assert!(dropped.is_none(), "completed activation restarted RAP work");
+                    assert_eq!(flags, NativeProxyFlags::NONE);
+                    assert_eq!(activation.as_ref(), Some(body.as_ref()));
+                }
                 ra::Effect::PeerCreateReplicaReply { body, .. } => {
                     assert!(p
                         .create_replica_reply_from_peer((*body).clone(), &pair::idle().node, header)
@@ -692,7 +715,7 @@ async fn rebuild(
         if completed.is_some() && state.pair_recovery_stage().is_none() {
             assert_eq!(state.body, before.body);
             assert_eq!(state.primary_deactivation, before.primary_deactivation);
-            assert_eq!((opens, role_changes), (1, 1));
+            assert_eq!(opens, 1);
             break;
         }
         if (matches!(
