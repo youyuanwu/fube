@@ -7,7 +7,7 @@ mod mixed;
 #[path = "storage_load.rs"]
 mod storage_load;
 pub use mixed::MixedDiscovery;
-pub(in crate::entity) use storage_load::encode_live_pair;
+pub(in crate::entity) use storage_load::encode_live_members;
 use storage_load::Fixed;
 #[path = "standby_delete.rs"]
 mod delete;
@@ -24,7 +24,7 @@ mod live_recovery;
 #[path = "standby_membership.rs"]
 mod membership;
 pub(in crate::entity) use live_recovery::{PairBinding, PairRecovery};
-pub(in crate::entity) use membership::admit_idle;
+pub(in crate::entity) use membership::admit_idles;
 use membership::{Membership, QuorumMembership};
 #[path = "standby_build.rs"]
 mod build;

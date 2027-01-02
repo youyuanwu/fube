@@ -585,6 +585,7 @@ impl Node {
     fn limit_settings(settings: &mut ra::Settings, profile: h::local::Profile) {
         settings.max_entities = 1;
         settings.persisted_pair = profile == h::local::Profile::PersistedStatefulPair;
+        settings.persisted_quorum = false;
         settings.persisted_local_primary =
             profile == h::local::Profile::PersistedStatefulPrimaryLifecycle;
         settings.allow_active_replica_delete = matches!(

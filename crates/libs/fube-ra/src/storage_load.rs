@@ -31,6 +31,7 @@ const BUILD_FORMAT: u32 = 4;
 const MEMBERSHIP_FORMAT: u32 = 5;
 const UNCONFIRMED_PEER_FORMAT: u32 = 6;
 const QUORUM_FORMAT: u32 = 7;
+const QUORUM_ADMISSION_FORMAT: u32 = 8;
 
 #[derive(Serialize, Deserialize)]
 struct MembershipRecord<T, M = Membership> {
@@ -43,6 +44,14 @@ struct UnconfirmedPeerRecord<T> {
     base: Inline<Stored<T>>,
     membership: Membership,
     peer_history: ReplicaDeactivationInfo,
+}
+
+#[derive(Serialize)]
+struct QuorumAdmissionRecord<'a> {
+    base: Inline<Stored<&'a AddInstance>>,
+    remotes: ObjectArray<Vec<Replica>>,
+    intermediate: Epoch,
+    history: ReplicaDeactivationInfo,
 }
 
 fn encode_quorum(
@@ -159,7 +168,7 @@ pub(super) fn encode_rebuild(
     rebuild_record(stored(body, phase, None, false), history.clone())
 }
 
-pub(in crate::entity) fn encode_live_pair(state: &EntityState) -> Result<Vec<u8>> {
+pub(in crate::entity) fn encode_live_members(state: &EntityState) -> Result<Vec<u8>> {
     let mut body = state.body.as_ref();
     let mut phase = state.phase;
     let down;
@@ -181,6 +190,34 @@ pub(in crate::entity) fn encode_live_pair(state: &EntityState) -> Result<Vec<u8>
         };
         body = &down;
         phase = Phase::Ready;
+    }
+    if body.unit.target == 3 {
+        let remotes = ObjectArray(
+            state
+                .configuration
+                .iter()
+                .flat_map(|c| &c.replicas.0)
+                .filter(|r| r.node != body.replica.node)
+                .cloned()
+                .collect(),
+        );
+        let history = local_history(state)?;
+        if state.persisted_membership().is_some() && body.unit.previous == Epoch::default() {
+            return encode_quorum(body, phase, &QuorumMembership { remotes, history });
+        }
+        // Neither a copied Idle nor a pending Activate is stable membership.
+        let mut base = stored(body, phase, None, false);
+        base.format = QUORUM_ADMISSION_FORMAT;
+        return to_vec(&QuorumAdmissionRecord {
+            base: Inline(base),
+            remotes,
+            intermediate: state
+                .intermediate_configuration
+                .as_ref()
+                .map_or(Epoch::default(), |ic| ic.unit.current),
+            history,
+        })
+        .map_err(|_| Failure::Capacity);
     }
     if state.persisted_membership().is_some() {
         return encode_membership(body, phase, &live_membership(state)?);
@@ -215,9 +252,20 @@ pub(in crate::entity) fn encode_live_pair(state: &EntityState) -> Result<Vec<u8>
     )
 }
 
+fn local_history(state: &EntityState) -> Result<ReplicaDeactivationInfo> {
+    if let Some(origin) = &state.peer_creation {
+        return Ok(origin.deactivation.clone());
+    }
+    let (epoch, catchup_lsn) = state
+        .primary_deactivation
+        .ok_or(Failure::Admission("missing persisted Primary history"))?;
+    Ok(ReplicaDeactivationInfo { epoch, catchup_lsn })
+}
+
 pub(super) fn live_membership(state: &EntityState) -> Result<Membership> {
     let remote = state
         .persisted_membership()
+        .filter(|c| c.unit.target == 2)
         .and_then(|c| {
             c.replicas
                 .0
@@ -225,22 +273,13 @@ pub(super) fn live_membership(state: &EntityState) -> Result<Membership> {
                 .find(|r| r.node != state.body.replica.node)
         })
         .ok_or(Failure::Admission("missing persisted peer"))?;
-    let history = match &state.peer_creation {
-        Some(origin) => origin.deactivation.clone(),
-        None => {
-            let (epoch, catchup_lsn) = state
-                .primary_deactivation
-                .ok_or(Failure::Admission("missing persisted Primary history"))?;
-            ReplicaDeactivationInfo { epoch, catchup_lsn }
-        }
-    };
     Ok(Membership {
         remote: remote.clone(),
         intermediate: state
             .intermediate_configuration
             .as_ref()
             .map_or(Epoch::default(), |ic| ic.unit.current),
-        history,
+        history: local_history(state)?,
         unconfirmed_peer: state.unconfirmed_peer_history.clone(),
     })
 }
@@ -374,6 +413,9 @@ fn fixup(
             let canonical = to_vec(&decoded);
             quorum = Some(Box::new(decoded.membership));
             (decoded.base.0, None, canonical)
+        }
+        QUORUM_ADMISSION_FORMAT => {
+            return Err(Failure::Unsupported("interrupted persisted 3/2 admission"));
         }
         _ => return Err(Failure::Unsupported("unsupported stored FT format")),
     };

@@ -1017,6 +1017,7 @@ fn update_admission(
 fn activate_persisted(
     current: &EntityState,
     admission: &Admission,
+    peers: &[NodeInstance],
     source: &NodeInstance,
     generation: &GenerationHeader,
     body: Activate,
@@ -1055,11 +1056,16 @@ fn activate_persisted(
         });
     }
     let old = &current.body.replica;
-    if current.body.unit.target != 2
+    if !matches!(current.body.unit.target, 2 | 3)
         || old.current_role != NativeReplicaRole::Idle
         || old.state != NativeReplicaState::InBuild
         || config.service != current.body.service
-        || config.replicas.0.len() != 2
+        || config.replicas.0.len() != current.body.unit.target as usize
+        || !initial_configuration(&config, current)
+        || config.replicas.0.iter().any(|r| {
+            (r.node != admission.local_node && !peers.contains(&r.node))
+                || (r.node != *source && !r.service_endpoint.is_empty())
+        })
     {
         return stale();
     }
@@ -1355,7 +1361,7 @@ pub(super) fn transition(
             let body: Activate =
                 from_slice(&work.bytes).map_err(|_| Failure::Admission("invalid Activate"))?;
             if current.body.service.persisted {
-                return activate_persisted(current, admission, source, generation, body);
+                return activate_persisted(current, admission, peers, source, generation, body);
             }
             if current
                 .reconfiguration

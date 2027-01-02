@@ -586,7 +586,7 @@ impl RestartBinding {
             && valid_persisted_replica(&previous.body, 2)
             && previous.reopenable_membership().is_some()
         {
-            encode_live_pair(previous)?
+            encode_live_members(previous)?
         } else {
             return Err(Failure::Unsupported(
                 "expected a singleton or reopenable persisted pair",

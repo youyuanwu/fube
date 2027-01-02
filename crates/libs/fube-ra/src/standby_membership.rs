@@ -10,8 +10,8 @@ const PRIMARY_STEP: i64 = 0x1_0000_0001;
 // Pair recovery and its single-peer history proofs must never consume it.
 #[derive(Clone, Serialize, Deserialize)]
 pub(super) struct QuorumMembership {
-    remotes: ObjectArray<Vec<Replica>>,
-    history: ReplicaDeactivationInfo,
+    pub(super) remotes: ObjectArray<Vec<Replica>>,
+    pub(super) history: ReplicaDeactivationInfo,
 }
 
 pub(super) fn quorum_profile(body: &AddInstance) -> bool {
@@ -42,7 +42,7 @@ impl QuorumMembership {
             || !matches!(
                 (phase, local.state, local.up),
                 (Phase::Ready, Ready, true)
-                    | (Phase::Ready, StandBy, false)
+                    | (Phase::Ready, StandBy, _)
                     | (Phase::Opening, StandBy, true)
             )
             || self.remotes.0.iter().any(|r| !r.up || r.state != Ready)
@@ -630,7 +630,8 @@ pub(super) fn admission(
             "admission requires a sole promoted Primary",
         ));
     }
-    let (local, remote) = admit_idle(&ft.body, idle, request)?;
+    let mut remote = idle.clone();
+    let local = admit_idles(&ft.body, std::slice::from_mut(&mut remote), request)?;
     // Reserve space for the largest row before accepting the FM intent:
     // the intermediate epoch is populated only after catch-up commits.
     let mut membership = Membership {
@@ -645,11 +646,11 @@ pub(super) fn admission(
     Ok((local, membership))
 }
 
-pub(in crate::entity) fn admit_idle(
+pub(in crate::entity) fn admit_idles(
     primary: &AddInstance,
-    idle: &Replica,
+    idles: &mut [Replica],
     request: &DoReconfiguration,
-) -> Result<(AddInstance, Replica)> {
+) -> Result<AddInstance> {
     let config = &request.configuration;
     let mut expected = primary.unit.clone();
     expected.previous = expected.current;
@@ -662,13 +663,16 @@ pub(in crate::entity) fn admit_idle(
         || config.unit != expected
         || expected.previous.primary() != expected.current.primary()
         || config.service != primary.service
-        || config.replicas.0.len() != 2
+        || idles.len() + 1 != primary.unit.target as usize
+        || config.replicas.0.len() != idles.len() + 1
         || !config
             .replicas
             .0
             .iter()
             .any(|r| matches_owner(r, &primary.replica))
-        || !config.replicas.0.iter().any(|r| matches_owner(r, idle))
+        || idles
+            .iter()
+            .any(|idle| !config.replicas.0.iter().any(|r| matches_owner(r, idle)))
     {
         return Err(Failure::Admission(
             "admission changed the epoch, service or replica owners",
@@ -677,8 +681,9 @@ pub(in crate::entity) fn admit_idle(
     let mut local = primary.clone();
     local.unit = expected;
     local.replica.previous_role = Primary;
-    let mut remote = idle.clone();
-    remote.previous_role = Idle;
-    remote.current_role = Secondary;
-    Ok((local, remote))
+    for remote in idles {
+        remote.previous_role = Idle;
+        remote.current_role = Secondary;
+    }
+    Ok(local)
 }
