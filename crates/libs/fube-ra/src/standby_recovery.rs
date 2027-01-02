@@ -12,6 +12,11 @@ enum CopyRound<'a> {
     Watched(ObservedMember<'a>),
 }
 
+enum LocalUpload {
+    Acknowledged,
+    Pending(u64),
+}
+
 pub(in crate::entity::replica_upload::standby) fn valid_recovery_peer(
     saved: &Replica,
     peer: &Replica,
@@ -295,7 +300,8 @@ impl Executor {
     ) -> Result<()> {
         let mut view = lock(&self.shared.view);
         let state = recovered_member(&view)?;
-        let binding = self.recovery_binding(&view, state, source, inventory)?;
+        let binding =
+            self.recovery_binding(&view, state, source, inventory, LocalUpload::Acknowledged)?;
         view.recovery_peer = Some(binding);
         view.peers.push(source.clone());
         Ok(())
@@ -307,9 +313,31 @@ impl Executor {
         source: &NodeInstance,
         inventory: &LfumInventory,
     ) -> Result<PersistedPeer> {
+        self.observe_copy_candidate(body, source, inventory, LocalUpload::Acknowledged)
+    }
+
+    /// Observe only the current claimed upload. Its reply and ownership
+    /// remain with this incarnation; no route is installed.
+    pub fn pending_copy_upload_peer(
+        &self,
+        body: &AddInstance,
+        upload: u64,
+        source: &NodeInstance,
+        inventory: &LfumInventory,
+    ) -> Result<PersistedPeer> {
+        self.observe_copy_candidate(body, source, inventory, LocalUpload::Pending(upload))
+    }
+
+    fn observe_copy_candidate(
+        &self,
+        body: &AddInstance,
+        source: &NodeInstance,
+        inventory: &LfumInventory,
+        upload: LocalUpload,
+    ) -> Result<PersistedPeer> {
         let view = lock(&self.shared.view);
         let state = recovered_member(&view)?;
-        let binding = self.recovery_binding(&view, state, source, inventory)?;
+        let binding = self.recovery_binding(&view, state, source, inventory, upload)?;
         if view.recovery_peer.is_some()
             || !binding.candidate
             || binding.failed_election != Some(body.unit.current)
@@ -334,6 +362,7 @@ impl Executor {
         state: &EntityState,
         source: &NodeInstance,
         inventory: &LfumInventory,
+        upload: LocalUpload,
     ) -> Result<PairBinding> {
         let local = &state.body.replica;
         let [unit] = inventory.units.0.as_slice() else {
@@ -356,11 +385,19 @@ impl Executor {
         let mut failed_election = None;
         let (peer, candidate, history) =
             if view.former_primary || view.interrupted_rejoin.is_some() {
+                let local_inventory = match upload {
+                    LocalUpload::Acknowledged => {
+                        !view.generations.upload_pending
+                            && view.generations.receive == view.generations.send
+                    }
+                    LocalUpload::Pending(id) => {
+                        view.matches_pending_fm_upload(id, &inventory.source, state)
+                    }
+                };
                 if inventory.upload == 0
                     || view.lfum_sequence == 0
                     || view.stats.effects != 0
-                    || view.generations.upload_pending
-                    || view.generations.receive != view.generations.send
+                    || !local_inventory
                     || unit.intermediate != Epoch::default()
                     || unit
                         .replicas

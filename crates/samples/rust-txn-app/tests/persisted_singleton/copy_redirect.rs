@@ -11,6 +11,7 @@ pub(super) enum Bindings {
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Cut {
+    BeforeUploadAck,
     BeforeRetryIssue(Bindings),
     BeforeRetryCommit,
     AfterRetryCommit,
@@ -23,13 +24,14 @@ pub(super) enum Cut {
 
 impl Cut {
     fn unissued(self) -> bool {
-        matches!(self, Self::BeforeRetryIssue(_))
+        matches!(self, Self::BeforeUploadAck | Self::BeforeRetryIssue(_))
     }
 
     fn candidate_unbound(self) -> bool {
         matches!(
             self,
-            Self::BeforeRetryIssue(Bindings::Neither | Bindings::FormerOnly)
+            Self::BeforeUploadAck
+                | Self::BeforeRetryIssue(Bindings::Neither | Bindings::FormerOnly)
         )
     }
 
@@ -44,6 +46,24 @@ impl Cut {
     fn missed_query(self) -> bool {
         self.early_watch() || matches!(self, Self::CandidateStatus | Self::BeforeQuery)
     }
+}
+
+#[tokio::test]
+async fn candidate_lost_before_partial_copy_upload_ack() {
+    lose_primary(
+        Stop::MidPartialCopy,
+        RecoveryOrder::LoseRedirect(Cut::BeforeUploadAck),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn candidate_lost_before_full_copy_upload_ack() {
+    lose_primary(
+        Stop::MidFullCopy,
+        RecoveryOrder::LoseRedirect(Cut::BeforeUploadAck),
+    )
+    .await;
 }
 
 async fn before_issue(copy: Stop, bindings: Bindings) {
@@ -226,14 +246,25 @@ pub(super) async fn sender(
         for_fm_replica: false,
     };
     let commit = serde_json::from_slice(&read(root, "commit").await).unwrap();
-    let unbound = read(root, "resume").await == b"inventory-only";
+    let resume = read(root, "resume").await;
+    let pending_upload = resume == b"pending-upload";
+    let unbound = pending_upload || resume == b"inventory-only";
     let (mut node, _) = reopen(start, root, id, &header, commit).await;
     assert!(node.pending_copy_election_report().is_err());
     header.number.generation += 1;
-    let local = upload_pair_inventory(&mut node, id, &header).await;
-    send_inventory(root, "candidate-report", &local, &header);
     let remote = receive_inventory(root, "former-report", &header).await;
     let peer = &remote.units.0[0].replicas.0[0].description.node;
+    let local = if pending_upload {
+        begin_pair_inventory(&mut node, &header).await;
+        let upload = node.lfum_inventory().unwrap().unwrap().upload;
+        assert!(node
+            .pending_copy_upload_report(upload, peer, &remote)
+            .is_err());
+        node.take_lfum_inventory().unwrap().unwrap()
+    } else {
+        upload_pair_inventory(&mut node, id, &header).await
+    };
+    send_inventory(root, "candidate-report", &local, &header);
     assert!(node.bound_copy_election_report().is_err());
     let report = if unbound {
         let mut wrong = remote.clone();
@@ -242,7 +273,30 @@ pub(super) async fn sender(
         let mut wrong = remote.clone();
         wrong.units.0[0].replicas.0[1].description.instance += 1;
         assert!(node.unbound_copy_election_report(peer, &wrong).is_err());
-        let report = node.unbound_copy_election_report(peer, &remote).unwrap();
+        let report = if pending_upload {
+            let before = node.generation_state();
+            assert!(before.upload_pending && before.send.older_than(&before.receive));
+            assert!(node.bind_persisted_recovery_peer(peer, &remote).is_err());
+            assert!(node.unbound_copy_election_report(peer, &remote).is_err());
+            assert!(node
+                .pending_copy_upload_report(local.upload + 1, peer, &remote)
+                .is_err());
+            assert!(node
+                .pending_copy_upload_report(local.upload, peer, &wrong)
+                .is_err());
+            let report = node
+                .pending_copy_upload_report(local.upload, peer, &remote)
+                .unwrap();
+            assert_eq!(node.generation_state(), before);
+            assert_eq!(node.pending_lfum_uploads(), 1);
+            assert_eq!(node.lfum_inventory().unwrap().as_ref(), Some(&local));
+            report
+        } else {
+            assert!(node
+                .pending_copy_upload_report(local.upload, peer, &remote)
+                .is_err());
+            node.unbound_copy_election_report(peer, &remote).unwrap()
+        };
         assert!(node.bound_copy_election_report().is_err());
         let premature = retry_intent(&remote.units.0[0], &local.units.0[0]);
         assert!(node
@@ -352,6 +406,7 @@ enum PeerStatus {
 
 pub(super) struct Redirect {
     cut: Cut,
+    abandoned_upload: Option<(u64, GenerationHeader)>,
     watch: Option<Box<PersistedNodeWatch>>,
     retry: DoReconfiguration,
     query: Option<GetLsn>,
@@ -407,7 +462,9 @@ pub(super) async fn interrupt(
     header: &mut GenerationHeader,
     cut: Cut,
 ) -> ((PersistedStartup, Store), Redirect) {
-    let resume = if cut.candidate_unbound() {
+    let resume = if cut == Cut::BeforeUploadAck {
+        b"pending-upload".to_vec()
+    } else if cut.candidate_unbound() {
         b"inventory-only".to_vec()
     } else {
         vec![]
@@ -417,12 +474,13 @@ pub(super) async fn interrupt(
     let local = upload_pair_inventory(p, fm_election.id.guid.0, header).await;
     send_inventory(root, "former-report", &local, header);
     let remote = receive_inventory(root, "candidate-report", header).await;
+    let abandoned_upload = (cut == Cut::BeforeUploadAck).then(|| (remote.upload, header.clone()));
     let b = &remote.units.0[0];
     assert_eq!(b.unit, *fm_election);
     let previous = b.replicas.0[0].description.node.clone();
     if !matches!(
         cut,
-        Cut::BeforeRetryIssue(Bindings::Neither | Bindings::CandidateOnly)
+        Cut::BeforeUploadAck | Cut::BeforeRetryIssue(Bindings::Neither | Bindings::CandidateOnly)
     ) {
         p.bind_persisted_recovery_peer(&previous, &remote).unwrap();
     }
@@ -479,7 +537,9 @@ pub(super) async fn interrupt(
     };
     let mut watch = if let Some(early) = early {
         match cut {
-            Cut::BeforeRetryIssue(_) => assert!(!root.join("retry").exists()),
+            Cut::BeforeUploadAck | Cut::BeforeRetryIssue(_) => {
+                assert!(!root.join("retry").exists())
+            }
             Cut::BeforeRetryCommit => {
                 read(root, "retry-queued").await;
             }
@@ -582,6 +642,7 @@ pub(super) async fn interrupt(
         start,
         Redirect {
             cut,
+            abandoned_upload,
             watch: cut.early_watch().then(|| Box::new(watch)),
             retry,
             query,
@@ -601,8 +662,29 @@ impl Redirect {
         let attempted = &self.retry.configuration;
         let id = attempted.unit.id.guid.0;
         let a = upload_pair_inventory(p, id, header).await;
-        let b = upload_pair_inventory(s, id, header).await;
         let primary = &a.units.0[0].replicas.0[0].description;
+        let b = if let Some((old_upload, old_header)) = self.abandoned_upload {
+            begin_pair_inventory(s, header).await;
+            let current = s.take_lfum_inventory().unwrap().unwrap();
+            // Upload numbers are local to an executor. Even a reused number
+            // cannot let a late acknowledgment release the replacement.
+            assert_eq!(current.upload, old_upload);
+            let before = s.generation_state();
+            assert!(s
+                .complete_lfum_upload(old_upload, &a.source, &old_header)
+                .is_err());
+            assert_eq!(s.generation_state(), before);
+            assert_eq!(s.pending_lfum_uploads(), 1);
+            assert!(s
+                .bind_persisted_unissued_retry(self.watch.as_ref().unwrap(), &primary.node, &a)
+                .is_err());
+            assert!(s
+                .complete_lfum_upload(current.upload, &a.source, header)
+                .unwrap());
+            current
+        } else {
+            upload_pair_inventory(s, id, header).await
+        };
         let pending = self.cut != Cut::AfterRedirect;
         let secondary = &b.units.0[0].replicas.0[usize::from(!pending)].description;
         if self.cut.missed_query() {

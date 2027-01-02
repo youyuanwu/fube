@@ -398,11 +398,7 @@ async fn standby(node: &mut Node, id: ra::EntityId, commit: i64) -> String {
     address
 }
 
-async fn pair_inventory(
-    node: &mut Node,
-    id: ra::EntityId,
-    header: &GenerationHeader,
-) -> ra::LfumInventory {
+async fn begin_pair_inventory(node: &mut Node, header: &GenerationHeader) {
     let fm = node.fm_session().source;
     node.process_generation_proposal(&fm, header).unwrap();
     assert!(matches!(
@@ -414,6 +410,15 @@ async fn pair_inventory(
         n.lfum_inventory().unwrap().is_some() && n.execution_quiescent()
     })
     .await;
+}
+
+async fn pair_inventory(
+    node: &mut Node,
+    id: ra::EntityId,
+    header: &GenerationHeader,
+) -> ra::LfumInventory {
+    begin_pair_inventory(node, header).await;
+    let fm = node.fm_session().source;
     let inventory = node.take_lfum_inventory().unwrap().unwrap();
     assert!(node
         .complete_lfum_upload(inventory.upload, &fm, header)

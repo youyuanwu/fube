@@ -254,6 +254,7 @@ enum Observation<'a> {
     Ready,
     Reopening,
     Building,
+    PendingCopyUpload(u64, &'a NodeInstance, &'a ra::LfumInventory),
     UnboundCopyElection(&'a NodeInstance, &'a ra::LfumInventory),
     BoundCopyElection,
     PendingCopyElection,
@@ -443,6 +444,18 @@ impl Node {
         self.report_persisted(Observation::UnboundCopyElection(source, inventory))
     }
 
+    /// The former Primary's inventory is acknowledged, but this candidate's
+    /// claimed upload is not. Capturing the watch does not complete it.
+    pub fn pending_copy_upload_report(
+        &mut self,
+        upload: u64,
+        source: &NodeInstance,
+        inventory: &ra::LfumInventory,
+    ) -> Result<PersistedNodeReport> {
+        self.check_pair_owner()?;
+        self.report_persisted(Observation::PendingCopyUpload(upload, source, inventory))
+    }
+
     /// Pin the committed PC-only candidate while waiting for local status
     /// or the peer's GetLSNReply. Neither result is part of the observation.
     pub fn pending_copy_election_report(&self) -> Result<PersistedNodeReport> {
@@ -457,6 +470,7 @@ impl Node {
             observation,
             Observation::Reopening
                 | Observation::Redirect
+                | Observation::PendingCopyUpload(..)
                 | Observation::UnboundCopyElection(..)
                 | Observation::BoundCopyElection
                 | Observation::PendingCopyElection
@@ -501,6 +515,9 @@ impl Node {
                     .then(|| match observation {
                         Observation::Reopening => state.interrupted_secondary_peer(),
                         Observation::Building => state.building_primary_peer(),
+                        Observation::PendingCopyUpload(upload, source, inventory) => self
+                            .ra
+                            .pending_copy_upload_peer(&state.body, upload, source, inventory),
                         Observation::UnboundCopyElection(source, inventory) => self
                             .ra
                             .unbound_copy_election_peer(&state.body, source, inventory),

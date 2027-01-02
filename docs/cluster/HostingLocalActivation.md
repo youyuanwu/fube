@@ -530,6 +530,14 @@ watch without installing a route. If the candidate has already bound
 its peer, use `bound_copy_election_report`. Either way, follow R11w
 after loss. The former Primary need not have installed its own route.
 
+For [R11y](RustRaPort.md#r11y-candidate-node-loss-before-upload-acknowledgment),
+the former Primary's upload is acknowledged but the candidate's reply
+is pending. After `take_lfum_inventory`, pass the candidate's local
+upload ID and the former Primary's authenticated instance and inventory
+to `pending_copy_upload_report`. The watch does not acknowledge the
+upload. On loss, follow R11w with fresh uploads; never transfer the
+old reply to the replacement.
+
 ### Persisted pair host replacement
 
 After stable P/S admission, [R8g](RustRaPort.md#r8g-configured-pair-app-host-crashes)
