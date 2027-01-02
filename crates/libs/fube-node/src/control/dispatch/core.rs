@@ -173,7 +173,18 @@ impl Core {
             || self.replies.as_slice().windows(2).any(|pair| {
                 pair[0].operation >= pair[1].operation
                     || pair[0].entity != pair[1].entity
-                    || pair[0].effect != pair[1].effect
+                    || match (&pair[0].effect, &pair[1].effect) {
+                        // The first result may be RAP's Dropped replica. Every
+                        // later ticket must echo this same Idle's FM request.
+                        (ra::Effect::RemoveReplicaReply(a), ra::Effect::RemoveReplicaReply(b)) => {
+                            a.unit != b.unit
+                                || a.replica.node != b.replica.node
+                                || a.replica.id != b.replica.id
+                                || a.replica.instance != b.replica.instance
+                                || !node.matches_rap_result(&pair[1])
+                        }
+                        (a, b) => a != b,
+                    }
             })
             || eligibility::fm_obsolete(node, retry)
         {

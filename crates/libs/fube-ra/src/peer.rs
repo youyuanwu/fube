@@ -310,6 +310,7 @@ impl RemoteIdle {
         self.reply.as_ref().is_some_and(|reply| reply.error != 0)
     }
 
+    /// Original completion evidence, not the wire reply to a later FM retry.
     pub fn remove_reply(&self) -> Option<RemoveReplicaReply> {
         let removal = self.removal.as_ref()?;
         removal.fm_request.as_ref()?;
@@ -318,6 +319,24 @@ impl RemoteIdle {
             replica: removal.replica.clone(),
             error: 0,
         })
+    }
+
+    pub fn matches_remove_reply(&self, operation: u64, reply: &RemoveReplicaReply) -> bool {
+        let Some(removal) = &self.removal else {
+            return false;
+        };
+        let Some(request) = removal.fm_request.as_deref() else {
+            return false;
+        };
+        removal.result == Some(0)
+            && reply.error == 0
+            && reply.unit == request.unit
+            && removal.fm_operation.is_some_and(|fm| operation >= fm)
+            && match removal.rap_operation {
+                Some(rap) if operation == rap => reply.replica == removal.replica,
+                Some(rap) if operation < rap => false,
+                _ => reply.replica == request.replica,
+            }
     }
 
     pub fn add_reply(&self) -> Option<AddReplicaReply> {
@@ -1455,6 +1474,36 @@ pub(super) fn start_removal(
 }
 
 impl EntityState {
+    /// An unknown Idle can be acknowledged without creating a live peer or
+    /// completion record. A different incarnation or a member is not absent.
+    pub fn absent_idle(&self, replica: &Replica) -> bool {
+        !self.body.service.persisted
+            && replica.node.id != self.body.replica.node.id
+            && replica.id != self.body.replica.id
+            && replica.id >= 0
+            && replica.instance >= 0
+            && replica.previous_role == NativeReplicaRole::None
+            && ((replica.current_role == NativeReplicaRole::Idle
+                && matches!(
+                    replica.state,
+                    NativeReplicaState::InBuild | NativeReplicaState::Ready
+                ))
+                || (replica.current_role == NativeReplicaRole::None
+                    && !replica.up
+                    && replica.state == NativeReplicaState::Dropped))
+            && !self
+                .remote_idles
+                .iter()
+                .any(|r| r.target.id == replica.node.id)
+            && self.configuration.as_ref().is_none_or(|c| {
+                !c.replicas
+                    .0
+                    .iter()
+                    .any(|r| r.node.id == replica.node.id || r.id == replica.id)
+            })
+            && removable_idle(self, &replica.node)
+    }
+
     /// InDrop is not complete after a RAP error. The original FM removal
     /// still owns the repair Idle until a successful completion arrives.
     pub fn pending_repair_removal(&self) -> Option<&RemoteRemoval> {
@@ -1504,19 +1553,25 @@ pub(super) fn remove_from_fm(
     if body.unit.current.older_than(current.body.unit.current) {
         return Ok(Transition::ignored(Disposition::IgnoredStale));
     }
-    let remote = current
-        .remote_idle(&body.replica.node)
-        .ok_or(Failure::Unsupported("unknown-Idle removal is gated"))?;
     if current.body.replica.current_role != NativeReplicaRole::Primary
         || current.body.replica.state != NativeReplicaState::Ready
+        || !current.body.replica.up
         || current.runtime.is_none()
-        || !removable_idle(current, &remote.target)
-        || peer != Some(&remote.target)
+        || body.unit != current.body.unit
+        || body.service != current.body.service
+        || !removable_idle(current, &body.replica.node)
+        || peer != Some(&body.replica.node)
     {
         return Err(Failure::Unsupported(
             "removal requires the original current Primary and peer",
         ));
     }
+    let Some(remote) = current.remote_idle(&body.replica.node) else {
+        if !current.absent_idle(&body.replica) {
+            return Err(Failure::Unsupported("removal target is not an absent Idle"));
+        }
+        return Ok(echo_removal(current, body));
+    };
     let local_only = remote.reply.is_none() || remote.creation_failed();
     let expected = &remote.body.replica.0.replica;
     if body.replica.node == remote.target && body.replica.instance < expected.instance {
@@ -1540,9 +1595,7 @@ pub(super) fn remove_from_fm(
     // FM may still have InBuild/empty endpoint after losing AddReplicaReply.
     replica.state = expected.state;
     replica.replication_endpoint = expected.replication_endpoint.clone();
-    if body.unit != current.body.unit
-        || body.service != current.body.service
-        || replica != *expected
+    if replica != *expected
         || !(dropped_repair
             || matches!(
                 body.replica.state,
@@ -1568,12 +1621,10 @@ pub(super) fn remove_from_fm(
                 "replacement or manual-removal adoption is gated",
             ));
         }
-        if let Some(reply) = remote.remove_reply() {
-            return Ok(lifecycle::changed(
-                current.clone(),
-                vec![Effect::RemoveReplicaReply(reply)],
-                false,
-            ));
+        if removal.result == Some(0) {
+            // FinishRemoveIdleReplica already removed the live entry. Keep
+            // the original RAP evidence, but answer as an absent Idle.
+            return Ok(echo_removal(current, body));
         }
     }
     if local_only {
@@ -1615,6 +1666,19 @@ pub(super) fn remove_from_fm(
         removal.fm_operation = Some(work.id);
     }
     Ok(transition)
+}
+
+fn echo_removal(current: &EntityState, request: RemoveReplica) -> Transition {
+    let reply = RemoveReplicaReply {
+        unit: current.body.unit.clone(),
+        replica: request.replica,
+        error: 0,
+    };
+    lifecycle::changed(
+        current.clone(),
+        vec![Effect::RemoveReplicaReply(reply)],
+        false,
+    )
 }
 
 pub(super) fn complete_removal(

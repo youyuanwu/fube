@@ -2778,7 +2778,7 @@ impl Node {
             ),
         }
     }
-    /// A cached removal reply belongs to the retry's ticket, but must still
+    /// A removal echo belongs to the retry's ticket, but must still
     /// trace back to this Idle's successful RAP completion on the same Node.
     pub(crate) fn matches_rap_result(&self, result: &ra::Dispatched) -> bool {
         let Some(rap) = self.completed_rap else {
@@ -2792,7 +2792,7 @@ impl Node {
             && result.operation >= rap
             && snapshot.committed.is_some_and(|state| {
                 state.remote_idle(&reply.replica.node).is_some_and(|idle| {
-                    idle.remove_reply().as_ref() == Some(reply)
+                    idle.matches_remove_reply(result.operation, reply)
                         && idle.removal.as_ref().is_some_and(|m| {
                             m.rap_operation == Some(rap)
                                 && m.fm_operation.is_some_and(|op| op < rap)

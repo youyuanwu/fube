@@ -377,13 +377,19 @@ pub(super) async fn recover_removal(
     if cut == Removal::Removing {
         fs::write(primary.work().join("local-idle-removal.release"), b"finish").map_err(err)?;
     }
+    let echo = removal_echo(remove);
+    let held = if cut == Removal::Received {
+        &echo
+    } else {
+        expected
+    };
     pump(primary, voter, |p, v| {
         p.owner.inventory_ready()
             && v.owner.inventory_ready()
             && p.owner
                 .control()
                 .pending_fm_replies()
-                .any(|r| r.matches_remove_replica(expected))
+                .any(|r| r.matches_remove_replica(held))
     })
     .await?;
     assert_eq!(
@@ -412,7 +418,7 @@ pub(super) async fn recover_removal(
         .pending_fm_replies()
         .next()
         .unwrap()
-        .matches_remove_replica(expected));
+        .matches_remove_replica(&echo));
     Ok(())
 }
 
@@ -576,8 +582,7 @@ async fn reject_changed_removal(
     remove: &RemoveReplica,
     before: &[PendingAction],
 ) -> Result<()> {
-    // The original Add descriptor cannot replace the FM's retained down request.
-    assert_eq!(remove.replica.state, NativeReplicaState::Dropped);
+    // A different request for the same incarnation cannot replace the frozen intent.
     let mut changed = remove.clone();
     changed.replica.current_role = NativeReplicaRole::Idle;
     changed.replica.up = true;
@@ -720,7 +725,7 @@ async fn recover_written(
         .pending_fm_replies()
         .next()
         .unwrap()
-        .matches_remove_replica(expected));
+        .matches_remove_replica(&removal_echo(remove)));
     assert_eq!(
         primary
             .owner

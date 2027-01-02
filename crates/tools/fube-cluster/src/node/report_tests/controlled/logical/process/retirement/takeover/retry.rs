@@ -10,6 +10,12 @@ pub(super) async fn interrupted_retry(
     expected: &RemoveReplicaReply,
 ) -> Result<()> {
     let previous = primary.fm_id;
+    let echo = removal_echo(remove);
+    let check_replies = |p: &Participant| {
+        let mut replies = p.owner.control().pending_fm_replies();
+        assert!(replies.next().unwrap().matches_remove_replica(expected));
+        assert!(replies.all(|r| r.matches_remove_replica(&echo)));
+    };
     let pair_ready = |p: &Participant, v: &Participant| {
         p.owner.inventory_ready()
             && v.owner.inventory_ready()
@@ -36,11 +42,7 @@ pub(super) async fn interrupted_retry(
     let pair = primary.owner.pending().actions;
     let ids = [pair[0].id, pair[1].id];
     assert!(pair[0].operation < pair[1].operation);
-    assert!(primary
-        .owner
-        .control()
-        .pending_fm_replies()
-        .all(|r| r.matches_remove_replica(expected)));
+    check_replies(primary);
     reconcile_survivors(primary, voter, stable).await?;
     let fm = primary.fm_id;
     assert!(primary.owner.activate_fm(fm).is_err());
@@ -113,11 +115,7 @@ pub(super) async fn interrupted_retry(
         assert_eq!(&all[..held.len()], held);
         assert!(all[held.len()].operation > held.last().unwrap().operation);
         assert!(primary.owner.control().offers().is_empty());
-        assert!(primary
-            .owner
-            .control()
-            .pending_fm_replies()
-            .all(|r| r.matches_remove_replica(expected)));
+        check_replies(primary);
         if !interrupt {
             primary.owner.activate_fm(fm)?;
             assert_eq!(primary.owner.control().offers(), all[held.len()..]);

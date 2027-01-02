@@ -1,4 +1,4 @@
-//! R12-R25: replacements exit before admission. Keep the two
+//! R12-R26: replacements exit before admission. Keep the two
 //! voters through explicit removal and reassignment, with or without FM loss.
 use super::*;
 
@@ -83,6 +83,8 @@ pub(crate) enum Cut {
     InterruptedUnsentAdd,
     BeforeRemovalCopy,
     CopyThenInDrop,
+    FrozenInBuild,
+    FrozenReady,
 }
 
 impl Cut {
@@ -102,6 +104,8 @@ impl Cut {
             Self::InterruptedUnsentAdd => (Build::Unsent, Interruption::HeldAdd(HeldAdd::Revoked)),
             Self::BeforeRemovalCopy => (Copying, BeforeRemoval),
             Self::CopyThenInDrop => (Copying, Interruption::BeforeAndDuringRemoval),
+            Self::FrozenInBuild => (Unaccepted, DuringRemoval(Removal::Removing)),
+            Self::FrozenReady => (Accepted, DuringRemoval(Removal::Unsent)),
             Self::Cancelled => (Copying, DuringRemoval(Removal::Cancelled)),
             Self::Removing => (Unaccepted, DuringRemoval(Removal::Removing)),
             Self::Unsent => (Accepted, DuringRemoval(Removal::Unsent)),
@@ -181,7 +185,20 @@ pub(super) async fn exercise(
         .await?;
         assert!(ledger.prepare_node_restart(lost).is_err());
     }
-    let remove = removal_request(ledger, leader, stage, &request, reply)?;
+    let mut remove = removal_request(ledger, leader, stage, &request, reply)?;
+    // An embedding FM can have frozen its request before recording NodeDown.
+    if matches!(cut, Cut::FrozenInBuild | Cut::FrozenReady) {
+        remove.replica = ledger
+            .repair
+            .as_ref()
+            .unwrap()
+            .idle_description()
+            .unwrap()
+            .clone();
+    }
+    let echo = removal_echo(&remove);
+    assert_ne!(expected, echo);
+    let mut final_reply = &expected;
     if before_removal && stage != Build::Unsent {
         cancel_build(ledger)?;
     }
@@ -189,6 +206,9 @@ pub(super) async fn exercise(
         build::cancel_copy(primary, voter, &remove).await?;
     }
     if let Interruption::HeldAdd(point) = interruption {
+        if point == HeldAdd::Revoked {
+            final_reply = &echo;
+        }
         let late = Box::pin(takeover::remove_exited_add(
             primary, voter, &exited, &survivors, &request, &remove, point,
         ))
@@ -217,6 +237,7 @@ pub(super) async fn exercise(
             .await?;
             assert_eq!(pending_drop(ledger, &request)?, remove.replica);
         } else {
+            final_reply = &echo;
             Box::pin(takeover::recover_removal(
                 primary,
                 voter,
@@ -241,9 +262,10 @@ pub(super) async fn exercise(
         primary.input(message()?).await?;
         receive_removal(ledger, lost, primary, voter, &expected).await?;
         primary.input(message()?).await?;
+        final_reply = &echo;
     }
-    receive_removal(ledger, lost, primary, voter, &expected).await?;
-    accept_removal(ledger, &expected)?;
+    let received = receive_removal(ledger, lost, primary, voter, final_reply).await?;
+    accept_removal(ledger, &remove, &received)?;
     assert_eq!(ledger.current_membership()?, survivors);
     if let Interruption::DuringRemoval(point) = interruption {
         clear_barriers(&primary.work(), point)?;
@@ -306,29 +328,43 @@ fn removal_request(
     Ok(remove)
 }
 
+fn removal_echo(request: &RemoveReplica) -> RemoveReplicaReply {
+    RemoveReplicaReply {
+        unit: request.unit.clone(),
+        replica: request.replica.clone(),
+        error: 0,
+    }
+}
+
 async fn receive_removal(
     ledger: &mut Ledger,
     lost: usize,
     primary: &mut Participant,
     voter: &mut Participant,
     expected: &RemoveReplicaReply,
-) -> Result<()> {
+) -> Result<RemoveReplicaReply> {
     pump(primary, voter, |p, _| !p.traffic.idle_removals.is_empty()).await?;
-    assert_eq!(&primary.traffic.idle_removals.remove(0), expected);
+    let reply = primary.traffic.idle_removals.remove(0);
+    assert_eq!(&reply, expected);
     assert!(primary.traffic.idle_adds.is_empty());
     assert!(ledger.prepare_node_restart(lost).is_err());
-    Ok(())
+    Ok(reply)
 }
 
-fn accept_removal(ledger: &mut Ledger, expected: &RemoveReplicaReply) -> Result<()> {
+fn accept_removal(
+    ledger: &mut Ledger,
+    request: &RemoveReplica,
+    reply: &RemoveReplicaReply,
+) -> Result<()> {
+    assert!(ledger.matches_pending_removal(request, reply));
     ledger
         .catalog
-        .edit_replica(&expected.unit.id, &expected.replica.node, |record| {
-            assert_eq!(record.description.instance, expected.replica.instance);
+        .edit_replica(&reply.unit.id, &reply.replica.node, |record| {
             assert!(record.flags.pending_remove && !record.description.up);
             assert_eq!(record.description.state, NativeReplicaState::Dropped);
             record.flags.pending_remove = false;
         })?;
+    assert!(!ledger.matches_pending_removal(request, reply));
     ledger.repair_history.push(ledger.repair.take().unwrap());
     Ok(())
 }

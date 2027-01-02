@@ -5151,6 +5151,29 @@ impl Ledger {
         Ok(body)
     }
 
+    // SF clears IsPendingRemove for a successful reply to this lifetime.
+    // The reply may describe RAP's original removal or an already absent Idle.
+    pub(crate) fn matches_pending_removal(
+        &self,
+        request: &RemoveReplica,
+        reply: &RemoveReplicaReply,
+    ) -> bool {
+        let target = &request.replica;
+        reply.error == 0
+            && reply.unit == request.unit
+            && reply.replica.node == target.node
+            && reply.replica.id == target.id
+            && reply.replica.instance == target.instance
+            && self
+                .catalog
+                .replica(&request.unit.id, &target.node)
+                .is_some_and(|record| {
+                    record.flags.pending_remove
+                        && record.description.id == target.id
+                        && record.description.instance == target.instance
+                })
+    }
+
     fn repair_removal_reply(&mut self, index: usize, body: RemoveReplicaReply) -> Result<()> {
         let primary = self.primary_index();
         let repair = self.repair.as_ref().ok_or("unsolicited repair removal")?;
@@ -5158,44 +5181,19 @@ impl Ledger {
             .cancellation
             .as_ref()
             .ok_or("repair was not cancelled")?;
-        let expected = &cancellation.body;
         if index != primary
             || repair.unknown
             || cancellation.unknown
-            || body.unit != expected.unit
-            || body.replica.node != expected.replica.node
-            || body.replica.id != expected.replica.id
-            || body.replica.instance != expected.replica.instance
-            || body.error != 0
+            || cancellation.reply.is_some()
+            || !self.matches_pending_removal(&cancellation.body, &body)
         {
             return Ok(());
         }
         let restart = if repair.base.is_some() {
-            // An unopened Idle can echo the request without RAP removal.
-            // It does not prove the destination had started this copy.
-            if body.replica == expected.replica
-                || (expected.replica.state == NativeReplicaState::Ready
-                    && body.replica.replication_endpoint != expected.replica.replication_endpoint)
-            {
-                return Ok(());
-            }
             Some(self.fenced_restart_idle()?)
         } else {
             None
         };
-        let mut replica = expected.replica.clone();
-        replica.state = NativeReplicaState::Dropped;
-        replica.replication_endpoint = body.replica.replication_endpoint.clone();
-        if body.replica != replica || replica.replication_endpoint.is_empty() {
-            return Err("repair RemoveReplicaReply changed the cancelled Idle".into());
-        }
-        if cancellation
-            .reply
-            .as_ref()
-            .is_some_and(|previous| previous != &body)
-        {
-            return Err("repair removal completion changed after acceptance".into());
-        }
         self.catalog
             .edit_replica(&body.unit.id, &body.replica.node, |replica| {
                 replica.flags.pending_remove = false
@@ -6681,7 +6679,7 @@ impl Ledger {
         if self.repair.as_ref().is_some_and(|r| r.build.cancelled) {
             return self.repair_removal_reply(index, body);
         }
-        let Some(removal) = &mut self.idle_removal else {
+        let Some(removal) = &self.idle_removal else {
             return Ok(());
         };
         if index != 0
@@ -6689,37 +6687,15 @@ impl Ledger {
             || removal.reply.is_some()
             || self.placements[0].observed != Observed::Running
             || self.placements.iter().any(|p| !p.link_alive)
-            || body.unit != removal.body.unit
-            || body.replica.node != removal.body.replica.node
-            || body.replica.id != removal.body.replica.id
-            || body.replica.instance != removal.body.replica.instance
-            || body.error != 0
+            || !self.matches_pending_removal(&removal.body, &body)
         {
             return Ok(());
-        }
-        let echoed_creation = removal.body.replica.state == NativeReplicaState::InBuild
-            && removal.body.replica.replication_endpoint.is_empty()
-            && body.replica == removal.body.replica;
-        if !echoed_creation
-            && (removal.failed_creation
-                || body.replica.current_role != NativeReplicaRole::Idle
-                || body.replica.previous_role != NativeReplicaRole::None
-                || body.replica.state != NativeReplicaState::Dropped
-                || !body.replica.up
-                || body.replica.version != removal.body.replica.version
-                || !body.replica.service_endpoint.is_empty()
-                || body.replica.replication_endpoint.is_empty()
-                || (!removal.body.replica.replication_endpoint.is_empty()
-                    && body.replica.replication_endpoint
-                        != removal.body.replica.replication_endpoint))
-        {
-            return Err("RemoveReplicaReply is not the original removed Idle".into());
         }
         self.catalog
             .edit_replica(&body.unit.id, &body.replica.node, |record| {
                 record.flags.pending_remove = false
             })?;
-        removal.reply = Some(body);
+        self.idle_removal.as_mut().expect("validated removal").reply = Some(body);
         Ok(())
     }
     pub fn idle_removal_retry(&mut self, index: usize, now: Instant) -> Option<RemoveReplica> {

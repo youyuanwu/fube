@@ -1034,10 +1034,10 @@ The [scenario FM](../../crates/tools/fube-cluster/src/fm.rs) requires
 explicit `cancel_rebuild` naming the pending operation. Cancelling the
 copy stream is not proof of replicator removal. As in
 `fm/FailoverUnitMessageProcessor.cpp::RemoveReplicaReplyProcessor`, the
-exact pending removal needs a successful reply. Fube also requires the
-current Primary, matching FT and an opened Idle's replication endpoint.
-An unopened creation echo, a stale reply or a late `AddReplicaReply`
-cannot complete the operation. A lost reply retries the same removal.
+exact pending removal needs a successful reply from the current Primary
+for the matching FT and replica lifetime. A stale reply or late
+`AddReplicaReply` cannot complete the operation. After a lost reply,
+the retry can return the [absent-Idle echo](#r26-idempotent-idle-removal).
 
 After completion the old build is cancelled. The failed Idle, not the
 original member, is now the predecessor for another explicit rebuild.
@@ -1085,7 +1085,7 @@ contains that exact live Ready Idle.
 
 If `node_down` arrives first, the failure and explicit `cancel_rebuild`
 use the accepted replica and endpoint, not the InBuild request. Removal
-retries retain that identity. A different endpoint or a duplicate build
+retries retain that identity. A stale incarnation or a duplicate build
 reply cannot release the pending removal. The [R5s recovery sequence](#r5s-node-loss-during-idle-copy)
 then reconciles the failed Idle at the unchanged two-member epoch. Once
 admission starts, the Idle cancellation path is blocked.
@@ -1093,7 +1093,7 @@ admission starts, the Idle cancellation path is blocked.
 The [process case](../../crates/tools/fube-cluster/src/tests/restart.rs)
 commits a real `AddReplicaReply`, stops before starting reconfiguration,
 and kills the destination. It loses the first successful removal reply,
-rejects a foreign endpoint, retries removal and verifies fresh copy and
+rejects a foreign Node instance, verifies the retry echo, fresh copy and
 replication. Model checks reject stale catalog state before admission and
 refuse Idle cancellation after admission has started.
 
@@ -1886,6 +1886,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R23. [FM retry of a pending Idle removal](ExternalRaDispatch.md#r23-fm-retry-of-a-pending-idle-removal) | Report InDrop as Dropped/down after cancellation or RAP error, then retry the pending FM removal. | The FM's down descriptor identifies the lifetime; the Primary retains the opened RAP endpoint. Inventory is not a removal ACK. |
 | R24. [FM removal instead of Add replay](ExternalRaDispatch.md#r24-fm-removal-instead-of-add-replay) | The successor sends `RemoveReplica` for a down repair Idle with a held Add success. | Committed removal makes the Add obsolete. A delayed Add cannot admit the Idle or acknowledge removal. |
 | R25. [FM-owned repair retirement](ExternalRaDispatch.md#r25-fm-owned-repair-retirement) | Use the FM's pending Dropped/down request across all volatile 3/2 retirement cases. | A fresh FM command retries unfinished RAP work. No host-local retry is needed. |
+| R26. [Idempotent Idle removal](#r26-idempotent-idle-removal) | Echo the incoming descriptor when the Idle is absent, including after successful RAP removal. | Validate the original RAP result and each retry echo by operation, not by equality of successive replies. |
 
 For each increment, port native state-machine cases with the same starting
 state, inputs, timers, committed state and outgoing actions. Use a scripted
@@ -3889,7 +3890,7 @@ and a second former-Primary loss remain unqualified.
 **Volatile 3/2 `LogicalNode`, not persisted restart.** After
 [R10](#r10-replay-after-peer-exit) removes A.1 or promotes B, voters B and C
 remain at epoch E. The replacement A.2 opens as an Idle but dies before
-admission. B retains its `RemoteIdle` to replay `RemoveReplicaReply`.
+admission. B retains its `RemoteIdle` as removal evidence, not a live member.
 An Add for A.3 on the same Node ID misses the exact Node instance lookup.
 Simply appending A.3 would leave two records for E: the unchanged Primary selects only
 the Ready, unremoved Idle, but the promoted Primary counts both at
@@ -3929,12 +3930,36 @@ Report InDrop as Dropped/down while keeping removal pending. After the
 generation exchange and activation, the successor FM retries the exact
 `RemoveReplica`. [RA](../../crates/libs/fube-ra/src/peer.rs) rechecks the
 retained request and peer at execution. A late successful completion wins
-over the retry, which then returns the cached result.
+over the retry, which then echoes the request for the absent Idle.
 
 `RemoteRemoval` retains the applied FM operation independently of the RAP
 completion and the successor's replay ticket. The [takeover cases](ExternalRaDispatch.md#r13-fm-takeover-during-repair-idle-retirement)
 require all three before exposing a regenerated reply. The R12 gates for
 replacing the retired Idle and admitting a new voter are unchanged.
+
+#### R26. Idempotent Idle removal
+
+Follow `ReconfigurationAgent::RemoveReplicaMessageProcessor` and
+`ReplicatorRemoveIdleReplicaReplyHandler` in OpenSF. The first successful
+RAP completion returns the opened replica's Dropped description. Once
+removed, the Idle is absent from membership. A valid `RemoveReplica`
+retry returns the incoming description, without another application
+removal. This can be Ready, InBuild without an endpoint, or the FM's
+Dropped/down record. Preserve authority, epoch, lifetime and voter guards.
+
+Keep volatile removal evidence separate from the wire response. A held
+result requires the exact peer-exit grant and proof of successful RAP
+completion. Validate each result against its own operation, including
+interrupted FIFO prefixes. Only the applied successor command's echo
+can supersede the held result. Add and configuration equality requirements
+are unchanged.
+
+After stale-message checks, FM clears only a matching pending removal on
+success. It must not infer the original RAP result from the echo, require
+the original endpoint on a retry, or treat receipt as destination deletion.
+Qualify ordinary retries, both Primary histories, repeated takeover,
+late messages after rebind and rejection of conflicting evidence. See
+[the downstream proposal](https://github.com/youyuanwu/kuberic/pull/247).
 
 #### Action inventory and ownership
 

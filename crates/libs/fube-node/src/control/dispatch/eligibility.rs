@@ -328,17 +328,19 @@ pub(super) fn fm_obsolete(node: &Node, reply: &ra::Dispatched) -> bool {
             || snapshot.committed.as_ref().is_none_or(|state| {
                 state.phase != ra::Phase::Ready
                     || (!state.fm_primary && (removing || !state.persisted_build_primary()))
-                    || state
-                        .remote_idle(&body.replica.node)
-                        .and_then(|remote| {
-                            if removing {
-                                remote.remove_reply()
-                            } else {
-                                remote.add_reply()
-                            }
-                        })
-                        .as_ref()
-                        != Some(body)
+                    || match state.remote_idle(&body.replica.node) {
+                        Some(remote) if removing => {
+                            !remote.matches_remove_reply(reply.operation, body)
+                        }
+                        Some(remote) => remote.add_reply().as_ref() != Some(body),
+                        None => {
+                            !removing
+                                || body.error != 0
+                                || body.unit != state.body.unit
+                                || !node.executor().is_peer(&body.replica.node)
+                                || !state.absent_idle(&body.replica)
+                        }
+                    }
             })
         {
             return true;

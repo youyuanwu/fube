@@ -227,7 +227,7 @@ impl LogicalNode {
             let (body, header) = payload.clone().into_parts()?;
             header == link.generation() && &body == expected
         } else {
-            self.inner.exact_replay(&frame, Some(&held.effect))?
+            self.inner.exact_replay(&frame, Some(held))?
         };
         if replay.command.is_some() || !exact {
             return Err("expected the exact completed FM intent".into());

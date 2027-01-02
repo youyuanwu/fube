@@ -1243,8 +1243,8 @@ Both Primary histories retain the fenced A.2 placement and the two voters at E.
 1. Reconcile both inventories. The drained Primary has no held result to
    authorize or supersede. Activate it directly; the old action ID cannot
    be sent again. The successor retries the exact retained `RemoveReplica`
-   as ordinary FM input. RA returns the cached success under a new operation
-   and action ID without repeating RAP removal.
+   as ordinary FM input. RA echoes the request under a new operation and
+   action ID without repeating RAP removal.
 2. In the Ready case, lose the successor before it sends that regenerated
    reply. Now there **is** an unsent action. Use the [R13 protocol](#r13-fm-takeover-during-repair-idle-retirement)
    with its ID. The [Node](../../crates/libs/fube-node/src/local.rs) checks
@@ -1265,7 +1265,8 @@ can collect the retry's result after revocation.
 
 1. Negotiate a strictly newer FM generation. Wait for both survivors to be
    inventory-ready and reconcile both inventories as in R13. Verify two
-   matching `RemoveReplicaReply` actions in FIFO order.
+   `RemoveReplicaReply` actions for the same lifetime in FIFO order: the
+   original RAP result followed by the retry's descriptor echo.
 2. Call `authorize_interrupted_removal_after_peer_exit(binding, [original,
    retry], closed, &placement)` with the same physical exit evidence. The
    [dispatch core](../../crates/libs/fube-node/src/control/dispatch/core.rs)
@@ -1292,8 +1293,8 @@ repeat the inventory and exit checks. The [logical owner](../../crates/libs/fube
 retains the IDs proven before the last submission and the revoked
 candidate's command ID. The new list must be exactly that prefix plus
 the result of that command. The [core](../../crates/libs/fube-node/src/control/dispatch/core.rs)
-checks increasing operation IDs, the same entity and typed reply, the
-original RAP completion and the latest applied ticket. Activation retires
+checks increasing operation IDs, the same entity and lifetime, the
+original RAP completion, each retry echo and the latest applied ticket. Activation retires
 the entire verified prefix at once and exposes only the fresh reply.
 
 `LogicalNode::MAX_INTERRUPTED_REMOVAL_ACTIONS` is one less than the
@@ -1454,9 +1455,38 @@ For [R13 cancellation](#r13-fm-takeover-during-repair-idle-retirement),
 host-local retry command. After inventory reconciliation and activation,
 the successor sends the exact pending `RemoveReplica` in its own generation.
 Each retry of unfinished work has a fresh FM operation. If successful RAP
-completion won the race, RA replies from the cached result instead of
+completion won the race, RA echoes the incoming descriptor instead of
 repeating removal. Neither path permits a stale lifetime to complete a
 later repair at the same epoch.
+
+## R26. Idempotent removal across FM handover
+
+The [Primary RA](../../crates/libs/fube-ra/src/peer.rs) retains the original
+RAP removal operation and Dropped description as evidence, not as the
+response to a duplicate request. Once the Idle is absent, `RemoveReplica`
+returns success with the request's replica description. This applies to
+ordinary retries and to the successor's exact retry after physical exit.
+An unknown, bound non-member can also be acknowledged without creating
+an Idle or recording a RAP completion.
+
+| Reply operation | Required successful description |
+|---|---|
+| Original RAP completion | Opened replica with state Dropped and the original replication endpoint |
+| Later FM retry | Exact frozen request, including Ready with endpoint, InBuild without endpoint, or Dropped/down |
+
+The [dispatch core](../../crates/libs/fube-node/src/control/dispatch/core.rs)
+checks each result by its operation and preserves the same entity, lifetime,
+FIFO prefix and applied command checks. An echo without RAP evidence cannot
+authorize logical replay. Only removal allows different successive reply
+bodies. Rebinding stays blocked until the fresh reply leaves the Node;
+the host still requires FM acceptance and independent exit evidence.
+
+The [process cases](../../crates/tools/fube-cluster/src/node/report_tests/controlled/logical/process/retirement/takeover.rs)
+cover both Primary histories, including the frozen requests in
+[youyuanwu/kuberic#247](https://github.com/youyuanwu/kuberic/pull/247).
+The [FM](../../crates/tools/fube-cluster/src/fm.rs) checks success against
+the pending lifetime after source and stale-message checks. It does not
+use the echoed endpoint or state to infer application removal or deletion.
 
 ## Downstream integration: Kuberic
 

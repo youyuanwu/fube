@@ -148,9 +148,11 @@ async fn fm_removal_retry_requires_the_exact_pending_lifetime() {
     )
     .await;
     let reply = effects(&executor);
-    assert!(matches!(reply.as_slice(), [Effect::RemoveReplicaReply(_)]));
+    assert!(
+        matches!(reply.as_slice(), [Effect::RemoveReplicaReply(r)] if r.replica == completion.remote)
+    );
     run(&executor, retry()).await;
-    assert_eq!(effects(&executor), reply);
+    assert_eq!(effects(&executor), removal_echo(&pending_drop(&old)));
 
     // The next failed repair shares the epoch, but neither the old FM
     // retry nor a late success can complete its pending removal.
@@ -257,7 +259,7 @@ async fn retired_repair_idle_is_replaced_only_by_a_fresh_fm_add() {
         );
         reject(&executor, fm_add_idle(next.clone())).await;
         run(&executor, fm_remove_idle(old.clone())).await;
-        assert_eq!(effects(&executor), reply);
+        assert_eq!(effects(&executor), removal_echo(&old));
         let before = state(&executor);
         executor
             .replace_peer_after_fencing(&old.replica.node, next.replica.node.clone())
