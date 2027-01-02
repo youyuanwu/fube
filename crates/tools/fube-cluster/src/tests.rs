@@ -543,8 +543,6 @@ fn repair_lfum_inventory(cancelled: bool) {
     previous.replicas.0.retain(|r| r.current_role.is_active());
     for r in &mut previous.replicas.0 {
         r.previous_role = NativeReplicaRole::None;
-        r.first_lsn = 1;
-        r.last_lsn = 8;
         if r.current_role == NativeReplicaRole::Primary { r.service_endpoint = "127.0.0.1:12349".into(); }
     }
     ledger.configuration_reply(primary, previous.clone()).unwrap();
@@ -1341,8 +1339,6 @@ fn spare_restoration_after_failover_requires_the_exact_processed_removed_primary
             reply.replicas.0.retain(|r| r.current_role.is_active());
             for r in &mut reply.replicas.0 {
                 r.previous_role = NativeReplicaRole::None;
-                r.first_lsn = 1;
-                r.last_lsn = 1;
                 r.service_endpoint = if r.current_role == NativeReplicaRole::Primary { "127.0.0.1:12349".into() } else { String::new() };
             }
             ledger.configuration_reply(1, reply.clone()).unwrap();
@@ -1426,8 +1422,6 @@ fn sequential_spare_cycles_use_latest_membership_and_fence_history_and_further_l
                     reply.replicas.0.retain(|r| r.current_role.is_active());
                     for r in &mut reply.replicas.0 {
                         r.previous_role = NativeReplicaRole::None;
-                        r.first_lsn = 1;
-                        r.last_lsn = 1;
                         r.service_endpoint = if r.current_role == NativeReplicaRole::Primary { "127.0.0.1:12349".into() } else { String::new() };
                     }
                     ledger.configuration_reply(ledger.primary_index(), reply).unwrap();
@@ -1530,7 +1524,7 @@ fn configured_failover_removes_down_members_only_above_minimum() {
 }
 
 #[test]
-fn configured_failover_redirects_only_exact_native_progress_and_replays_legacy_reply() {
+fn configured_failover_redirects_only_exact_native_progress_and_ignores_stale_reports() {
     let mut ledger = configured_ledger(5, 3);
     let service = ledger.placements[0].observed_body().unwrap().service;
     let lost_secondary = stateful_loss_report(&ledger.placements[4]);
@@ -1539,16 +1533,20 @@ fn configured_failover_redirects_only_exact_native_progress_and_replays_legacy_r
     ledger.report(0, &loss).unwrap();
     let intent = ledger.start_primary_failover(Instant::now()).unwrap().unwrap();
     let mut change = intent.configuration.clone();
+    for r in &mut change.replicas.0 {
+        r.previous_role = NativeReplicaRole::None;
+    }
     let selected = change.replicas.0.iter_mut().find(|r| r.node == ledger.placements[2].launch.node).unwrap();
     selected.first_lsn = 1;
     selected.last_lsn = 9;
-    for invalid in 0..5 {
+    for invalid in 0..6 {
         let mut bad = change.clone();
         match invalid {
             0 => bad.replicas.0[2].instance += 1,
             1 => bad.unit.current.configuration += 1,
             2 => { bad.replicas.0[1].first_lsn = 1; bad.replicas.0[1].last_lsn = 10; },
             3 => bad.service.minimum = 1,
+            4 => bad.replicas.0[1].previous_role = NativeReplicaRole::Secondary,
             _ => { bad.replicas.0[2].first_lsn = -1; bad.replicas.0[2].last_lsn = -1; },
         }
         assert!(ledger.change_configuration(1, bad, Instant::now()).unwrap().is_none());
@@ -1559,18 +1557,26 @@ fn configured_failover_redirects_only_exact_native_progress_and_replays_legacy_r
     assert_eq!(ledger.swap.as_ref().unwrap().body.configuration.service, service);
     assert_eq!(ack.unit.previous, intent.configuration.unit.previous);
     assert!(ack.unit.current.configuration > intent.configuration.unit.current.configuration);
-    assert_eq!(ledger.change_configuration(1, change, Instant::now()).unwrap(), Some(ack));
+    let redirected = ledger.swap.as_ref().unwrap().body.clone();
+    let stale_at = Instant::now() + Duration::from_secs(10);
+    assert!(ledger.change_configuration(1, change, stale_at).unwrap().is_none());
     assert_eq!(ledger.configuration_status()["candidate_redirections"].as_array().unwrap().len(), 1);
     ledger.report(4, &lost_secondary).unwrap();
     assert_eq!(ledger.configuration_status()["state"], "pending");
-    let next = ledger.configuration_retry(Instant::now() + Duration::from_secs(11)).unwrap();
+    let next = ledger.configuration_retry(stale_at + Duration::from_secs(1)).unwrap();
+    assert_eq!(next, redirected);
+    for (r, old) in next.configuration.replicas.0.iter().zip(&intent.configuration.replicas.0) {
+        assert_eq!(r.previous_role, old.previous_role);
+        let range = if !r.up { (0, -1) } else if r.current_role == NativeReplicaRole::Primary { (1, 9) } else { (-1, -1) };
+        assert_eq!((r.first_lsn, r.last_lsn), range);
+    }
     let mut reply = ConfigurationReply { unit: next.configuration.unit, replicas: next.configuration.replicas, error: 0 };
     reply.unit.previous = Epoch::default();
     reply.replicas.0.retain(|r| r.current_role.is_active());
     for r in &mut reply.replicas.0 {
         r.previous_role = NativeReplicaRole::None;
-        r.first_lsn = 1;
-        r.last_lsn = 9;
+        r.first_lsn = -1;
+        r.last_lsn = -1;
         r.service_endpoint = if r.current_role == NativeReplicaRole::Primary { "127.0.0.1:12349".into() } else { String::new() };
     }
     ledger.configuration_reply(1, reply.clone()).unwrap();
@@ -1645,7 +1651,7 @@ fn primary_loss_supersedes_only_unreplaced_secondary_removal_and_preserves_pc_cc
             reply.replicas.0.retain(|r| r.current_role.is_active());
             for r in &mut reply.replicas.0 {
                 r.previous_role = NativeReplicaRole::None;
-                if r.up { r.first_lsn=1; r.last_lsn=8; r.service_endpoint.clear(); }
+                if r.up { r.service_endpoint.clear(); }
                 if r.current_role == NativeReplicaRole::Primary { r.service_endpoint="127.0.0.1:12349".into(); }
             }
             ledger.configuration_reply(2,reply).unwrap();
@@ -1765,7 +1771,6 @@ fn removal_supersession_lfum_preserves_known_views_and_cannot_supply_quorum_or_c
             completed.replicas.0.retain(|r| r.current_role.is_active());
             for r in &mut completed.replicas.0 {
                 r.previous_role = NativeReplicaRole::None;
-                if r.up { r.first_lsn = 1; r.last_lsn = 8; }
                 if r.current_role == NativeReplicaRole::Primary { r.service_endpoint = "127.0.0.1:12349".into(); }
             }
             ledger.configuration_reply(2, ConfigurationReply { unit: completed.unit, replicas: completed.replicas, error: 0 }).unwrap();
@@ -1816,7 +1821,7 @@ fn sequential_restoration_keeps_partial_membership_exact_and_fences_additional_l
             completed.replicas.0.retain(|r| r.current_role.is_active());
             for r in &mut completed.replicas.0 {
                 r.previous_role=NativeReplicaRole::None;
-                if r.up { r.first_lsn=1;r.last_lsn=8;r.service_endpoint.clear(); }
+                if r.up { r.service_endpoint.clear(); }
                 if r.current_role==NativeReplicaRole::Primary {r.service_endpoint="127.0.0.1:12349".into();}
             }
             ledger.configuration_reply(2,completed).unwrap();
@@ -1918,7 +1923,7 @@ fn minimum_restoration_builds_removed_placement_before_combined_removal_admissio
             completed.replicas.0.retain(|r|r.current_role.is_active());
             for r in &mut completed.replicas.0 {
                 r.previous_role=NativeReplicaRole::None;
-                if r.up {r.first_lsn=1;r.last_lsn=8;r.service_endpoint.clear();}
+                if r.up { r.service_endpoint.clear(); }
                 if r.current_role==NativeReplicaRole::Primary {r.service_endpoint="127.0.0.1:12349".into();}
             }
             let base=completed.clone();
@@ -2089,8 +2094,6 @@ fn primary_repair_requires_fresh_host_owned_build_and_exact_final_membership() {
         reply.replicas.0.retain(|r| r.current_role.is_active());
         for r in &mut reply.replicas.0 {
             r.previous_role = NativeReplicaRole::None;
-            r.first_lsn = 1;
-            r.last_lsn = 8;
             if r.current_role == NativeReplicaRole::Primary { r.service_endpoint = "127.0.0.1:12349".into(); }
         }
         ledger.configuration_reply(1, reply).unwrap();
@@ -2181,8 +2184,6 @@ fn primary_repair_requires_fresh_host_owned_build_and_exact_final_membership() {
             reply.replicas.0.retain(|r| r.current_role.is_active());
             for r in &mut reply.replicas.0 {
                 r.previous_role = NativeReplicaRole::None;
-                r.first_lsn = 1;
-                r.last_lsn = 8;
                 r.service_endpoint = if r.current_role == NativeReplicaRole::Primary { "127.0.0.1:12351".into() } else { String::new() };
             }
             ledger.configuration_reply(0, reply).unwrap();
@@ -2233,8 +2234,6 @@ fn primary_failover_requires_matched_loss_and_both_survivors_and_ignores_old_los
     reply.replicas.0.retain(|r| r.current_role.is_active());
     for r in &mut reply.replicas.0 {
         r.previous_role = NativeReplicaRole::None;
-        r.first_lsn = 1;
-        r.last_lsn = 8;
         if r.current_role == NativeReplicaRole::Primary { r.service_endpoint = "127.0.0.1:12349".into(); }
     }
     let mut partial = reply.clone();
@@ -5518,6 +5517,9 @@ async fn configured_candidate_redirection_routes_new_epoch_and_rejects_deprecate
         let intent = cluster.ledger.start_primary_failover(Instant::now())?.ok_or("missing failover intent")?;
         // Inject a native FM input; RA's actual history selection is tested in its model suite.
         let mut change = intent.configuration;
+        for r in &mut change.replicas.0 {
+            r.previous_role = NativeReplicaRole::None;
+        }
         let selected = change.replicas.0.iter_mut().find(|r| r.node == cluster.children[2].launch.node).unwrap();
         selected.first_lsn = 1;
         selected.last_lsn = 1;

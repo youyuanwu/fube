@@ -1342,18 +1342,6 @@ impl Ledger {
         else {
             return Ok(None);
         };
-        if self.candidate_changes.iter().any(|previous| {
-            previous == &body
-                && previous.replicas.0.iter().any(|r| {
-                    r.current_role == NativeReplicaRole::Primary
-                        && r.node == self.placements[index].launch.node
-                })
-        }) {
-            return Ok(Some(FailoverUnitReply {
-                unit: swap.body.configuration.unit.clone(),
-                error: 0,
-            }));
-        }
         if swap.reply.is_some()
             || index != self.transition_primary_index()
             || body.unit != swap.body.configuration.unit
@@ -1365,19 +1353,15 @@ impl Ledger {
         }
         let mut selected = None;
         for expected in &swap.body.configuration.replicas.0 {
-            let actual: Vec<_> = body
-                .replicas
-                .0
-                .iter()
-                .filter(|r| r.node == expected.node)
-                .collect();
-            let [actual] = actual.as_slice() else {
+            let mut matching = body.replicas.0.iter().filter(|r| r.node == expected.node);
+            let Some(actual) = matching.next() else {
                 return Ok(None);
             };
-            let mut normalized = (*actual).clone();
-            normalized.first_lsn = expected.first_lsn;
-            normalized.last_lsn = expected.last_lsn;
-            if normalized != *expected {
+            let mut projected = expected.clone();
+            projected.previous_role = NativeReplicaRole::None;
+            projected.first_lsn = actual.first_lsn;
+            projected.last_lsn = actual.last_lsn;
+            if matching.next().is_some() || projected != *actual {
                 return Ok(None);
             }
             if actual.last_lsn >= 0 {
@@ -1388,7 +1372,7 @@ impl Ledger {
                 {
                     return Ok(None);
                 }
-                selected = Some(actual.node.clone());
+                selected = Some(actual);
             } else if actual.first_lsn != -1 || actual.last_lsn != -1 {
                 return Ok(None);
             }
@@ -1411,11 +1395,14 @@ impl Ledger {
             if r.current_role == NativeReplicaRole::Primary {
                 r.current_role = NativeReplicaRole::Secondary;
             }
-            if r.node == selected {
+            if r.node == selected.node {
                 r.current_role = NativeReplicaRole::Primary;
+                r.first_lsn = selected.first_lsn;
+                r.last_lsn = selected.last_lsn;
+            } else {
+                r.first_lsn = if r.up { -1 } else { 0 };
+                r.last_lsn = -1;
             }
-            r.first_lsn = -1;
-            r.last_lsn = -1;
         }
         self.catalog.apply_configuration(&next.configuration)?;
         for p in &mut self.placements {
@@ -6153,12 +6140,13 @@ impl Ledger {
             }
             if actual != *expected
                 || r.previous_role != NativeReplicaRole::None
-                || (r.up
-                    && if same_primary_node_down {
-                        r.first_lsn != expected.first_lsn || r.last_lsn != expected.last_lsn
-                    } else {
-                        r.first_lsn < 0 || r.last_lsn < 0
-                    })
+                || if failover {
+                    (r.first_lsn, r.last_lsn) != (-1, -1)
+                } else if r.up && same_primary_node_down {
+                    r.first_lsn != expected.first_lsn || r.last_lsn != expected.last_lsn
+                } else {
+                    r.up && (r.first_lsn < 0 || r.last_lsn < 0)
+                }
             {
                 return Ok(());
             }

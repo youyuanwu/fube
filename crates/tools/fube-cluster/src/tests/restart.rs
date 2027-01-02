@@ -4344,12 +4344,6 @@ fn completed(body: &DoReconfiguration) -> ConfigurationReply {
     reply.unit.previous = Epoch::default();
     reply.replicas.0.retain(|r| r.current_role.is_active());
     for replica in &mut reply.replicas.0 {
-        if body.configuration.unit.current.configuration & !0xffff_ffff
-            != body.configuration.unit.previous.configuration & !0xffff_ffff
-        {
-            replica.first_lsn = 0;
-            replica.last_lsn = 0;
-        }
         if replica.current_role != NativeReplicaRole::Primary {
             replica.service_endpoint.clear();
         } else if replica.previous_role != NativeReplicaRole::Primary {

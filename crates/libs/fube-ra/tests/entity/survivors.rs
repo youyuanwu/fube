@@ -74,7 +74,18 @@ async fn open_survivor(
 }
 
 async fn query_pair(candidate: &Executor, peer: &Executor, actions: &[Effect]) -> GetLsnReply {
-    let local = status_completion(actions);
+    query_pair_at(candidate, peer, actions, 8, 8).await
+}
+
+async fn query_pair_at(
+    candidate: &Executor,
+    peer: &Executor,
+    actions: &[Effect],
+    local_last: i64,
+    peer_last: i64,
+) -> GetLsnReply {
+    let mut local = status_completion(actions);
+    local.local.last_lsn = local_last;
     let [_, Effect::PeerGetLsn { target, body }] = actions else {
         panic!("expected local and survivor progress work")
     };
@@ -90,7 +101,8 @@ async fn query_pair(candidate: &Executor, peer: &Executor, actions: &[Effect]) -
         body: body.clone(),
     };
     run(peer, query()).await;
-    let status = status_completion(&effects(peer));
+    let mut status = status_completion(&effects(peer));
+    status.local.last_lsn = peer_last;
     assert_eq!(status.unit, body.unit);
     run(peer, Command::CompleteStatus(Box::new(status))).await;
     let reply = effects(peer);
@@ -108,6 +120,55 @@ fn progress(reply: GetLsnReply) -> Command {
         generation: generation_header(7),
         body: Box::new(reply),
     }
+}
+
+#[tokio::test]
+async fn redirected_survivor_requeries_both_replicas_before_completing_the_new_epoch() {
+    let (store, b, _) = setup(WAIT).await;
+    let (peer_store, c) = open_survivor(&b, 3, 2, 0).await;
+    let first = loss_intent(&b, 2);
+    run(&b, reconfigure(first.clone())).await;
+    let sample = query_pair_at(&b, &c, &effects(&b), 7, 8).await;
+    run(&b, progress(sample)).await;
+    let [Effect::ChangeConfiguration(change)]: [Effect; 1] = effects(&b).try_into().unwrap() else {
+        panic!("expected B to recommend C");
+    };
+    let selected = &change.replicas.0[2];
+    assert_eq!((selected.first_lsn, selected.last_lsn), (1, 8));
+    assert_eq!(selected.previous_role, NativeReplicaRole::None);
+    assert_eq!(selected.current_role, NativeReplicaRole::Secondary);
+
+    let mut next = first;
+    next.unit.current.configuration += 0x1_0000_0001;
+    next.replicas.0[0].first_lsn = 0;
+    next.replicas.0[1].current_role = NativeReplicaRole::Secondary;
+    next.replicas.0[2].current_role = NativeReplicaRole::Primary;
+    next.replicas.0[2].first_lsn = selected.first_lsn;
+    next.replicas.0[2].last_lsn = selected.last_lsn;
+    run(&c, reconfigure(next.clone())).await;
+    let sample = query_pair_at(&c, &b, &effects(&c), 8, 7).await;
+    assert_eq!(sample.replica.unit, next.unit);
+    run(&c, progress(sample)).await;
+    let mut catchup = configured(&effects(&c));
+    assert_eq!(catchup.flags, NativeProxyFlags::CATCH_UP);
+    catchup.local.service_endpoint = "127.0.0.1:12350".into();
+    complete_pair(&c, &b, catchup, false).await;
+    let result = effects(&c);
+    assert!(
+        matches!(result.as_slice(), [Effect::DoReconfigurationReply(reply)]
+        if reply.unit.current == next.unit.current && reply.unit.previous == Epoch::default()
+            && reply.replicas.0.len() == 2 && reply.replicas.0.iter().all(|r|
+                r.previous_role == NativeReplicaRole::None && (r.first_lsn, r.last_lsn) == (-1, -1)))
+    );
+    let promoted = state(&c);
+    let swap = promoted.swap.as_ref().unwrap();
+    assert_eq!(swap.intent, next);
+    assert_eq!(swap.local_progress.as_ref().unwrap().last_lsn, 8);
+    assert_eq!(swap.remote_progress[0].replica.replica.last_lsn, 7);
+    run(&c, reconfigure(next)).await;
+    assert_eq!(effects(&c), result);
+    finish(&peer_store, &c).await;
+    finish(&store, &b).await;
 }
 
 #[tokio::test]

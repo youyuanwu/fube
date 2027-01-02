@@ -40,6 +40,7 @@ impl SwapStage {
         !matches!(
             self,
             Self::Complete
+                | Self::ChangeConfiguration
                 | Self::Superseded
                 | Self::DemoteCancelled
                 | Self::DemoteCompleted
@@ -1234,6 +1235,33 @@ fn stable(body: &Configuration) -> Configuration {
     }
     result
 }
+
+impl EntityState {
+    /// Project the completed Primary result without erasing progress needed by later repair.
+    pub fn completed_swap_reply(&self) -> Option<ConfigurationReply> {
+        let swap = self.swap.as_ref()?;
+        if swap.stage != SwapStage::Complete
+            || swap.error != 0
+            || self.body.replica.current_role != NativeReplicaRole::Primary
+            || self.body.unit != swap.body.unit
+        {
+            return None;
+        }
+        let mut replicas = swap.body.replicas.clone();
+        if swap.ordinary_failover() {
+            for r in &mut replicas.0 {
+                r.first_lsn = -1;
+                r.last_lsn = -1;
+            }
+        }
+        Some(ConfigurationReply {
+            unit: swap.body.unit.clone(),
+            replicas,
+            error: 0,
+        })
+    }
+}
+
 fn get_lsn_request(state: &EntityState, remote: &Replica) -> Effect {
     let swap = state.swap.as_ref().expect("swap");
     Effect::PeerGetLsn {
@@ -1371,11 +1399,11 @@ fn effects(state: &EntityState) -> Vec<Effect> {
             NativeProxyFlags::END_RECONFIGURATION,
         )],
         SwapStage::Complete if state.body.replica.current_role == NativeReplicaRole::Primary => {
-            vec![Effect::DoReconfigurationReply(ConfigurationReply {
-                unit: state.body.unit.clone(),
-                replicas: swap.body.replicas.clone(),
-                error: 0,
-            })]
+            state
+                .completed_swap_reply()
+                .into_iter()
+                .map(Effect::DoReconfigurationReply)
+                .collect()
         }
         SwapStage::Complete => vec![Effect::PeerActivateReply {
             target: swap
@@ -1505,6 +1533,7 @@ fn advance_get_lsn(state: &mut EntityState, config: &NativeConfig) -> Result<()>
     if selected.node != local_node {
         let mut change = swap.body.clone();
         for r in &mut change.replicas.0 {
+            r.previous_role = NativeReplicaRole::None;
             if r.node != selected.node {
                 r.first_lsn = -1;
                 r.last_lsn = -1;
@@ -1750,6 +1779,13 @@ pub(super) fn transition(
                         .current
                         .older_than(body.configuration.unit.current))
             }) {
+                if swap.stage == SwapStage::ChangeConfiguration
+                    && (!from_fm
+                        || body.phase0_duration != i64::MAX
+                        || body.configuration != swap.intent)
+                {
+                    return stale();
+                }
                 if from_fm
                     && swap.failover
                     && failover_update::stale_instance(swap, &body.configuration)

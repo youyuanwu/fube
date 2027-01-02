@@ -7489,17 +7489,16 @@ async fn failover_requires_both_progress_results_history_deactivation_and_final_
     assert!(effects(&executor).is_empty());
     release.send(()).unwrap();
     final_reply.wait(WAIT).await.unwrap();
+    let completed = effects(&executor);
     assert!(
-        matches!(effects(&executor).as_slice(), [Effect::DoReconfigurationReply(reply)]
-        if reply.replicas.0.len() == 2 && reply.replicas.0.iter().all(|r| r.current_role.is_active() && r.previous_role == NativeReplicaRole::None))
+        matches!(completed.as_slice(), [Effect::DoReconfigurationReply(reply)]
+        if reply.replicas.0.len() == 2 && reply.replicas.0.iter().all(|r| r.current_role.is_active()
+            && r.previous_role == NativeReplicaRole::None && (r.first_lsn, r.last_lsn) == (-1, -1)))
     );
     assert_eq!(state(&executor).runtime, original.runtime);
     assert_eq!(state(&executor).usage, original.usage);
     run(&executor, reconfigure(intent.clone())).await;
-    assert!(matches!(
-        effects(&executor).as_slice(),
-        [Effect::DoReconfigurationReply(_)]
-    ));
+    assert_eq!(effects(&executor), completed);
     let promoted = state(&executor);
     let mut target = intent.replicas.0[0].clone();
     target.id += 100;
@@ -8621,6 +8620,10 @@ async fn configured_failover_selects_history_before_lsn_and_redirects_without_pr
                 let [Effect::ChangeConfiguration(change)] = actions.as_slice() else {
                     panic!("native candidate redirection");
                 };
+                for (reported, attempted) in change.replicas.0.iter().zip(&intent.replicas.0) {
+                    assert_eq!(reported.previous_role, NativeReplicaRole::None);
+                    assert_eq!(reported.current_role, attempted.current_role);
+                }
                 assert_eq!(
                     change.replicas.0.iter().filter(|r| r.last_lsn >= 0).count(),
                     1
@@ -8649,7 +8652,18 @@ async fn configured_failover_selects_history_before_lsn_and_redirects_without_pr
                     Command::RetryConfiguration(intent.unit.id.clone()),
                 )
                 .await;
+                assert!(effects(&executor).is_empty());
+                let retained = state(&executor);
+                let mut wrong_phase = reconfigure(intent.clone());
+                let Command::DoReconfiguration { body, .. } = &mut wrong_phase else {
+                    unreachable!()
+                };
+                body.phase0_duration = 1;
+                assert_eq!(run(&executor, wrong_phase).await, Disposition::IgnoredStale);
+                assert!(effects(&executor).is_empty());
+                run(&executor, reconfigure(intent.clone())).await;
                 assert_eq!(effects(&executor), actions);
+                assert_eq!(state(&executor), retained);
             } else {
                 assert_eq!(configured(&actions).flags, NativeProxyFlags::CATCH_UP);
             }

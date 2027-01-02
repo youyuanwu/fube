@@ -1197,7 +1197,7 @@ impl Ledger {
                 };
                 !reply.replicas.0.contains(r)
                     || r.previous_role != NativeReplicaRole::None
-                    || (promotion && (r.first_lsn < 0 || r.last_lsn < 0))
+                    || (promotion && (r.first_lsn, r.last_lsn) != (-1, -1))
                     || !self.placements.iter().any(|p| {
                         p.launch.node == r.node
                             && p.replica == r.id

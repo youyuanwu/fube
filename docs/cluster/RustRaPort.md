@@ -1890,6 +1890,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R24. [FM removal instead of Add replay](ExternalRaDispatch.md#r24-fm-removal-instead-of-add-replay) | The successor sends `RemoveReplica` for a down repair Idle with a held Add success. | Committed removal makes the Add obsolete. A delayed Add cannot admit the Idle or acknowledge removal. |
 | R25. [FM-owned repair retirement](ExternalRaDispatch.md#r25-fm-owned-repair-retirement) | Use the FM's pending Dropped/down request across all volatile 3/2 retirement cases. | A fresh FM command retries unfinished RAP work. No host-local retry is needed. |
 | R26. [Idempotent Idle removal](#r26-idempotent-idle-removal) | Echo the incoming descriptor when the Idle is absent, including after successful RAP removal. | Validate the original RAP result and each retry echo by operation, not by equality of successive replies. |
+| R27. [Redirect before dispatch](#r27-redirect-before-dispatch) | R27a separates a finished recommendation from promotion and aligns volatile failover requests and replies with SF. | R27b-c: qualify logical FM handover between the accepted redirect and its first dispatch. |
 
 For each increment, port native state-machine cases with the same starting
 state, inputs, timers, committed state and outgoing actions. Use a scripted
@@ -4397,6 +4398,37 @@ the original endpoint on a retry, or treat receipt as destination deletion.
 Qualify ordinary retries, both Primary histories, repeated takeover,
 late messages after rebind and rejection of conflicting evidence. See
 [the downstream proposal](https://github.com/youyuanwu/kuberic/pull/247).
+
+#### R27. Redirect before dispatch
+
+[youyuanwu/kuberic#249](https://github.com/youyuanwu/kuberic/pull/249)
+loses the FM, not a replica Node as in R11q. In a volatile 3/2 service,
+A has exited, B recommended C at E1, and FM accepted E2 before C received
+`DoReconfiguration`. E0 is still the last completed membership.
+
+1. **R27a: election and wire semantics.** Follow OpenSF
+   `ra/FailoverUnit.cpp:1355-1383,2902-2917,4153-4188` and
+   `fm/FailoverUnitMessageProcessor.cpp:529-660`. Report attempted CC roles
+   with PC roles None and only C's range. Revert B without rolling back E1.
+   Only a repeated E1 request replays that result; a delayed E1 report at
+   E2 is stale. Keep E0 as PC, advance CC by `0x1_0000_0001`, and carry C's
+   range in E2. A down member's `[0,-1]` is not progress. SF issues fresh
+   queries but can count supplied LSNs (`ra/FailoverUnit.cpp:2971-3011`).
+   Fube deliberately requires fresh local and peer results for this pair.
+   Keep election evidence separate from the successful final reply, which
+   contains only current members, no PC and invalid LSNs.
+2. **R27b: logical route only (planned).** Admit a drained, successful
+   recommendation from the original open Ready Secondary. Recheck the
+   exact admission, failed Primary, live peer, progress, restored roles,
+   grant and bindings at upload and activation. Reject queued, held,
+   in-flight or uncertain delivery, unresolved lifecycle work, data loss,
+   planned swaps and persisted replicas. Do not relax ordinary rebind or
+   treat the recommendation as a completed promotion.
+3. **R27c: process qualification (planned).** Exercise both survivor orders
+   across retry intervals, one acknowledged LFUM per survivor, explicit E1
+   replay and one fresh E2 election at C. Reject stale or conflicting
+   evidence. Kuberic owns the accepted decision, exit proof, comparison of
+   both histories and dispatch barrier. Neither LFUM nor its ACK is a vote.
 
 #### Action inventory and ownership
 
