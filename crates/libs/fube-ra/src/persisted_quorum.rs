@@ -1,4 +1,4 @@
-//! One fenced Primary loss from a completed persisted 3/2 admission.
+//! Fenced Primary loss from the latest completed persisted 3/2 admission.
 use super::*;
 use persisted_failover::next_epoch;
 use NativeReplicaRole::{Primary, Secondary};
@@ -51,6 +51,11 @@ impl Executor {
         let stable = state.persisted_membership().ok_or_else(invalid)?;
         let down = retired_view(stable.clone());
         let origin = state.peer_creation.as_ref().ok_or_else(invalid)?;
+        let completed = state
+            .reconfiguration
+            .as_ref()
+            .filter(|c| c.stage == ConfigurationStage::Complete && c.error == 0)
+            .ok_or_else(invalid)?;
         let peer = stable
             .replicas
             .0
@@ -86,10 +91,13 @@ impl Executor {
             || state.usage.is_none()
             || state.swap.is_some()
             || state.progress_query.is_some()
-            || state
-                .reconfiguration
-                .as_ref()
-                .is_none_or(|c| c.stage != ConfigurationStage::Complete)
+            || reconfiguration::stable(&completed.request) != *stable
+            || view.persisted_return.as_ref().is_some_and(|r| {
+                !r.matches_quorum_admission(&completed.request)
+                    || r.retained
+                        .as_ref()
+                        .is_none_or(|(_, history)| *history != origin.deactivation)
+            })
             || local.current_role != Secondary
             || !stable.replicas.0.contains(local)
             || stable.replicas.0.len() != 3
@@ -125,6 +133,8 @@ impl Executor {
             history: origin.deactivation.clone(),
         };
         view.peers.retain(|p| *p == loss.peer);
+        view.persisted_return = None;
+        view.former_primary = false;
         view.quorum_loss = Some(loss);
         Ok(first)
     }

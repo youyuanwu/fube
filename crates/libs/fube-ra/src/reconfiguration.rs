@@ -1944,6 +1944,11 @@ pub(super) fn transition(
                     &config.request
                 });
                 apply_body(&mut state, &stable, &admission.local_node)?;
+                // The restored 3/2 CC replaces the two-voter election only
+                // when this owner's Secondary update or Primary End commits.
+                if stable.service.persisted && stable.unit.target == 3 {
+                    state.swap = None;
+                }
                 state
                     .configuration
                     .as_mut()

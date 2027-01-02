@@ -394,6 +394,12 @@ on A's original KTL stream. The full-copy case advances B through two
 checkpoints while A is offline and verifies rebuilt rows and a replacement
 stream. Both pause C and require B and A to commit a new write together.
 
+Once the restored membership commits, the same loss procedure can elect
+the reopened A after B's app host exits. The fixture verifies the new
+election uses the restored epoch and replica instances. If only one
+Secondary survives, neither an FM retry nor expiration of the progress
+wait substitutes for a second response. The service remains non-writable.
+
 ### Persisted Secondary Node loss
 
 For [R11c](RustRaPort.md#r11c-persisted-secondary-node-loss), use

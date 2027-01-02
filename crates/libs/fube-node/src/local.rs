@@ -1448,7 +1448,8 @@ impl Node {
         source: &NodeInstance,
         generation: &GenerationHeader,
     ) -> Result<u64> {
-        if self.activation.is_persisted_successor()
+        if self.persisted_pair()
+            && self.activation.is_persisted_successor()
             && !self.ra.accepts_return_reply(&body, source, generation)
         {
             let state = self.recovery_peer_state(&body.unit.id, source, generation)?;
@@ -2301,7 +2302,8 @@ impl Node {
         generation: &GenerationHeader,
     ) -> Result<u64> {
         let snapshot = self.ra.snapshot(body.unit.id.guid.0);
-        let authorized = if self.activation.is_persisted_successor()
+        let authorized = if self.persisted_pair()
+            && self.activation.is_persisted_successor()
             && !self.ra.accepts_return_reply(&body, source, generation)
         {
             self.recovery_peer_state(&body.unit.id, source, generation)?

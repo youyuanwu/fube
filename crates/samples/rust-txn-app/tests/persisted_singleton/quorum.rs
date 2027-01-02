@@ -299,8 +299,7 @@ async fn persisted_three_over_two_writes_with_one_secondary_offline() {
     members[1].stop(&partition).await;
 }
 
-async fn promoted() -> (Vec<Member>, Member, PartitionId, GenerationHeader, i64, i64) {
-    let (mut members, partition, header, _, first) = admitted().await;
+async fn retire_primary(members: &mut Vec<Member>, partition: &PartitionId) -> Member {
     let mut old = members.remove(0);
     let candidate = members[0].placement.node.clone();
     assert!(members[0]
@@ -321,9 +320,21 @@ async fn promoted() -> (Vec<Member>, Member, PartitionId, GenerationHeader, i64,
         .bind_persisted_quorum_loss(&old.node, &candidate)
         .is_err());
     crash::retire(&mut old.node, &old.store).await;
-    for member in &mut members {
+    for member in members {
         drive_until(&mut member.node, Node::execution_quiescent).await;
     }
+    old
+}
+
+async fn elect(
+    members: &mut [Member],
+    old: &Member,
+    partition: &PartitionId,
+    header: &GenerationHeader,
+    floor: i64,
+) -> String {
+    let candidate = members[0].placement.node.clone();
+    let previous = old.node.snapshot(partition.guid.0).committed.unwrap();
     let intent = members[0]
         .node
         .bind_persisted_quorum_loss(&old.node, &candidate)
@@ -335,13 +346,25 @@ async fn promoted() -> (Vec<Member>, Member, PartitionId, GenerationHeader, i64,
             .bind_persisted_quorum_loss(&old.node, &candidate)
             .unwrap()
     );
-    let fm = do_reconfiguration_message(&intent, &header).unwrap();
-    let b = &mut members[0];
+    assert_eq!(
+        intent.configuration.unit.previous,
+        previous.body.unit.current
+    );
+    assert_eq!(
+        intent.configuration.unit.current.data_loss,
+        previous.body.unit.current.data_loss
+    );
+    assert_eq!(
+        intent.configuration.unit.current.configuration,
+        previous.body.unit.current.configuration + 0x1_0000_0001
+    );
+    let fm = do_reconfiguration_message(&intent, header).unwrap();
+    let leader = &mut members[0];
     assert!(matches!(
-        b.ingress.fm(&mut b.node, &fm, false).unwrap(),
+        leader.ingress.fm(&mut leader.node, &fm, false).unwrap(),
         Admission::Submitted(None)
     ));
-    let ra::Effect::DoReconfigurationReply(reply) = exchange(&mut members, &header).await else {
+    let ra::Effect::DoReconfigurationReply(reply) = exchange(members, header).await else {
         panic!("expected completed promotion");
     };
     assert_eq!(reply.error, 0);
@@ -355,20 +378,97 @@ async fn promoted() -> (Vec<Member>, Member, PartitionId, GenerationHeader, i64,
         .unwrap();
     let election = promoted.swap.as_ref().unwrap();
     assert_eq!(election.stage, ra::SwapStage::Complete);
-    assert!(election.local_progress.as_ref().unwrap().last_lsn >= first);
+    assert!(election.local_progress.as_ref().unwrap().last_lsn >= floor);
     assert_eq!(election.remote_progress.len(), 1);
-    assert!(election.remote_progress[0].replica.replica.last_lsn >= first);
-    let endpoint = &promoted.body.replica.service_endpoint;
+    assert!(election.remote_progress[0].replica.replica.last_lsn >= floor);
     assert_eq!(
-        request(endpoint, "GET", "service").await["provider"]["rows"]["7"],
+        election.remote_progress[0].replica.replica.node,
+        members[1].placement.node
+    );
+    promoted.body.replica.service_endpoint.clone()
+}
+
+async fn promoted() -> (Vec<Member>, Member, PartitionId, GenerationHeader, i64, i64) {
+    let (mut members, partition, header, _, first) = admitted().await;
+    let old = retire_primary(&mut members, &partition).await;
+    let endpoint = elect(&mut members, &old, &partition, &header, first).await;
+    assert_eq!(
+        request(&endpoint, "GET", "service").await["provider"]["rows"]["7"],
         first
     );
-    let second = request(endpoint, "POST", "large/8").await["commit"]
+    let second = request(&endpoint, "POST", "large/8").await["commit"]
         .as_i64()
         .unwrap();
     assert!(second > first);
     wait_row(&members[1].diagnostics(), "8", second).await;
     (members, old, partition, header, first, second)
+}
+
+#[tokio::test]
+async fn lone_survivor_cannot_promote_or_write_after_progress_timeout() {
+    let (mut members, partition, header, _, first) = admitted().await;
+    let mut absent = members.pop().unwrap();
+    absent.stop(&partition).await;
+    let old = retire_primary(&mut members, &partition).await;
+    let survivor = &mut members[0];
+    let diagnostics = survivor.diagnostics();
+    let node = &mut survivor.node;
+    let intent = node
+        .bind_persisted_quorum_loss(&old.node, &survivor.placement.node)
+        .unwrap();
+    let mut alone = intent.clone();
+    alone
+        .configuration
+        .replicas
+        .0
+        .retain(|r| r.node != absent.placement.node);
+    let fm = node.fm_session().source;
+    assert!(node.reconfigure_from_fm(alone, &fm, &header).is_err());
+    node.native_config()
+        .set_node(ra::NodeProperty::RemoteReplicaProgressQueryWaitTicks, 0);
+    for _ in 0..2 {
+        node.reconfigure_from_fm(intent.clone(), &fm, &header)
+            .unwrap();
+        let until = Instant::now() + WAIT;
+        let mut queried = false;
+        loop {
+            for effect in drive(node) {
+                match effect {
+                    ra::Effect::PeerGetLsn { target, .. } => {
+                        assert_eq!(target, absent.placement.node);
+                        queried = true;
+                    }
+                    ra::Effect::UpdateConfiguration { .. }
+                    | ra::Effect::DoReconfigurationReply(_)
+                    | ra::Effect::ChangeConfiguration(_)
+                    | ra::Effect::DataLossReport(_) => panic!("advanced without a read quorum"),
+                    _ => {}
+                }
+            }
+            let state = node.snapshot(partition.guid.0).committed.unwrap();
+            if let Some(round) = &state.swap {
+                assert_eq!(round.stage, ra::SwapStage::GetLsn);
+                assert!(round.remote_progress.is_empty());
+                if queried && node.execution_quiescent() && round.local_progress.is_some() {
+                    assert!(round.local_progress.as_ref().unwrap().last_lsn >= first);
+                    break;
+                }
+            }
+            assert!(
+                Instant::now() < until,
+                "missing local progress or peer query"
+            );
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+        let info = request(&diagnostics, "GET", "diagnostics").await;
+        assert_eq!(info["role"], "ActiveSecondary");
+        assert_eq!(info["writable"], false);
+        assert_eq!(
+            response(&diagnostics, "POST", "large/8", 503).await["outcome"],
+            "not-writable"
+        );
+    }
+    survivor.stop(&partition).await;
 }
 
 #[tokio::test]
@@ -562,7 +662,7 @@ async fn readmit(
     reply
 }
 
-async fn return_primary(full: bool) {
+async fn restored(full: bool) -> (Vec<Member>, PartitionId, GenerationHeader, i64, Uuid) {
     let (mut members, mut old, partition, mut header, first, missed) = promoted().await;
     let id = partition.guid.0;
     let original_log = crash::rejoin::current_log(&old.fixture.0, id, old.placement.replica);
@@ -600,14 +700,49 @@ async fn return_primary(full: bool) {
     wait_row(&diagnostics, "9", live).await;
     drop(paused);
     wait_row(&members[1].diagnostics(), "9", live).await;
-    for member in &mut members {
+    for member in &members {
         let state = member.node.snapshot(id).committed.unwrap();
         assert_eq!(
             state.persisted_membership().unwrap().replicas,
             reply.replicas
         );
+    }
+    (members, partition, header, live, original_log)
+}
+
+async fn return_primary(full: bool) {
+    let (mut members, partition, _, _, original_log) = restored(full).await;
+    for member in &mut members {
         member.stop(&partition).await;
     }
+    let id = partition.guid.0;
     let log = crash::rejoin::current_log(&members[2].fixture.0, id, members[2].placement.replica);
     assert_eq!(log != original_log, full);
+}
+
+#[tokio::test]
+async fn rejoined_primary_can_win_the_next_persisted_election() {
+    let (mut members, partition, header, live, _) = restored(false).await;
+    let previous = members[0]
+        .node
+        .snapshot(partition.guid.0)
+        .committed
+        .unwrap();
+    let before = request(&previous.body.replica.service_endpoint, "GET", "service").await;
+    assert_eq!(before["provider"]["rows"]["9"], live);
+    // B fails. The reopened A, not the retained C, is the new candidate.
+    members.swap(1, 2);
+    let old = retire_primary(&mut members, &partition).await;
+    let endpoint = elect(&mut members, &old, &partition, &header, live).await;
+    let info = request(&endpoint, "GET", "service").await;
+    assert_eq!(info["provider"]["rows"], before["provider"]["rows"]);
+    assert_eq!(info["incarnation"], members[0].placement.incarnation);
+    let next = request(&endpoint, "POST", "large/10").await["commit"]
+        .as_i64()
+        .unwrap();
+    assert!(next > live);
+    wait_row(&members[1].diagnostics(), "10", next).await;
+    for member in &mut members {
+        member.stop(&partition).await;
+    }
 }

@@ -1893,7 +1893,7 @@ P1–P5 still govern qualification. The source comparison used OpenSF
 | R25. [FM-owned repair retirement](ExternalRaDispatch.md#r25-fm-owned-repair-retirement) | Use the FM's pending Dropped/down request across all volatile 3/2 retirement cases. | A fresh FM command retries unfinished RAP work. No host-local retry is needed. |
 | R26. [Idempotent Idle removal](#r26-idempotent-idle-removal) | Echo the incoming descriptor when the Idle is absent, including after successful RAP removal. | Validate the original RAP result and each retry echo by operation, not by equality of successive replies. |
 | R27. [Redirect before dispatch](#r27-redirect-before-dispatch) | R27a aligns volatile failover with SF. R27b allows logical handover after a drained recommendation. | R27c covers both survivor orders and real unequal progress across FM route loss. Kuberic owns the accepted decision. |
-| R28. [Persisted three-replica recovery](#r28-persisted-three-replica-recovery) | R28a covers stable inventory, R28b admission and writes, R28c the first Primary app-host loss, R28d return by partial or full copy. | Repeated loss and recovery without the original Primary Node remain planned. |
+| R28. [Persisted three-replica recovery](#r28-persisted-three-replica-recovery) | R28a covers stable inventory, R28b admission and writes, R28c Primary app-host loss, R28d return by partial or full copy, R28e repeated loss and quorum refusal. | Complete for the bounded local app-host profile. Independent Node process loss and interrupted reconfiguration remain outside this scope. |
 
 For each increment, port native state-machine cases with the same starting
 state, inputs, timers, committed state and outgoing actions. Use a scripted
@@ -4518,9 +4518,16 @@ cannot authorize this transition.
    The [process cases](HostingLocalActivation.md#persisted-quorum-admission)
    distinguish suffix replay from checkpoint replacement and require A's
    vote on the next write. This does not resume interrupted format-8 work.
-5. **R28e: qualification (planned).** With only one survivor, prove no
-   ordinary promotion or successful write. Repeat loss after restoring
-   three members and verify acknowledged data against the latest CC.
+5. **R28e: repeated loss and quorum refusal.** Retire the old election
+   on each owner's committed Secondary update or Primary End, not on
+   copy completion. The next loss must match the latest completed CC
+   and return history before retiring the old peer bindings. After A
+   rejoins, kill B's app host, elect A at its new incarnation with fresh
+   A/C progress, compare every committed TStore version and replicate
+   another write to C. Separately, with C offline and A lost, B rejects
+   a reduced FM vector. Even with a zero progress wait and an explicit
+   retry, B cannot meet the PC read quorum alone. It remains in `GetLSN`,
+   with the service still ActiveSecondary and writes denied.
 
 #### Action inventory and ownership
 
