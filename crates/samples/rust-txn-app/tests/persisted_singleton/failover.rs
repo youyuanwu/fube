@@ -119,19 +119,38 @@ async fn original_primary(root: PathBuf) {
     drive_until(&mut node, |_| root.join("secondary-lfum").exists()).await;
     let mut down = super::binding();
     down.fm.generation.generation += 2;
-    interrupted::rejoin_source(&mut node, &root, &mut down, Stop::Refresh, None).await;
-    assert_eq!(
-        node.snapshot(id).committed.unwrap().pair_recovery_stage(),
-        Some(ra::PairRecoveryStage::Refresh)
-    );
+    let cut = if root.join("withhold-activate-reply").exists() {
+        Stop::Activated
+    } else {
+        Stop::Refresh
+    };
+    let (_, withheld) = interrupted::rejoin_source(&mut node, &root, &mut down, cut, None).await;
+    let state = node.snapshot(id).committed.unwrap();
+    let peer = &state.persisted_membership().unwrap().replicas.0[1];
+    if cut == Stop::Activated {
+        assert_eq!(
+            state.pair_recovery_stage(),
+            Some(ra::PairRecoveryStage::Activate)
+        );
+        assert_eq!(peer.state, NativeReplicaState::InBuild);
+        let mut expected = peer.clone();
+        expected.state = NativeReplicaState::Ready;
+        assert_eq!(withheld.unwrap().replica, expected);
+    } else {
+        assert_eq!(
+            state.pair_recovery_stage(),
+            Some(ra::PairRecoveryStage::Refresh)
+        );
+        assert_eq!(peer.state, NativeReplicaState::Ready);
+    }
     publish(
         &root,
-        "refreshing-primary",
+        "rejoining-primary",
         serde_json::to_vec(&node.persisted_node_report().unwrap()).unwrap(),
     );
-    // Keep the refresh completion outside RA until this process is fenced.
+    // Don't deliver the withheld reply or pump the refresh completion.
     tokio::time::sleep(WAIT).await;
-    panic!("Primary was not terminated during refresh");
+    panic!("Primary was not terminated during rejoin");
 }
 
 async fn standby_address(node: &mut Node, id: ra::EntityId) -> String {
@@ -205,7 +224,10 @@ async fn failover(
         let reply = 'wait: loop {
             for effect in drive(node) {
                 match effect {
-                    ra::Effect::QueryReplicaStatus { .. } => steps.push("status"),
+                    ra::Effect::QueryReplicaStatus { body, .. } => {
+                        assert_eq!(body.replica.state, NativeReplicaState::Ready);
+                        steps.push("status");
+                    }
                     ra::Effect::UpdateConfiguration { flags, .. }
                         if flags == NativeProxyFlags::CATCH_UP =>
                     {
@@ -263,11 +285,17 @@ async fn rejoined_secondary_survives_primary_loss_during_refresh() {
     run_failover(Loss::Refresh).await;
 }
 
+#[tokio::test]
+async fn rejoined_secondary_survives_primary_loss_before_activate_reply_acceptance() {
+    run_failover(Loss::WithheldActivateReply).await;
+}
+
 #[derive(PartialEq)]
 enum Loss {
     Stable,
     Divergent,
     Refresh,
+    WithheldActivateReply,
 }
 
 async fn run_failover(loss: Loss) {
@@ -320,7 +348,7 @@ async fn run_failover(loss: Loss) {
         tokio::time::sleep(Duration::from_millis(3)).await;
     }
     let mut stale_watch = None;
-    if loss == Loss::Refresh {
+    if matches!(loss, Loss::Refresh | Loss::WithheldActivateReply) {
         kill_host(&survivor);
         let (mut replacement, store) =
             replace_member((&mut survivor, &survivor_store, &second), id).await;
@@ -330,9 +358,12 @@ async fn run_failover(loss: Loss) {
             number: binding.fm.generation.clone(),
             for_fm_replica: false,
         };
+        if loss == Loss::WithheldActivateReply {
+            publish(root, "withhold-activate-reply", vec![]);
+        }
         interrupted::rejoin_destination(&mut replacement, root, id, &header).await;
         let report =
-            serde_json::from_slice(&interrupted::read(root, "refreshing-primary").await).unwrap();
+            serde_json::from_slice(&interrupted::read(root, "rejoining-primary").await).unwrap();
         stale_watch = Some(watch);
         watch = PersistedNodeWatch::observe(
             primary_options(root),
@@ -345,7 +376,14 @@ async fn run_failover(loss: Loss) {
         survivor = replacement;
         survivor_store = Arc::new(store);
     }
-    let intent = loss_intent(&survivor.snapshot(id).committed.unwrap());
+    let mut intent = loss_intent(&survivor.snapshot(id).committed.unwrap());
+    if loss == Loss::WithheldActivateReply {
+        assert_eq!(
+            intent.configuration.replicas.0[0].state,
+            NativeReplicaState::Ready
+        );
+        intent.configuration.replicas.0[0].state = NativeReplicaState::InBuild;
+    }
     let header = GenerationHeader {
         number: binding.fm.generation.clone(),
         for_fm_replica: false,
@@ -379,6 +417,13 @@ async fn run_failover(loss: Loss) {
     assert!(survivor
         .bind_persisted_primary_loss(&watch, child.status(), &binding)
         .is_err());
+    if loss == Loss::WithheldActivateReply {
+        let mut guessed = intent.clone();
+        guessed.configuration.replicas.0[0].state = NativeReplicaState::Ready;
+        assert!(survivor
+            .reconfigure_from_fm(guessed, &binding.fm.source, &header)
+            .is_err());
+    }
     let address = failover(&mut survivor, &intent, &header).await;
     let shared = survivor
         .snapshot(id)
@@ -461,6 +506,18 @@ async fn run_failover(loss: Loss) {
     assert!(survivor
         .bind_persisted_return(&returning.node, &wrong)
         .is_err());
+    if loss == Loss::WithheldActivateReply {
+        let mut wrong = s.clone();
+        let saved = &mut wrong.units.0[0].replicas.0[1].description;
+        assert_eq!(saved.state, NativeReplicaState::InBuild);
+        saved.state = NativeReplicaState::Ready;
+        assert!(survivor
+            .bind_persisted_return(&returning.node, &wrong)
+            .is_err());
+        let mut wrong = p.clone();
+        wrong.units.0[0].replicas.0[0].description.state = NativeReplicaState::InBuild;
+        assert!(former.bind_persisted_return(local, &wrong).is_err());
+    }
     let mut wrong = p.clone();
     wrong.units.0[0].unit.current.configuration += 1;
     assert!(former.bind_persisted_return(local, &wrong).is_err());

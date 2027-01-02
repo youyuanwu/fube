@@ -554,6 +554,7 @@ async fn rebind_next_secondary(primary: &Executor, mut report: LfumInventory) ->
 async fn lost_secondary_during_refresh_requires_the_new_configuration_before_build() {
     let ((store, primary, hooks), report) = rejoining_at_build(false).await;
     let before = state(&primary);
+    assert!(before.persisted_pair_peer().is_err());
     let mut idle = before.persisted_membership().unwrap().replicas.0[1].clone();
     idle.current_role = NativeReplicaRole::Idle;
     let build = BuildCompletion {
@@ -567,6 +568,7 @@ async fn lost_secondary_during_refresh_requires_the_new_configuration_before_bui
     let [Effect::PeerActivate { target, body }] = &effects(&primary)[..] else {
         panic!("missing Activate")
     };
+    let awaiting_reply = state(&primary).persisted_pair_peer().unwrap();
     let reply = ActivateReply {
         unit: body.configuration.unit.clone(),
         replica: body.configuration.replicas.0[1].clone(),
@@ -582,6 +584,7 @@ async fn lost_secondary_during_refresh_requires_the_new_configuration_before_bui
         matches!(&actions[..], [Effect::UpdateConfiguration { .. }, Effect::AddReplicaReply(r)] if r.replica == reply.replica)
     );
     let late = configured(&actions);
+    assert!(state(&primary).persisted_pair_peer().unwrap() != awaiting_reply);
     assert_eq!(
         state(&primary).pair_recovery_stage(),
         Some(PairRecoveryStage::Refresh)

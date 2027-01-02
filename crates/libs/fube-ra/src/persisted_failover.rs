@@ -144,15 +144,26 @@ impl Executor {
         let state = owner(&view, old.unit.id.guid.0)?;
         let other = state.persisted_pair_peer()?;
         let local = &state.body.replica;
-        let primary_matches = match &view.recovery_peer {
+        let pair_matches = match &view.recovery_peer {
             Some(binding) => {
+                // A completed local Activate can precede the Primary's receipt
+                // of ActivateReply. Only the reported state may differ.
+                let mut reported = local.clone();
+                if peer.remote.state == InBuild {
+                    reported.state = InBuild;
+                }
                 // The rejoining Secondary learned the Primary from LFUM,
                 // which carries endpoints and identity but no live progress.
                 view.stats.effects == 0
                     && binding.activated_rejoin(state, &fm.generation)
                     && other.remote == without_progress(old.replica.clone())
+                    && peer.remote == reported
             }
-            None => state.pair_recovery.is_none() && other.remote == old.replica,
+            None => {
+                state.pair_recovery.is_none()
+                    && other.remote == old.replica
+                    && peer.remote == *local
+            }
         };
         if !self.shared.settings.persisted_pair
             || view.persisted_failover.is_some()
@@ -162,8 +173,7 @@ impl Executor {
             || state.body.unit != old.unit
             || state.body.service != old.service
             || other.history != peer.history
-            || !primary_matches
-            || peer.remote != *local
+            || !pair_matches
             || fm.source != self.shared.fm_authority.source()
             || fm.generation != view.generations.receive
             || view.peers.as_slice() != std::slice::from_ref(&old.replica.node)
@@ -176,7 +186,7 @@ impl Executor {
         config.unit = old.unit.clone();
         config.unit.previous = old.unit.current;
         config.unit.current = next_epoch(old.unit.current)?;
-        let mut p = identity(local);
+        let mut p = identity(&peer.remote);
         p.previous_role = Secondary;
         p.current_role = Primary;
         let mut down = identity(&old.replica);
@@ -259,6 +269,7 @@ impl Executor {
             expected.instance = expected.instance.checked_add(1).ok_or(Failure::Capacity)?;
             let mut survivor = identity(local);
             survivor.current_role = Secondary;
+            survivor.state = loss.intent.configuration.replicas.0[0].state;
             if !state.persisted_failover_complete()
                 || unit.report_from_primary
                 || identity(&old.description) != expected
@@ -284,7 +295,7 @@ impl Executor {
             if expected.current_role != Secondary
                 || !view.former_primary
                 || !expected.up
-                || expected.state != Ready
+                || !matches!(expected.state, Ready | InBuild)
                 || !view.activation_seeded
                 || !unit.report_from_primary
                 || unit.unit.current != next_epoch(state.body.unit.current)?
@@ -292,6 +303,7 @@ impl Executor {
                 return Err(invalid());
             }
             expected.current_role = Primary;
+            expected.state = Ready;
             if identity(&new.description) != expected {
                 return Err(invalid());
             }

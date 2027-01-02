@@ -419,6 +419,12 @@ R11d; the survivor must have completed its own activation. After
 promotion, bind the former Primary's new instance before forwarding
 its creation or activation replies.
 
+For [R11k](RustRaPort.md#r11k-primary-loss-before-activatereply-acceptance),
+capture the Primary watch while it awaits `ActivateReply`. Its InBuild
+peer is eligible only when the surviving Secondary has completed that
+activation. Keep InBuild in the FM promotion request and the former
+Primary's old inventory, not in the promoted replica's live state.
+
 ### Persisted pair host replacement
 
 After stable P/S admission, [R8g](RustRaPort.md#r8g-configured-pair-app-host-crashes)

@@ -119,20 +119,31 @@ impl EntityState {
     }
 
     pub fn persisted_pair_peer(&self) -> Result<PersistedPeer> {
-        let member = self
-            .reopenable_membership()
-            .filter(|_| {
-                ready_persisted_pair(&self.body)
-                    && self.phase == Phase::Ready
-                    && (self.pair_recovery_stage().is_none()
-                        || (self.rejoining_secondary()
-                            && self.pair_recovery_stage() == Some(PairRecoveryStage::Refresh)))
-                    && self
-                        .reconfiguration
-                        .as_ref()
-                        .is_none_or(|r| r.stage == ConfigurationStage::Complete)
-            })
-            .ok_or(Failure::Admission("expected stable persisted pair"))?;
+        let invalid = || Failure::Admission("expected stable persisted pair");
+        if !ready_persisted_pair(&self.body)
+            || self.phase != Phase::Ready
+            || self
+                .reconfiguration
+                .as_ref()
+                .is_some_and(|r| r.stage != ConfigurationStage::Complete)
+        {
+            return Err(invalid());
+        }
+        let expected = match self.pair_recovery_stage() {
+            None => NativeReplicaState::Ready,
+            Some(PairRecoveryStage::Refresh) if self.rejoining_secondary() => {
+                NativeReplicaState::Ready
+            }
+            Some(PairRecoveryStage::Activate) if self.rejoining_secondary() => {
+                NativeReplicaState::InBuild
+            }
+            _ => return Err(invalid()),
+        };
+        let member = live_membership(self)?;
+        member.validate(&self.body)?;
+        if !member.remote.up || member.remote.state != expected {
+            return Err(invalid());
+        }
         Ok(PersistedPeer {
             remote: member.remote,
             history: member.history,
